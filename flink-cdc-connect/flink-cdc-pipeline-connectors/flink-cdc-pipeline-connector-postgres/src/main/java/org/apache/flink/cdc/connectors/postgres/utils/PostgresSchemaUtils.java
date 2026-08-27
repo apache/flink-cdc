@@ -23,16 +23,16 @@ import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.connectors.postgres.source.PostgresDialect;
 import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConfig;
 
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.postgresql.PostgresConnectorConfig;
 import io.debezium.connector.postgresql.PostgresObjectUtils;
 import io.debezium.connector.postgresql.PostgresSchema;
-import io.debezium.connector.postgresql.PostgresTopicSelector;
 import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
 import io.debezium.connector.postgresql.connection.ServerInfo.ReplicaIdentity;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.Table;
-import io.debezium.schema.TopicSelector;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -181,9 +181,11 @@ public class PostgresSchemaUtils {
     private static PostgresSchema newPostgresSchema(
             PostgresSourceConfig sourceConfig, PostgresConnection jdbc) {
         try {
-            // refreshes the schemas of all captured tables
-            TopicSelector<io.debezium.relational.TableId> topicSelector =
-                    PostgresTopicSelector.create(sourceConfig.getDbzConnectorConfig());
+            // fetch table schemas
+            TopicNamingStrategy<io.debezium.relational.TableId> topicSelector =
+                    sourceConfig
+                            .getDbzConnectorConfig()
+                            .getTopicNamingStrategy(CommonConnectorConfig.TOPIC_NAMING_STRATEGY);
             PostgresConnection.PostgresValueConverterBuilder valueConverterBuilder =
                     newPostgresValueConverterBuilder(sourceConfig.getDbzConnectorConfig());
             return PostgresObjectUtils.newSchema(
