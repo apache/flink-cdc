@@ -33,9 +33,11 @@ import org.apache.flink.cdc.common.types.DataType;
 import org.apache.flink.cdc.common.types.DataTypes;
 import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 
+import io.debezium.config.CommonConnectorConfig.FieldNameAdjustmentMode;
 import io.debezium.data.Envelope;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.schema.FieldNameSelector;
+import io.debezium.schema.SchemaNameAdjuster;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
@@ -49,10 +51,12 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.sql.Types;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.UUID;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -358,7 +362,7 @@ class PostgresEventDeserializerTest {
                         false,
                         null,
                         "__toast_missing".getBytes(),
-                        false,
+                        FieldNameAdjustmentMode.NONE,
                         false);
         assertThatThrownBy(
                         () ->
@@ -395,7 +399,7 @@ class PostgresEventDeserializerTest {
     void testUpsertDeleteReadsSanitizedFieldNames(
             String keyColumn, String valueColumn, boolean fullIdentity) throws Exception {
         FieldNameSelector.FieldNamer<io.debezium.relational.Column> debeziumNamer =
-                FieldNameSelector.defaultSelector(true);
+                FieldNameSelector.defaultSelector(SchemaNameAdjuster.AVRO_FIELD_NAMER);
         String keyField = debeziumNamer.fieldNameFor(dbzColumn(keyColumn));
         String valueField = debeziumNamer.fieldNameFor(dbzColumn(valueColumn));
         Schema keySchema = SchemaBuilder.struct().field(keyField, Schema.INT32_SCHEMA).build();
@@ -419,7 +423,7 @@ class PostgresEventDeserializerTest {
                         null,
                         RelationalDatabaseConnectorConfig.DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER
                                 .getBytes(),
-                        true,
+                        FieldNameAdjustmentMode.AVRO,
                         true);
         io.debezium.relational.TableId dbzTableId =
                 new io.debezium.relational.TableId(null, "public", "orders");
@@ -475,12 +479,70 @@ class PostgresEventDeserializerTest {
                         false,
                         null,
                         placeholder,
-                        false,
+                        FieldNameAdjustmentMode.NONE,
                         false);
         Object value = byteBuffer ? ByteBuffer.wrap(placeholder.clone()) : placeholder.clone();
         assertThatThrownBy(() -> deserializer.deserializeDataChangeRecord(bytesRecord("u", value)))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("column 'note'");
+    }
+
+    static Stream<Arguments> unavailablePlaceholderValues() {
+        String placeholder =
+                RelationalDatabaseConnectorConfig.DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER;
+        byte[] placeholderBytes = placeholder.getBytes();
+        List<Integer> intPlaceholder = new ArrayList<>();
+        List<Long> longPlaceholder = new ArrayList<>();
+        for (byte b : placeholderBytes) {
+            intPlaceholder.add((int) b);
+            longPlaceholder.add((long) b);
+        }
+        return Stream.of(
+                Arguments.of(
+                        SchemaBuilder.map(Schema.STRING_SCHEMA, Schema.STRING_SCHEMA).build(),
+                        Collections.singletonMap(placeholder, placeholder)),
+                Arguments.of(
+                        Schema.STRING_SCHEMA, "{\"" + placeholder + "\":\"" + placeholder + "\"}"),
+                Arguments.of(
+                        SchemaBuilder.array(Schema.STRING_SCHEMA).build(),
+                        Collections.singletonList(placeholder)),
+                Arguments.of(
+                        SchemaBuilder.array(Schema.BYTES_SCHEMA).build(),
+                        Collections.singletonList(placeholderBytes)),
+                Arguments.of(SchemaBuilder.array(Schema.INT32_SCHEMA).build(), intPlaceholder),
+                Arguments.of(SchemaBuilder.array(Schema.INT64_SCHEMA).build(), longPlaceholder),
+                Arguments.of(
+                        SchemaBuilder.array(Schema.STRING_SCHEMA).build(),
+                        Collections.singletonList(
+                                UUID.nameUUIDFromBytes(placeholderBytes).toString())));
+    }
+
+    @ParameterizedTest
+    @MethodSource("unavailablePlaceholderValues")
+    void testUpsertRejectsUnavailableToastPlaceholder(Schema noteSchema, Object note) {
+        PostgresEventDeserializer deserializer = deserializer(DebeziumChangelogMode.UPSERT);
+        assertThatThrownBy(
+                        () ->
+                                deserializer.deserializeDataChangeRecord(
+                                        noteRecord("u", noteSchema, note)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContainingAll("column 'note'", "REPLICA IDENTITY FULL");
+    }
+
+    @Test
+    void testUpsertAcceptsHstoreMapDifferentFromPlaceholder() throws Exception {
+        PostgresEventDeserializer deserializer = deserializer(DebeziumChangelogMode.UPSERT);
+        String placeholder =
+                RelationalDatabaseConnectorConfig.DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER;
+        List<DataChangeEvent> events =
+                deserializer.deserializeDataChangeRecord(
+                        noteRecord(
+                                "u",
+                                SchemaBuilder.map(Schema.STRING_SCHEMA, Schema.STRING_SCHEMA)
+                                        .build(),
+                                Collections.singletonMap(placeholder, "value")));
+        assertThat(events).hasSize(1);
+        assertThat(events.get(0).op()).isEqualTo(OperationType.REPLACE);
     }
 
     @Test
@@ -492,7 +554,7 @@ class PostgresEventDeserializerTest {
                         false,
                         null,
                         "__toast_missing".getBytes(),
-                        false,
+                        FieldNameAdjustmentMode.NONE,
                         false);
         List<DataChangeEvent> events =
                 deserializer.deserializeDataChangeRecord(
@@ -508,6 +570,33 @@ class PostgresEventDeserializerTest {
                 .jdbcType(Types.INTEGER)
                 .position(1)
                 .create();
+    }
+
+    private static SourceRecord noteRecord(String op, Schema noteSchema, Object note) {
+        Schema rowSchema =
+                SchemaBuilder.struct()
+                        .field("id", Schema.INT32_SCHEMA)
+                        .field("note", noteSchema)
+                        .optional()
+                        .build();
+        Schema envelopeSchema =
+                SchemaBuilder.struct()
+                        .field(Envelope.FieldName.BEFORE, rowSchema)
+                        .field(Envelope.FieldName.AFTER, rowSchema)
+                        .field(Envelope.FieldName.OPERATION, Schema.STRING_SCHEMA)
+                        .build();
+        return new SourceRecord(
+                Collections.emptyMap(),
+                Collections.emptyMap(),
+                "server.public.orders",
+                KEY_SCHEMA,
+                key(1),
+                envelopeSchema,
+                new Struct(envelopeSchema)
+                        .put(Envelope.FieldName.OPERATION, op)
+                        .put(
+                                Envelope.FieldName.AFTER,
+                                new Struct(rowSchema).put("id", 1).put("note", note)));
     }
 
     private static SourceRecord bytesRecord(String op, Object note) {

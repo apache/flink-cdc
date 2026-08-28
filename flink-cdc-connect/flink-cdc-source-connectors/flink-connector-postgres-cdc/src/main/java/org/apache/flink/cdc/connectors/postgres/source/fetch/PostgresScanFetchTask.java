@@ -346,8 +346,7 @@ public class PostgresScanFetchTask extends AbstractScanFetchTask {
                     for (int i = 0; i < columnArray.getColumns().length; i++) {
                         Column col = columnArray.getColumns()[i];
                         row[col.position() - 1] =
-                                jdbcConnection.getColumnValue(
-                                        rs, i + 1, col, table, databaseSchema);
+                                jdbcConnection.getColumnValue(rs, i + 1, col, table);
                     }
                     if (logTimer.expired()) {
                         long stop = clock.currentTimeInMillis();

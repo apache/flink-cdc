@@ -20,6 +20,7 @@ package org.apache.flink.cdc.connectors.mysql.source.config;
 import org.apache.flink.cdc.connectors.mysql.schema.Selectors;
 import org.apache.flink.cdc.connectors.mysql.source.MySqlSource;
 import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
+import org.apache.flink.cdc.debezium.table.DebeziumOptions;
 import org.apache.flink.table.catalog.ObjectPath;
 import org.apache.flink.util.TemporaryClassLoaderContext;
 
@@ -143,8 +144,8 @@ public class MySqlSourceConfig implements Serializable {
         this.includeTransactionMetadataEvents = includeTransactionMetadataEvents;
         this.scanNewlyAddedTableEnabled = scanNewlyAddedTableEnabled;
         this.closeIdleReaders = closeIdleReaders;
-        this.dbzProperties = checkNotNull(dbzProperties);
-        this.dbzConfiguration = Configuration.from(dbzProperties);
+        this.dbzProperties = DebeziumOptions.translateLegacyProperties(checkNotNull(dbzProperties));
+        this.dbzConfiguration = Configuration.from(this.dbzProperties);
         // Debezium 2.0 changed io.debezium.config.Instantiator to resolve classes through the
         // thread context class loader instead of its own. Unlike the other connectors, this
         // config is built eagerly here, which happens during job planning (e.g. in the SQL

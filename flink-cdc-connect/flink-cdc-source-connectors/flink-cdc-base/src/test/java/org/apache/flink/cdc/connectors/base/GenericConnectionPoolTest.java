@@ -29,6 +29,7 @@ import org.apache.flink.util.FlinkRuntimeException;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Properties;
@@ -71,6 +72,17 @@ class GenericConnectionPoolTest {
                         mysqlInstance.getJdbcUrl(
                                 mySqlSourceConfig,
                                 genericPooledDataSourceFactory.getClass().getName()));
+    }
+
+    @Test
+    void testClearKeepsRegisteredPoolFactories() throws IOException {
+        MockedPooledDataSourceFactory factory = new MockedPooledDataSourceFactory();
+        JdbcConnectionPools pools = JdbcConnectionPools.getInstance(factory);
+        MockedSourceConfig sourceConfig =
+                getMockMySqlSourceConfig(HOSTNAME, PORT, USER_NAME, PASSWORD, DATABASE, TABLE);
+        pools.clear();
+        Assertions.assertThat(pools.getJdbcUrl(sourceConfig, factory.getClass().getName()))
+                .isEqualTo(factory.getJdbcUrl(sourceConfig));
     }
 
     @Test

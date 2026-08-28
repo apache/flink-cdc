@@ -168,7 +168,7 @@ public class Db2SourceFetchTaskContext extends JdbcSourceFetchTaskContext {
                         ? LsnOffset.INITIAL_OFFSET
                         : sourceSplitBase.asStreamSplit().getStartingOffset();
 
-        return loader.load(offset.getOffset());
+        return loader.load(Db2Utils.toDebeziumOffset(offset));
     }
 
     private void validateAndLoadDatabaseHistory(Db2OffsetContext offset, Db2DatabaseSchema schema) {

@@ -62,6 +62,7 @@ import java.util.Collections;
 
 import static org.apache.flink.cdc.connectors.db2.source.utils.Db2Utils.buildSplitScanQuery;
 import static org.apache.flink.cdc.connectors.db2.source.utils.Db2Utils.readTableSplitDataStatement;
+import static org.apache.flink.cdc.connectors.db2.source.utils.Db2Utils.toDebeziumOffset;
 
 /** The task to work for fetching data of Db2 table snapshot split. */
 public class Db2ScanFetchTask extends AbstractScanFetchTask {
@@ -108,7 +109,7 @@ public class Db2ScanFetchTask extends AbstractScanFetchTask {
         final Db2OffsetContext.Loader loader =
                 new Db2OffsetContext.Loader(sourceFetchContext.getDbzConnectorConfig());
         final Db2OffsetContext streamOffsetContext =
-                loader.load(backfillStreamSplit.getStartingOffset().getOffset());
+                loader.load(toDebeziumOffset(backfillStreamSplit.getStartingOffset()));
 
         final StreamSplitReadTask backfillBinlogReadTask =
                 createBackFillLsnSplitReadTask(backfillStreamSplit, sourceFetchContext);

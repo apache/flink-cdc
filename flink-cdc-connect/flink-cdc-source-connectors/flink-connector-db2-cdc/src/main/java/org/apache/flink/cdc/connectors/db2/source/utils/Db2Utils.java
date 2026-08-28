@@ -176,6 +176,24 @@ public class Db2Utils {
         return new LsnOffset(changeLsn, commitLsn, eventSerialNo);
     }
 
+    /**
+     * Converts a Flink CDC {@link Offset} to the map expected by Debezium's offset loader. Debezium
+     * stores {@code event_serial_no} as a {@link Long}, while {@link Offset} only carries string
+     * values, so restore the numeric type before handing it to the loader.
+     */
+    public static Map<String, Object> toDebeziumOffset(Offset offset) {
+        Map<String, Object> debeziumOffset = new HashMap<>();
+        offset.getOffset()
+                .forEach(
+                        (key, value) ->
+                                debeziumOffset.put(
+                                        key,
+                                        EVENT_SERIAL_NO_KEY.equals(key) && value != null
+                                                ? Long.valueOf(value)
+                                                : value));
+        return debeziumOffset;
+    }
+
     /** Fetch current largest log sequence number (LSN) of the database. */
     public static LsnOffset currentLsn(Db2Connection connection) {
         try {

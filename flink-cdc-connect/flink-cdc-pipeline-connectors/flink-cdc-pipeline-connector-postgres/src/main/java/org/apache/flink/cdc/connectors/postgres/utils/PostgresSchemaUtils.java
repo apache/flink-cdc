@@ -29,7 +29,7 @@ import io.debezium.connector.postgresql.PostgresObjectUtils;
 import io.debezium.connector.postgresql.PostgresSchema;
 import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
-import io.debezium.connector.postgresql.connection.ServerInfo.ReplicaIdentity;
+import io.debezium.connector.postgresql.connection.ReplicaIdentityInfo.ReplicaIdentity;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.Table;
 import io.debezium.spi.topic.TopicNamingStrategy;

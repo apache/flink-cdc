@@ -21,7 +21,7 @@ import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfigFactory;
 import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
 
-import io.debezium.connector.mysql.strategy.mysql.MySqlConnection;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -65,7 +65,59 @@ class DebeziumUtilsTest {
                 connection2.connectionString());
     }
 
+    @Test
+    void testExplicitJdbcSslModeOverridesDefaultDatabaseSslMode() {
+        Properties jdbcProps = new Properties();
+        jdbcProps.setProperty("sslMode", "REQUIRED");
+
+        MySqlConnection connection =
+                DebeziumUtils.createMySqlConnection(
+                        getConfig(jdbcProps, new Properties(), ZoneId.of("UTC").toString()));
+
+        Assertions.assertThat(connection.config().getString("sslMode")).isEqualTo("REQUIRED");
+    }
+
+    @Test
+    void testExplicitJdbcUseSslRemovesDerivedSslMode() {
+        Properties jdbcProps = new Properties();
+        jdbcProps.setProperty("useSSL", "true");
+
+        MySqlConnection connection =
+                DebeziumUtils.createMySqlConnection(
+                        getConfig(jdbcProps, new Properties(), ZoneId.of("UTC").toString()));
+
+        Assertions.assertThat(connection.config().getString("sslMode")).isNull();
+        Assertions.assertThat(connection.config().getString("useSSL")).isEqualTo("true");
+    }
+
+    @Test
+    void testConnectionTimeZoneFallsBackToServerTimeZone() {
+        MySqlConnection connection =
+                DebeziumUtils.createMySqlConnection(
+                        getConfig(new Properties(), new Properties(), "Asia/Shanghai"));
+
+        Assertions.assertThat(connection.config().getString("connectionTimeZone"))
+                .isEqualTo("Asia/Shanghai");
+    }
+
+    @Test
+    void testExplicitConnectionTimeZoneTakesPrecedenceOverServerTimeZone() {
+        Properties dbzProps = new Properties();
+        dbzProps.setProperty("database.connectionTimeZone", "UTC");
+
+        MySqlConnection connection =
+                DebeziumUtils.createMySqlConnection(
+                        getConfig(new Properties(), dbzProps, "Asia/Shanghai"));
+
+        Assertions.assertThat(connection.config().getString("connectionTimeZone")).isEqualTo("UTC");
+    }
+
     private MySqlSourceConfig getConfig(Properties jdbcProperties) {
+        return getConfig(jdbcProperties, new Properties(), ZoneId.of("UTC").toString());
+    }
+
+    private MySqlSourceConfig getConfig(
+            Properties jdbcProperties, Properties debziumProperties, String serverTimeZone) {
         return new MySqlSourceConfigFactory()
                 .startupOptions(StartupOptions.initial())
                 .databaseList("fakeDb")
@@ -78,7 +130,8 @@ class DebeziumUtilsTest {
                 .connectTimeout(Duration.ofSeconds(20))
                 .username("fakeUser")
                 .password("fakePw")
-                .serverTimeZone(ZoneId.of("UTC").toString())
+                .serverTimeZone(serverTimeZone)
+                .debeziumProperties(debziumProperties)
                 .jdbcProperties(jdbcProperties)
                 .createConfig(0);
     }
