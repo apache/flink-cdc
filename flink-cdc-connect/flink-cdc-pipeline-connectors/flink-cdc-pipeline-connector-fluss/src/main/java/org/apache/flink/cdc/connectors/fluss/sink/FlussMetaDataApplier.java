@@ -31,12 +31,16 @@ import org.apache.flink.cdc.common.sink.ExistingTableSchemaExpansionSupport;
 import org.apache.flink.cdc.common.sink.MetadataApplier;
 import org.apache.flink.cdc.common.types.DataType;
 import org.apache.flink.table.api.ValidationException;
+import org.apache.flink.util.IOUtils;
 
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidAlterTableException;
+import org.apache.fluss.exception.InvalidServerTypeException;
+import org.apache.fluss.exception.NotCoordinatorLeaderException;
+import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -56,10 +60,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.apache.flink.cdc.common.event.SchemaChangeEventType.CREATE_TABLE;
 import static org.apache.flink.cdc.common.event.SchemaChangeEventType.DROP_TABLE;
+import static org.apache.flink.cdc.common.utils.Preconditions.checkState;
 import static org.apache.flink.cdc.connectors.fluss.utils.FlussConversions.toCdcSchema;
 import static org.apache.flink.cdc.connectors.fluss.utils.FlussConversions.toCdcType;
 import static org.apache.flink.cdc.connectors.fluss.utils.FlussConversions.toFlussTable;
@@ -73,6 +83,14 @@ public class FlussMetaDataApplier implements MetadataApplier, ExistingTableSchem
     // Zero jitter keeps the backoff sequence deterministic for tests.
     private static final ExponentialBackoff SCHEMA_READ_BACKOFF =
             new ExponentialBackoff(100L, 2, 400L, 0.0);
+    private static final int MAX_RPC_RETRIES = 2;
+    private static final ExponentialBackoff RPC_BACKOFF =
+            new ExponentialBackoff(250L, 2, 1000L, 0.2);
+
+    private transient Connection connection;
+    private transient Admin admin;
+    private boolean closed;
+
     private final Configuration flussClientConfig;
     private final Map<String, String> tableProperties;
     private final Map<String, List<String>> bucketKeysMap;
@@ -117,14 +135,15 @@ public class FlussMetaDataApplier implements MetadataApplier, ExistingTableSchem
     }
 
     @Override
-    public Optional<Schema> getExistingTableSchema(TableId tableId) {
+    public synchronized Optional<Schema> getExistingTableSchema(TableId tableId) {
+        checkOpen();
         TablePath tablePath = new TablePath(tableId.getSchemaName(), tableId.getTableName());
-        try (Connection connection = ConnectionFactory.createConnection(flussClientConfig);
-                Admin admin = connection.getAdmin()) {
-            if (!admin.tableExists(tablePath).get()) {
+        try {
+            Admin admin = getOrCreateAdmin();
+            if (!read(() -> admin.tableExists(tablePath))) {
                 return Optional.empty();
             }
-            TableInfo tableInfo = admin.getTableInfo(tablePath).get();
+            TableInfo tableInfo = read(() -> admin.getTableInfo(tablePath));
             return Optional.of(toCdcSchema(tableInfo.getSchema(), tableInfo.getPartitionKeys()));
         } catch (Exception e) {
             throw new RuntimeException("Failed to get Fluss table schema for " + tableId, e);
@@ -146,7 +165,8 @@ public class FlussMetaDataApplier implements MetadataApplier, ExistingTableSchem
     }
 
     @Override
-    public void applySchemaChange(SchemaChangeEvent schemaChangeEvent) {
+    public synchronized void applySchemaChange(SchemaChangeEvent schemaChangeEvent) {
+        checkOpen();
         LOG.info("fluss metadata applier receive schemaChangeEvent {}", schemaChangeEvent);
         if (schemaChangeEvent instanceof CreateTableEvent) {
             CreateTableEvent createTableEvent = (CreateTableEvent) schemaChangeEvent;
@@ -165,8 +185,8 @@ public class FlussMetaDataApplier implements MetadataApplier, ExistingTableSchem
     }
 
     private void applyCreateTable(CreateTableEvent event) {
-        try (Connection connection = ConnectionFactory.createConnection(flussClientConfig);
-                Admin admin = connection.getAdmin()) {
+        try {
+            Admin admin = getOrCreateAdmin();
             TableId tableId = event.tableId();
             TablePath tablePath = new TablePath(tableId.getSchemaName(), tableId.getTableName());
             String tableIdentifier = tablePath.getDatabaseName() + "." + tablePath.getTableName();
@@ -176,11 +196,14 @@ public class FlussMetaDataApplier implements MetadataApplier, ExistingTableSchem
             fullTableProperties.putAll(event.getSchema().options());
             TableDescriptor inferredFlussTable =
                     toFlussTable(event.getSchema(), bucketKeys, bucketNum, fullTableProperties);
-            admin.createDatabase(tablePath.getDatabaseName(), DatabaseDescriptor.EMPTY, true);
-            if (!admin.tableExists(tablePath).get()) {
-                admin.createTable(tablePath, inferredFlussTable, false).get();
+            if (!read(() -> admin.tableExists(tablePath))) {
+                String database = tablePath.getDatabaseName();
+                if (!read(() -> admin.databaseExists(database))) {
+                    write(() -> admin.createDatabase(database, DatabaseDescriptor.EMPTY, true));
+                }
+                write(() -> admin.createTable(tablePath, inferredFlussTable, false));
             } else {
-                TableInfo currentTableInfo = admin.getTableInfo(tablePath).get();
+                TableInfo currentTableInfo = read(() -> admin.getTableInfo(tablePath));
                 // sanity check to prevent unexpected table schema evolution.
                 sanityCheck(
                         inferredFlussTable,
@@ -194,11 +217,11 @@ public class FlussMetaDataApplier implements MetadataApplier, ExistingTableSchem
     }
 
     private void applyDropTable(DropTableEvent event) {
-        try (Connection connection = ConnectionFactory.createConnection(flussClientConfig);
-                Admin admin = connection.getAdmin()) {
+        try {
+            Admin admin = getOrCreateAdmin();
             TableId tableId = event.tableId();
             TablePath tablePath = new TablePath(tableId.getSchemaName(), tableId.getTableName());
-            admin.dropTable(tablePath, true).get();
+            write(() -> admin.dropTable(tablePath, true));
         } catch (Exception e) {
             LOG.error("Failed to apply schema change {}", event, e);
             throw new RuntimeException(e);
@@ -227,8 +250,8 @@ public class FlussMetaDataApplier implements MetadataApplier, ExistingTableSchem
                                             TableChange.ColumnPosition.last()));
                         });
 
-        try (Connection connection = ConnectionFactory.createConnection(flussClientConfig);
-                Admin admin = connection.getAdmin()) {
+        try {
+            Admin admin = getOrCreateAdmin();
             TableId tableId = event.tableId();
             TablePath tablePath = new TablePath(tableId.getSchemaName(), tableId.getTableName());
             applyAddColumnChanges(admin, tablePath, tableChanges);
@@ -242,24 +265,111 @@ public class FlussMetaDataApplier implements MetadataApplier, ExistingTableSchem
         }
     }
 
+    private <T> T read(Supplier<CompletableFuture<T>> request)
+            throws ExecutionException, InterruptedException {
+        return executeWithRetry(request, RetriableException.class::isInstance);
+    }
+
+    private void write(Supplier<CompletableFuture<Void>> request)
+            throws ExecutionException, InterruptedException {
+        // These failures occur before execution. A timeout or disconnect can hide a committed DDL.
+        executeWithRetry(
+                request,
+                cause ->
+                        cause instanceof NotCoordinatorLeaderException
+                                || cause instanceof InvalidServerTypeException);
+    }
+
+    private <T> T executeWithRetry(
+            Supplier<CompletableFuture<T>> request, Predicate<Throwable> retryable)
+            throws ExecutionException, InterruptedException {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                if (attempt > 0) {
+                    awaitRetry(RPC_BACKOFF.backoff(attempt - 1));
+                }
+                return request.get().get();
+            } catch (ExecutionException | RuntimeException e) {
+                Throwable cause = ExceptionUtils.stripFutureException(e);
+                if (attempt >= MAX_RPC_RETRIES || !retryable.test(cause)) {
+                    throw e;
+                }
+                LOG.warn(
+                        "Retrying Fluss metadata request (retry {}/{}): {}",
+                        attempt + 1,
+                        MAX_RPC_RETRIES,
+                        cause.toString());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw e;
+            }
+        }
+    }
+
+    private void awaitRetry(long delayMillis) throws InterruptedException {
+        // Release the applier monitor so close() can cancel a pending retry.
+        long remaining = TimeUnit.MILLISECONDS.toNanos(delayMillis);
+        long deadline = System.nanoTime() + remaining;
+        while (!closed && remaining > 0) {
+            TimeUnit.NANOSECONDS.timedWait(this, remaining);
+            remaining = deadline - System.nanoTime();
+        }
+        checkOpen();
+    }
+
+    private void checkOpen() {
+        checkState(!closed, "Fluss metadata applier is closed.");
+    }
+
+    private Admin getOrCreateAdmin() throws Exception {
+        if (admin == null) {
+            Connection newConnection = ConnectionFactory.createConnection(flussClientConfig);
+            try {
+                admin = newConnection.getAdmin();
+                connection = newConnection;
+            } catch (Exception e) {
+                try {
+                    newConnection.close();
+                } catch (Exception closeException) {
+                    e.addSuppressed(closeException);
+                }
+                throw e;
+            }
+        }
+        return admin;
+    }
+
+    @Override
+    public synchronized void close() throws Exception {
+        closed = true;
+        notifyAll();
+        Connection connectionToClose = connection;
+        Admin adminToClose = admin;
+        connection = null;
+        admin = null;
+        IOUtils.closeAll(adminToClose, connectionToClose);
+    }
+
     @VisibleForTesting
-    void applyAddColumnChanges(Admin admin, TablePath tablePath, List<TableChange> tableChanges)
-            throws Exception {
+    synchronized void applyAddColumnChanges(
+            Admin admin, TablePath tablePath, List<TableChange> tableChanges) throws Exception {
+        checkOpen();
         if (tableChanges.isEmpty()) {
             return;
         }
-        tableChanges = getRemainingChanges(admin.getTableInfo(tablePath).get(), tableChanges);
-        if (tableChanges.isEmpty()) {
+        List<TableChange> missing =
+                getRemainingChanges(read(() -> admin.getTableInfo(tablePath)), tableChanges);
+        if (missing.isEmpty()) {
             return;
         }
         try {
-            admin.alterTable(tablePath, tableChanges, false).get();
+            write(() -> admin.alterTable(tablePath, missing, false));
         } catch (Exception e) {
             List<TableChange> remainingChanges =
-                    reconcileWithTargetSchema(admin, tablePath, tableChanges, e);
+                    reconcileWithTargetSchema(admin, tablePath, missing, e);
             if (!remainingChanges.isEmpty()) {
                 // Reconcile once; concurrent changes or further stale reads must fail normally.
-                admin.alterTable(tablePath, remainingChanges, false).get();
+                write(() -> admin.alterTable(tablePath, remainingChanges, false));
             }
         }
     }
@@ -276,16 +386,16 @@ public class FlussMetaDataApplier implements MetadataApplier, ExistingTableSchem
             throw cause;
         }
         List<TableChange> remainingChanges =
-                getRemainingChanges(admin.getTableInfo(tablePath).get(), tableChanges);
+                getRemainingChanges(read(() -> admin.getTableInfo(tablePath)), tableChanges);
         // alterTable is served by the CoordinatorServer while getTableInfo is served by a random
         // TabletServer reading ZooKeeper without sync(), so the read can lag behind the write that
         // made this ADD fail. Retry before concluding the failure is unrelated to a replay.
         for (int attempt = 0;
                 remainingChanges.size() == tableChanges.size() && attempt < MAX_SCHEMA_READ_RETRIES;
                 attempt++) {
-            Thread.sleep(SCHEMA_READ_BACKOFF.backoff(attempt));
+            awaitRetry(SCHEMA_READ_BACKOFF.backoff(attempt));
             remainingChanges =
-                    getRemainingChanges(admin.getTableInfo(tablePath).get(), tableChanges);
+                    getRemainingChanges(read(() -> admin.getTableInfo(tablePath)), tableChanges);
         }
         if (remainingChanges.size() == tableChanges.size()) {
             // Nothing was already applied, so the failure cannot be a replay.
