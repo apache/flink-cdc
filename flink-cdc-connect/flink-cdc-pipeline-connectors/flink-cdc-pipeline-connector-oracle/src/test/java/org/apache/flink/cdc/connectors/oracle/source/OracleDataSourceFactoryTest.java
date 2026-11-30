@@ -37,16 +37,22 @@ import static org.apache.flink.cdc.connectors.oracle.source.OracleDataSourceOpti
 import static org.apache.flink.cdc.connectors.oracle.source.OracleDataSourceOptions.PORT;
 import static org.apache.flink.cdc.connectors.oracle.source.OracleDataSourceOptions.TABLES;
 import static org.apache.flink.cdc.connectors.oracle.source.OracleDataSourceOptions.USERNAME;
+import static org.apache.flink.cdc.connectors.oracle.source.OracleSourceTestBase.CONNECTOR_PWD;
+import static org.apache.flink.cdc.connectors.oracle.source.OracleSourceTestBase.CONNECTOR_USER;
+import static org.apache.flink.cdc.connectors.oracle.source.OracleSourceTestBase.LOG;
+import static org.apache.flink.cdc.connectors.oracle.source.OracleSourceTestBase.ORACLE_CONTAINER;
+import static org.apache.flink.cdc.connectors.oracle.source.OracleSourceTestBase.createAndInitialize;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Unit tests for {@link OracleDataSourceFactory}. */
-public class OracleDataSourceFactoryTest extends OracleSourceTestBase {
+public class OracleDataSourceFactoryTest {
 
     @BeforeAll
-    public static void beforeClass() {
+    public static void beforeClass() throws Exception {
         LOG.info("Starting oracle19c containers...");
         Startables.deepStart(Stream.of(ORACLE_CONTAINER)).join();
+        createAndInitialize("product.sql");
         LOG.info("Container oracle19c is started.");
     }
 

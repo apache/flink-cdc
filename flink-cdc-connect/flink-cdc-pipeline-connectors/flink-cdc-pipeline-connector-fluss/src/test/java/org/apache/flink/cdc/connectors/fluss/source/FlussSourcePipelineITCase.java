@@ -131,7 +131,6 @@ public class FlussSourcePipelineITCase {
 
     @BeforeEach
     void before() throws Exception {
-        waitForFlussClusterReady();
         String bootstrapServers = FLUSS_CLUSTER_EXTENSION.getBootstrapServers();
         tBatchEnv =
                 TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
@@ -2063,24 +2062,6 @@ public class FlussSourcePipelineITCase {
             fields.add(stringifyValue(fieldType, fieldGetter.getFieldOrNull(row)));
         }
         return fields.toString();
-    }
-
-    private void waitForFlussClusterReady() throws Exception {
-        int maxRetries = 30;
-        int retryIntervalMs = 1000;
-        Exception lastException = null;
-        for (int i = 0; i < maxRetries; i++) {
-            try (Connection connection =
-                    ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
-                return;
-            } catch (Exception e) {
-                lastException = e;
-                Thread.sleep(retryIntervalMs);
-            }
-        }
-        throw new IllegalStateException(
-                "Failed to connect to Fluss cluster after " + maxRetries + " attempts",
-                lastException);
     }
 
     private static org.apache.fluss.config.Configuration initConfig() {
