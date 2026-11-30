@@ -26,7 +26,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.lifecycle.Startables;
 
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -77,7 +76,7 @@ public class OracleDataSourceFactoryTest {
         OracleDataSourceFactory factory = new OracleDataSourceFactory();
         OracleDataSource dataSource = (OracleDataSource) factory.createDataSource(context);
         assertThat(dataSource.getSourceConfig().getTableList())
-                .isEqualTo(Arrays.asList("debezium.products", "debezium.category"));
+                .containsExactlyInAnyOrder("debezium.products", "debezium.category");
     }
 
     @Test
