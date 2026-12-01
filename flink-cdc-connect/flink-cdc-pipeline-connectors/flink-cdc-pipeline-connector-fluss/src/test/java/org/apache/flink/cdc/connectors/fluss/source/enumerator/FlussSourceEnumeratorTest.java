@@ -32,8 +32,6 @@ import org.apache.flink.cdc.connectors.fluss.source.reader.LeaseContext;
 import org.apache.flink.cdc.connectors.fluss.source.split.FlussHybridSnapshotLogSplit;
 import org.apache.flink.cdc.connectors.fluss.source.split.FlussLogSplit;
 import org.apache.flink.cdc.connectors.fluss.source.split.FlussSplitBase;
-import org.apache.flink.table.api.EnvironmentSettings;
-import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.util.FlinkRuntimeException;
 
 import org.apache.fluss.client.Connection;
@@ -42,12 +40,16 @@ import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.batch.BatchScanUtils;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.types.DataTypes;
@@ -67,13 +69,13 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
-import static org.apache.fluss.config.ConfigOptions.BOOTSTRAP_SERVERS;
-import static org.apache.fluss.server.testutils.FlussClusterExtension.BUILTIN_DATABASE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -103,27 +105,25 @@ class FlussSourceEnumeratorTest {
                     .setNumOfTabletServers(3)
                     .build();
 
-    private TableEnvironment tBatchEnv;
+    private Connection fixtureConnection;
 
     @BeforeEach
     void before() throws Exception {
-        waitForFlussClusterReady();
-        String bootstrapServers = FLUSS_CLUSTER_EXTENSION.getBootstrapServers();
-        tBatchEnv =
-                TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
-        tBatchEnv.executeSql(
-                String.format(
-                        "CREATE CATALOG test_catalog WITH ('type' = 'fluss', '%s' = '%s')",
-                        BOOTSTRAP_SERVERS.key(), bootstrapServers));
-        tBatchEnv.executeSql("USE CATALOG test_catalog");
-        tBatchEnv.executeSql("CREATE DATABASE " + DATABASE_NAME);
-        tBatchEnv.useDatabase(DATABASE_NAME);
+        fixtureConnection =
+                ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig());
+        fixtureConnection
+                .getAdmin()
+                .createDatabase(DATABASE_NAME, DatabaseDescriptor.EMPTY, false)
+                .get();
     }
 
     @AfterEach
-    void after() {
-        tBatchEnv.useDatabase(BUILTIN_DATABASE);
-        tBatchEnv.executeSql(String.format("DROP DATABASE %s CASCADE", DATABASE_NAME));
+    void after() throws Exception {
+        try {
+            fixtureConnection.getAdmin().dropDatabase(DATABASE_NAME, true, true).get();
+        } finally {
+            fixtureConnection.close();
+        }
     }
 
     // =====================================================================
@@ -229,7 +229,10 @@ class FlussSourceEnumeratorTest {
                 assertThat(assignedTableNames(context)).containsExactlyInAnyOrder(tableA, tableB);
                 int assignmentsAfterFirst = context.getSplitsAssignmentSequence().size();
 
-                tBatchEnv.executeSql(String.format("DROP TABLE %s", tableB)).await();
+                fixtureConnection
+                        .getAdmin()
+                        .dropTable(TablePath.of(DATABASE_NAME, tableB), false)
+                        .get();
                 runDiscoveryCycle(context);
 
                 assertThat(context.getSplitsAssignmentSequence()).hasSize(assignmentsAfterFirst);
@@ -271,7 +274,10 @@ class FlussSourceEnumeratorTest {
                 runDiscoveryCycle(context);
 
                 TablePath tablePath = TablePath.of(DATABASE_NAME, tableB);
-                tBatchEnv.executeSql(String.format("DROP TABLE %s", tableB)).await();
+                fixtureConnection
+                        .getAdmin()
+                        .dropTable(TablePath.of(DATABASE_NAME, tableB), false)
+                        .get();
                 runDiscoveryCycle(context);
                 long firstRequestId =
                         latestSubscriptionEvent(context, 0)
@@ -292,7 +298,10 @@ class FlussSourceEnumeratorTest {
 
                 createPkTable(tableB);
                 runDiscoveryCycle(context);
-                tBatchEnv.executeSql(String.format("DROP TABLE %s", tableB)).await();
+                fixtureConnection
+                        .getAdmin()
+                        .dropTable(TablePath.of(DATABASE_NAME, tableB), false)
+                        .get();
                 runDiscoveryCycle(context);
                 long secondRequestId =
                         latestSubscriptionEvent(context, 0)
@@ -305,7 +314,10 @@ class FlussSourceEnumeratorTest {
 
                 createPkTable(tableB);
                 runDiscoveryCycle(context);
-                tBatchEnv.executeSql(String.format("DROP TABLE %s", tableB)).await();
+                fixtureConnection
+                        .getAdmin()
+                        .dropTable(TablePath.of(DATABASE_NAME, tableB), false)
+                        .get();
                 runDiscoveryCycle(context);
                 long thirdRequestId =
                         latestSubscriptionEvent(context, 0)
@@ -349,12 +361,7 @@ class FlussSourceEnumeratorTest {
                 runDiscoveryCycle(context);
 
                 TablePath tablePath = TablePath.of(DATABASE_NAME, targetTable);
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 runDiscoveryCycle(context);
                 long requestId =
                         latestSubscriptionEvent(context, 0)
@@ -425,19 +432,9 @@ class FlussSourceEnumeratorTest {
     @Test
     void testDroppedPartitionDoesNotCreateTableRemovalTombstone() throws Throwable {
         String tableName = "partition_still_subscribed";
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "CREATE TABLE %s (id INT, ds STRING, val STRING, "
-                                        + "PRIMARY KEY (id, ds) NOT ENFORCED) PARTITIONED BY (ds)",
-                                tableName))
-                .await();
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "INSERT INTO %s VALUES (1, '20260904', 'first'), (2, '20260905', 'second')",
-                                tableName))
-                .await();
+        createPartitionedPkTable(tableName, null);
+        insertPartitionRow(tableName, 1, "20260904", "first");
+        insertPartitionRow(tableName, 2, "20260905", "second");
 
         try (MockSplitEnumeratorContext<FlussSplitBase> context =
                         new MockSplitEnumeratorContext<>(NUM_READERS);
@@ -579,7 +576,10 @@ class FlussSourceEnumeratorTest {
                 assertThat(latestSubscriptionEvent(context, 0).getSubscribedPhysicalTablePaths())
                         .isEmpty();
 
-                tBatchEnv.executeSql(String.format("DROP TABLE %s", tableName)).await();
+                fixtureConnection
+                        .getAdmin()
+                        .dropTable(TablePath.of(DATABASE_NAME, tableName), false)
+                        .get();
                 runDiscoveryCycle(context);
 
                 TableSubscriptionEvent removal = latestSubscriptionEvent(context, 0);
@@ -742,7 +742,10 @@ class FlussSourceEnumeratorTest {
                                 .getPendingPartitionRemovalRequests()
                                 .get(expired);
 
-                tBatchEnv.executeSql(String.format("DROP TABLE %s", tableName)).await();
+                fixtureConnection
+                        .getAdmin()
+                        .dropTable(TablePath.of(DATABASE_NAME, tableName), false)
+                        .get();
                 runDiscoveryCycle(context);
                 TableSubscriptionEvent removal = latestSubscriptionEvent(context, 0);
                 assertThat(removal.getPendingPartitionRemovalRequests()).isEmpty();
@@ -1549,10 +1552,7 @@ class FlussSourceEnumeratorTest {
     void testRestorePendingLatestSplitPreservesStartingOffsetAfterRescale() throws Throwable {
         String tableName = "restore_pending_latest";
         createPkTable(tableName);
-        tBatchEnv
-                .executeSql(
-                        String.format("INSERT INTO %s VALUES (1, 'before-checkpoint')", tableName))
-                .await();
+        upsertRow(tableName, GenericRow.of(1, BinaryString.fromString("before-checkpoint")));
 
         AtomicInteger offsetInitializationCount = new AtomicInteger();
         OffsetsInitializer latestOffsetsInitializer = OffsetsInitializer.latest();
@@ -1591,10 +1591,7 @@ class FlussSourceEnumeratorTest {
             }
         }
 
-        tBatchEnv
-                .executeSql(
-                        String.format("INSERT INTO %s VALUES (2, 'after-checkpoint')", tableName))
-                .await();
+        upsertRow(tableName, GenericRow.of(2, BinaryString.fromString("after-checkpoint")));
 
         int originalOwner =
                 FlussSourceEnumerator.getSplitOwner(
@@ -1654,9 +1651,7 @@ class FlussSourceEnumeratorTest {
     void testRestoreHybridSplitKeepsCheckpointedSnapshotAvailable() throws Throwable {
         String tableName = "restore_snapshot_lease";
         createPkTable(tableName);
-        tBatchEnv
-                .executeSql(String.format("INSERT INTO %s VALUES (1, 'checkpointed')", tableName))
-                .await();
+        upsertRow(tableName, GenericRow.of(1, BinaryString.fromString("checkpointed")));
 
         TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
         FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tablePath);
@@ -1689,15 +1684,9 @@ class FlussSourceEnumeratorTest {
             }
         }
 
-        tBatchEnv
-                .executeSql(
-                        String.format("INSERT INTO %s VALUES (2, 'newer-snapshot-1')", tableName))
-                .await();
+        upsertRow(tableName, GenericRow.of(2, BinaryString.fromString("newer-snapshot-1")));
         FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tablePath);
-        tBatchEnv
-                .executeSql(
-                        String.format("INSERT INTO %s VALUES (3, 'newer-snapshot-2')", tableName))
-                .await();
+        upsertRow(tableName, GenericRow.of(3, BinaryString.fromString("newer-snapshot-2")));
         FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tablePath);
 
         try (MockSplitEnumeratorContext<FlussSplitBase> restoredContext =
@@ -1931,12 +1920,7 @@ class FlussSourceEnumeratorTest {
                                 .findFirst()
                                 .orElseThrow(AssertionError::new);
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
 
                 runDiscoveryCycle(context);
 
@@ -2018,12 +2002,7 @@ class FlussSourceEnumeratorTest {
                                 .orElseThrow(AssertionError::new);
                 TablePath tablePath = TablePath.of(DATABASE_NAME, targetTable);
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 runDiscoveryCycle(context);
                 long oldRequestId =
                         latestSubscriptionEvent(context, 0)
@@ -2098,12 +2077,7 @@ class FlussSourceEnumeratorTest {
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
                 assertThat(context.getOneTimeCallables()).hasSize(2);
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
                 long requestId =
                         latestSubscriptionEvent(context, 0)
@@ -2156,12 +2130,7 @@ class FlussSourceEnumeratorTest {
                 registerAllReaders(context, enumerator);
 
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
                 context.runNextOneTimeCallable();
 
@@ -2204,12 +2173,7 @@ class FlussSourceEnumeratorTest {
                 registerAllReaders(context, enumerator);
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
 
                 TablePath tablePath = TablePath.of(DATABASE_NAME, targetTable);
@@ -2249,12 +2213,7 @@ class FlussSourceEnumeratorTest {
                 registerAllReaders(context, enumerator);
                 runDiscoveryCycle(context);
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 runDiscoveryCycle(context);
                 oldRequestId =
                         latestSubscriptionEvent(context, 0)
@@ -2317,12 +2276,7 @@ class FlussSourceEnumeratorTest {
                 registerAllReaders(context, enumerator);
                 runDiscoveryCycle(context);
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 runDiscoveryCycle(context);
                 restoredState = enumerator.snapshotState(1L);
             } finally {
@@ -2380,12 +2334,7 @@ class FlussSourceEnumeratorTest {
                 registerAllReaders(context, enumerator);
 
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, removedTable))
-                        .await();
+                deleteSubscription(subscriptionTable, removedTable);
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
 
                 TablePath removedTablePath = TablePath.of(DATABASE_NAME, removedTable);
@@ -2438,12 +2387,7 @@ class FlussSourceEnumeratorTest {
                 assertThat(enumerator.pendingKvSnapshotBucketsForTesting())
                         .containsExactly(split.getTableBucket());
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 runDiscoveryCycle(context);
 
                 assertThat(enumerator.pendingKvSnapshotBucketsForTesting()).isEmpty();
@@ -2662,95 +2606,99 @@ class FlussSourceEnumeratorTest {
     }
 
     private void createPkTable(String tableName) throws Exception {
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "CREATE TABLE %s (id INT, val STRING, PRIMARY KEY (id) NOT ENFORCED)",
-                                tableName))
-                .await();
+        createPkTable(tableName, null);
     }
 
-    private void createPkTable(String tableName, int bucketCount) throws Exception {
-        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
-        try (Connection connection =
-                ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
-            connection
-                    .getAdmin()
-                    .createTable(
-                            tablePath,
-                            TableDescriptor.builder()
-                                    .schema(
-                                            org.apache.fluss.metadata.Schema.newBuilder()
-                                                    .column("id", DataTypes.INT())
-                                                    .column("val", DataTypes.STRING())
-                                                    .primaryKey("id")
-                                                    .build())
-                                    .distributedBy(bucketCount, "id")
-                                    .build(),
-                            false)
-                    .get();
+    private void createPkTable(String tableName, Integer bucketCount) throws Exception {
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(
+                                org.apache.fluss.metadata.Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("val", DataTypes.STRING())
+                                        .primaryKey("id")
+                                        .build());
+        if (bucketCount != null) {
+            builder.distributedBy(bucketCount, "id");
         }
+        fixtureConnection
+                .getAdmin()
+                .createTable(TablePath.of(DATABASE_NAME, tableName), builder.build(), false)
+                .get();
     }
 
-    private void createPartitionedPkTable(String tableName, int numBuckets) throws Exception {
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "CREATE TABLE %s (id INT, ds STRING, val STRING, "
-                                        + "PRIMARY KEY (id, ds) NOT ENFORCED) PARTITIONED BY (ds) "
-                                        + "WITH ('bucket.num' = '%d')",
-                                tableName, numBuckets))
-                .await();
+    private void createPartitionedPkTable(String tableName, Integer numBuckets) throws Exception {
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(
+                                org.apache.fluss.metadata.Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("ds", DataTypes.STRING())
+                                        .column("val", DataTypes.STRING())
+                                        .primaryKey("id", "ds")
+                                        .build())
+                        .partitionedBy("ds");
+        if (numBuckets != null) {
+            builder.distributedBy(numBuckets, "id");
+        }
+        fixtureConnection
+                .getAdmin()
+                .createTable(TablePath.of(DATABASE_NAME, tableName), builder.build(), false)
+                .get();
     }
 
     private void insertPartitionRow(String tableName, int id, String partitionValue, String val)
             throws Exception {
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "INSERT INTO %s VALUES (%d, '%s', '%s')",
-                                tableName, id, partitionValue, val))
-                .await();
+        upsertRow(
+                tableName,
+                GenericRow.of(
+                        id, BinaryString.fromString(partitionValue), BinaryString.fromString(val)));
     }
 
     private void createSubscriptionTable(String tableName) throws Exception {
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "CREATE TABLE %s (table_name STRING, PRIMARY KEY (table_name) NOT ENFORCED)",
-                                tableName))
-                .await();
+        fixtureConnection
+                .getAdmin()
+                .createTable(
+                        TablePath.of(DATABASE_NAME, tableName),
+                        TableDescriptor.builder()
+                                .schema(
+                                        org.apache.fluss.metadata.Schema.newBuilder()
+                                                .column("table_name", DataTypes.STRING())
+                                                .primaryKey("table_name")
+                                                .build())
+                                .build(),
+                        false)
+                .get();
     }
 
     private void insertSubscription(String subscriptionTable, String targetTable) throws Exception {
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "INSERT INTO %s VALUES ('%s.%s')",
-                                subscriptionTable, DATABASE_NAME, targetTable))
-                .await();
+        upsertRow(
+                subscriptionTable,
+                GenericRow.of(BinaryString.fromString(DATABASE_NAME + "." + targetTable)));
+    }
+
+    private void deleteSubscription(String subscriptionTable, String targetTable) throws Exception {
+        writeRow(
+                subscriptionTable,
+                GenericRow.of(BinaryString.fromString(DATABASE_NAME + "." + targetTable)),
+                true);
+    }
+
+    private void upsertRow(String tableName, GenericRow row) throws Exception {
+        writeRow(tableName, row, false);
+    }
+
+    private void writeRow(String tableName, GenericRow row, boolean delete) throws Exception {
+        try (Table table = fixtureConnection.getTable(TablePath.of(DATABASE_NAME, tableName))) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            CompletableFuture<?> result = delete ? writer.delete(row) : writer.upsert(row);
+            writer.flush();
+            result.get(10, TimeUnit.SECONDS);
+        }
     }
 
     private static String fqnRegex(String database, String tablePattern) {
         return Pattern.quote(database) + "\\." + tablePattern;
-    }
-
-    private void waitForFlussClusterReady() throws Exception {
-        int maxRetries = 30;
-        int retryIntervalMs = 1000;
-        Exception lastException = null;
-        for (int i = 0; i < maxRetries; i++) {
-            try (Connection connection =
-                    ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
-                return;
-            } catch (Exception e) {
-                lastException = e;
-                Thread.sleep(retryIntervalMs);
-            }
-        }
-        throw new IllegalStateException(
-                "Failed to connect to Fluss cluster after " + maxRetries + " attempts",
-                lastException);
     }
 
     private static org.apache.fluss.config.Configuration initConfig() {

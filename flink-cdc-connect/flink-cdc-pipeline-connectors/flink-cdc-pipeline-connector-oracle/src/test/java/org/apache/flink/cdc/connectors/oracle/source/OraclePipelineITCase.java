@@ -65,6 +65,7 @@ import org.apache.flink.util.CloseableIterator;
 
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.MethodOrderer;
@@ -108,6 +109,8 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
     private final StreamExecutionEnvironment env =
             StreamExecutionEnvironment.getExecutionEnvironment();
 
+    private CloseableIterator<Event> events;
+
     @BeforeAll
     public static void startContainers() {
         LOG.info("Starting containers...");
@@ -125,10 +128,26 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
     @BeforeEach
     public void before() throws Exception {
         TestValuesTableFactory.clearAllData();
+        createAndInitialize("product.sql");
         env.setParallelism(1);
         RestartStrategyUtils.configureNoRestartStrategy(env);
-        Connection conn = getJdbcConnectionAsDBA();
-        conn.createStatement().execute("GRANT ANALYZE ANY TO " + CONNECTOR_USER);
+        try (Connection connection = getJdbcConnectionAsDBA();
+                Statement statement = connection.createStatement()) {
+            statement.execute("GRANT ANALYZE ANY TO " + CONNECTOR_USER);
+            // The pipeline snapshot fixture expects the original drill-bit weight.
+            statement.execute("UPDATE DEBEZIUM.PRODUCTS SET WEIGHT = 0.8 WHERE ID = 103");
+        }
+    }
+
+    @AfterEach
+    public void after() throws Exception {
+        try {
+            if (events != null) {
+                events.close();
+            }
+        } finally {
+            env.close();
+        }
     }
 
     @Test
@@ -165,14 +184,13 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
                                         context.getFactoryConfiguration(),
                                         new ArrayList<>())
                                 .getEventSourceProvider();
-        CloseableIterator<Event> events =
+        events =
                 env.fromSource(
                                 sourceProvider.getSource(),
                                 WatermarkStrategy.noWatermarks(),
                                 OracleDataSourceFactory.IDENTIFIER,
                                 new EventTypeInfo())
                         .executeAndCollect();
-        Thread.sleep(150_000);
 
         TableId tableId = TableId.tableId("DEBEZIUM", "PRODUCTS");
         List<Event> expected = new ArrayList<>();
@@ -187,6 +205,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
                                 })
                         .collect(Collectors.toList());
         expected.addAll(expectedSnapshot);
+        List<Event> actual = fetchResults(events, expected.size());
         try (Connection connection = getJdbcConnection();
                 Statement statement = connection.createStatement()) {
             expected.addAll(executeAlterAndProvideExpected(tableId, statement));
@@ -583,7 +602,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
                     String.format("ALTER TABLE %s.PRODUCTS DROP COLUMN COLS35", "DEBEZIUM"));
             expected.add(new DropColumnEvent(tableId, Collections.singletonList("COLS35")));
         }
-        List<Event> actual = fetchResults(events, expected.size());
+        actual.addAll(fetchResults(events, expected.size() - actual.size()));
         List<String> actualStr = actual.stream().map(Object::toString).collect(Collectors.toList());
         assertThat(actualStr)
                 .containsExactlyInAnyOrder(
@@ -624,14 +643,13 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
                                         context.getFactoryConfiguration(),
                                         new ArrayList<>())
                                 .getEventSourceProvider();
-        CloseableIterator<Event> events =
+        events =
                 env.fromSource(
                                 sourceProvider.getSource(),
                                 WatermarkStrategy.noWatermarks(),
                                 OracleDataSourceFactory.IDENTIFIER,
                                 new EventTypeInfo())
                         .executeAndCollect();
-        Thread.sleep(150_000);
         TableId tableId = TableId.tableId("DEBEZIUM", "PRODUCTS");
         List<Event> expected = new ArrayList<>();
         expected.add(getProductsCreateTableEvent(tableId));
@@ -645,6 +663,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
                                 })
                         .collect(Collectors.toList());
         expected.addAll(expectedSnapshot);
+        List<Event> actual = fetchResults(events, expected.size());
         try (Connection connection = getJdbcConnection();
                 Statement statement = connection.createStatement()) {
             expected.addAll(executeAlterAndProvideExpected(tableId, statement));
@@ -709,7 +728,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
                     String.format("ALTER TABLE %s.PRODUCTS DROP COLUMN COLS5", "DEBEZIUM"));
             expected.add(new DropColumnEvent(tableId, Collections.singletonList("COLS5")));
         }
-        List<Event> actual = fetchResults(events, expected.size());
+        actual.addAll(fetchResults(events, expected.size() - actual.size()));
         List<String> actualStr = actual.stream().map(Object::toString).collect(Collectors.toList());
         assertThat(actualStr)
                 .containsExactlyInAnyOrder(
@@ -752,14 +771,13 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
                                         context.getFactoryConfiguration(),
                                         new ArrayList<>())
                                 .getEventSourceProvider();
-        CloseableIterator<Event> events =
+        events =
                 env.fromSource(
                                 sourceProvider.getSource(),
                                 WatermarkStrategy.noWatermarks(),
                                 OracleDataSourceFactory.IDENTIFIER,
                                 new EventTypeInfo())
                         .executeAndCollect();
-        Thread.sleep(150_000);
 
         TableId tableId = TableId.tableId("DEBEZIUM", "PRODUCTS");
         CreateTableEvent createTableEvent = getProductsCreateTableEvent(tableId);
@@ -770,7 +788,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
         expectedSnapshot.addAll(getSnapshotExpected(tableId));
 
         List<Event> expectedBinlog = new ArrayList<>();
-        List<Event> actual;
+        List<Event> actual = fetchResultsExcept(events, expectedSnapshot.size());
         try (Connection connection = getJdbcConnection();
                 Statement statement = connection.createStatement()) {
             expectedBinlog.addAll(executeAlterAndProvideExpected(tableId, statement));
@@ -854,7 +872,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
             // we
             // expect, we simply filter them out from expected sets, and assert there's at least
             // one.
-            actual = fetchResultsExcept(events, expectedSnapshot.size() + expectedBinlog.size());
+            actual.addAll(fetchResultsExcept(events, expectedBinlog.size()));
         }
         Map<TableId, List<RecordData.FieldGetter>> fieldGetterMaps = new HashMap<>();
         String tableIdStr = ((CreateTableEvent) actual.get(0)).tableId().toString();
@@ -976,7 +994,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
                         new OracleDataSourceFactory()
                                 .createDataSource(context)
                                 .getEventSourceProvider();
-        CloseableIterator<Event> events =
+        events =
                 env.fromSource(
                                 sourceProvider.getSource(),
                                 WatermarkStrategy.noWatermarks(),
@@ -1114,7 +1132,6 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
         StringBuilder actualStr = getResultString(actual, fieldGetterMaps, true);
         StringBuilder expectedStr = getResultString(expectedBinlog, fieldGetterMaps, true);
         assertThat(actualStr.toString()).isEqualTo(expectedStr.toString());
-        env.close();
     }
 
     @Test
@@ -1135,7 +1152,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
                         new OracleDataSourceFactory()
                                 .createDataSource(context)
                                 .getEventSourceProvider();
-        CloseableIterator<Event> events =
+        events =
                 env.fromSource(
                                 sourceProvider.getSource(),
                                 WatermarkStrategy.noWatermarks(),
@@ -1292,14 +1309,13 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
                                         context.getFactoryConfiguration(),
                                         new ArrayList<>())
                                 .getEventSourceProvider();
-        CloseableIterator<Event> events =
+        events =
                 env.fromSource(
                                 sourceProvider.getSource(),
                                 WatermarkStrategy.noWatermarks(),
                                 OracleDataSourceFactory.IDENTIFIER,
                                 new EventTypeInfo())
                         .executeAndCollect();
-        Thread.sleep(150_000);
         TableId tableId = TableId.tableId("DEBEZIUM", "PRODUCTS");
         List<Event> expected = new ArrayList<>();
         expected.add(getProductsCreateTableEvent(tableId));
@@ -1322,7 +1338,6 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
                 Statement statement = connection.createStatement()) {
             statement.execute(String.format("DELETE FROM %s.PRODUCTS WHERE id = 110", "DEBEZIUM"));
         }
-        env.close();
     }
 
     @Test
@@ -1498,7 +1513,6 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
             statement.execute(String.format("DELETE FROM %s.PRODUCTS WHERE ID = 112 ", "DEBEZIUM"));
             statement.execute(String.format("DELETE FROM %s.PRODUCTS WHERE ID = 113 ", "DEBEZIUM"));
         }
-        Thread.sleep(10000);
 
         List<Event> restoreAfterEvents = new ArrayList<>();
         while (restoreAfterEvents.size() < 3 && restoredIterator.hasNext()) {
