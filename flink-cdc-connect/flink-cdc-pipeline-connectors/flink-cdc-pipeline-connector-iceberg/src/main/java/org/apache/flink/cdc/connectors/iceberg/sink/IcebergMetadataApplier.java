@@ -61,6 +61,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -179,10 +180,14 @@ public class IcebergMetadataApplier implements MetadataApplier {
             org.apache.flink.cdc.common.schema.Schema cdcSchema = event.getSchema();
             List<Types.NestedField> columns = new ArrayList<>();
             Set<Integer> identifierFieldIds = new HashSet<>();
+            // Top-level columns use ids [0, columnCount); nested fields continue from there.
+            AtomicInteger nextNestedFieldId = new AtomicInteger(cdcSchema.getColumnCount());
             for (int index = 0; index < event.getSchema().getColumnCount(); index++) {
                 columns.add(
                         IcebergTypeUtils.convertCdcColumnToIcebergField(
-                                index, (PhysicalColumn) cdcSchema.getColumns().get(index)));
+                                index,
+                                (PhysicalColumn) cdcSchema.getColumns().get(index),
+                                nextNestedFieldId::getAndIncrement));
                 if (cdcSchema.primaryKeys().contains(cdcSchema.getColumns().get(index).getName())) {
                     identifierFieldIds.add(index);
                 }
