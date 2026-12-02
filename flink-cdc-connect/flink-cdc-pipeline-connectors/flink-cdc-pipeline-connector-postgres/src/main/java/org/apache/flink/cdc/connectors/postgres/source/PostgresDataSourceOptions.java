@@ -21,12 +21,32 @@ import org.apache.flink.cdc.common.annotation.Experimental;
 import org.apache.flink.cdc.common.annotation.PublicEvolving;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.ConfigOptions;
+import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 
 import java.time.Duration;
 
 /** Configurations for {@link PostgresDataSource}. */
 @PublicEvolving
 public class PostgresDataSourceOptions {
+
+    public static final ConfigOption<DebeziumChangelogMode> CHANGELOG_MODE =
+            ConfigOptions.key("changelog-mode")
+                    .enumType(DebeziumChangelogMode.class)
+                    .defaultValue(DebeziumChangelogMode.ALL)
+                    .withDescription(
+                            "Changelog mode: 'all' requires REPLICA IDENTITY FULL; 'upsert' emits "
+                                    + "after-only updates and requires a primary key. "
+                                    + "Source column nullability is preserved in both modes.");
+
+    public static final ConfigOption<Boolean> SCAN_DELETE_NON_KEY_NULL_AS_DEFAULT_ENABLED =
+            ConfigOptions.key("scan.delete.non-key-null-as-default.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to fill null NOT NULL non-primary-key fields in upsert DELETE "
+                                    + "events with type-specific placeholders. Only supported with "
+                                    + "changelog-mode='upsert'. These placeholders are not historical values; "
+                                    + "the downstream pipeline must only depend on the primary key for deletes.");
 
     public static final ConfigOption<String> HOSTNAME =
             ConfigOptions.key("hostname")
