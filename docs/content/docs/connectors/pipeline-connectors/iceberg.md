@@ -336,6 +336,11 @@ Data Type Mapping
       <td>VARCHAR(n)</td>
       <td></td>
     </tr>
+    <tr>
+      <td>ARRAY&lt;T&gt;</td>
+      <td>LIST&lt;T&gt;</td>
+      <td>T must be one of the types listed above or ARRAY.</td>
+    </tr>
     </tbody>
 </table>
 </div>
