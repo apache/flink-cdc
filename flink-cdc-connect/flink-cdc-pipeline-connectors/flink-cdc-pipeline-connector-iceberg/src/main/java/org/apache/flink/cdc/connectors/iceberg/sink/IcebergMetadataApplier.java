@@ -336,9 +336,6 @@ public class IcebergMetadataApplier implements MetadataApplier {
                                                                 .getLogicalType())
                                                 .asPrimitiveType();
                                 updateSchema.updateColumn(name, type);
-                                // Relaxing NOT NULL to NULL is always safe; otherwise writing a
-                                // null value into the still-required Iceberg field fails.
-                                // Identifier fields must stay required in Iceberg.
                                 Types.NestedField field = currentSchema.findField(name);
                                 if (newType.isNullable()
                                         && field != null
