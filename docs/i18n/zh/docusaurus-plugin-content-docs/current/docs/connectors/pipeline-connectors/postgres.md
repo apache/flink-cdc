@@ -123,6 +123,20 @@ pipeline:
           <br/>复制槽名称必须符合 <a href="https://www.postgresql.org/docs/current/static/warm-standby.html#STREAMING-REPLICATION-SLOTS-MANIPULATION">PostgreSQL 复制插槽的命名规则</a>, 其规则如下："Each replication slot has a name, which can contain lower-case letters, numbers, and the underscore character."</td>
     </tr>
     <tr>
+      <td>changelog-mode</td>
+      <td>optional</td>
+      <td>all</td>
+      <td>String</td>
+      <td>支持 <code>all</code> 和 <code>upsert</code>。<code>all</code> 要求配置 <code>REPLICA IDENTITY FULL</code>。<code>upsert</code> 要求表具有数据库主键，更新事件只包含更新后的数据。两种模式均保留源表列的 nullability。DELETE 行为和使用限制见下文。</td>
+    </tr>
+    <tr>
+      <td>scan.delete.non-key-null-as-default.enabled</td>
+      <td>optional</td>
+      <td>false</td>
+      <td>Boolean</td>
+      <td>仅支持 <code>changelog-mode: upsert</code>。将 DELETE 事件中为 null 的 NOT NULL 非主键字段填充为对应类型的占位值。这些值不是历史旧值，仅当下游链路删除时只依赖主键才能开启。支持的类型及限制见下文。</td>
+    </tr>
+    <tr>
       <td>decoding.plugin.name</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">(none)</td>
@@ -322,6 +336,62 @@ pipeline:
 
 注意：
 1. 配置选项 `tables` 指定 Postgres CDC 需要采集的表，格式为 `db.schema1.tabe1,db.schema2.table2`，其中所有的 db 需要为同一个 db，这是因为 postgres 链接 url 中需要指定 dbname，目前 cdc 只支持链接一个 db。
+
+## Changelog 模式与 Replica Identity
+
+默认的 `changelog-mode: all` 在更新事件中提供完整的旧行和新行，在删除事件中提供完整的旧行。所有采集表都必须配置 `REPLICA IDENTITY FULL`，例如：
+
+```sql
+ALTER TABLE public.orders REPLICA IDENTITY FULL;
+```
+
+连接器在启动前校验此要求，`snapshot` 启动模式也不例外。相比没有此校验的版本，使用 `DEFAULT` 的表现在会在读取前被拒绝，即使作业只会读取快照行。
+
+如需使用 PostgreSQL 默认的 replica identity，可以配置 upsert 模式：
+
+```yaml
+source:
+  type: postgres
+  # Other connection and table options...
+  changelog-mode: upsert
+```
+
+upsert 模式要求所有采集表都具有数据库主键，仅有 UNIQUE 索引不满足此要求。支持 `REPLICA IDENTITY DEFAULT` 和 `FULL`。当复制标识索引的键列包含所有主键列时，也支持 `USING INDEX`，不支持 `NOTHING`。连接器在启动 source 和分配 split 时校验这些条件，包括恢复和新增表的场景。运行时缺少必要的旧行或删除键时，错误信息也会指出具体表名和操作类型。
+
+快照和插入事件包含新行；更新输出仅包含新行的 `REPLACE` 事件，主键值更新则先输出旧键的 DELETE，再输出新键的 INSERT。删除事件保留旧主键及实际可用的非主键旧值。使用 `DEFAULT` 时非主键旧值通常不可用；使用 `FULL` 时会保留可用的旧值。初始 CDC schema 和后续 schema 变更均保留源表列的 nullability。
+
+默认情况下，DELETE 中 NOT NULL 非主键列的值为 null 或不可用时，会报错并指出表名和列名；nullable 字段保留 null。如果希望保留源表的 NOT NULL 约束，同时允许下游仅按主键删除，可以显式开启：
+
+```yaml
+source:
+  type: postgres
+  # Other connection and table options...
+  changelog-mode: upsert
+  scan.delete.non-key-null-as-default.enabled: true
+```
+
+此选项只填充 DELETE 中为 null 的 NOT NULL 非主键字段，不填充缺失主键、不覆盖实际存在的值、不替换 nullable 字段的 null，也不填充 INSERT/UPDATE 的新行。`all` 模式不允许开启。占位值由输出 CDC 类型确定，不执行源表的 SQL DEFAULT 表达式，也不将其当作历史旧值。
+
+| CDC 类型 | DELETE 占位值 |
+| --- | --- |
+| BOOLEAN | `false` |
+| TINYINT、SMALLINT、INT、BIGINT、FLOAT、DOUBLE、DECIMAL | 零，保留数值类型及 decimal 的 scale |
+| CHAR、VARCHAR / STRING | 空字符串 |
+| BINARY、VARBINARY / BYTES | 空字节数组 |
+| DATE | `1970-01-01` |
+| TIME | `00:00:00` |
+| TIMESTAMP | `1970-01-01 00:00:00` |
+| TIMESTAMP_LTZ、TIMESTAMP_TZ | Unix epoch，TIMESTAMP_TZ 使用 UTC |
+
+其他类型（包括 ARRAY、MAP、ROW 和 VARIANT）不支持占位值，仍会报错并指出具体列。这些值仅满足 CDC 的数据表示要求，不能还原旧值，也不保证满足源库特定类型或下游约束。
+
+upsert 模式只适用于支持仅新行更新和仅主键删除的 sink，transform 必须保留主键。若没有额外状态补全旧值，则不支持依赖可变非主键列的过滤，也不支持在删除时需要非主键值的变换或 sink 分区。例如，当 `amount` 从大于 100 变为小于 100 时，过滤条件 `amount > 100` 无法仅根据新行撤回下游原有记录。此类 pipeline 应使用 `all` 和 `FULL`。
+
+开启 DELETE 占位值不能解除这些限制。例如，删除 `(id=1, amount=200)` 可能输出 `(id=1, amount=0)`，过滤条件 `amount > 100` 会丢弃此删除；软删除变换也可能将占位值作为真实数据写入下游。
+
+在 `REPLICA IDENTITY DEFAULT` 下，更新事件的新行也可能缺少未发生变化的 TOAST 值。Debezium 会提供不可用值占位符，连接器不会重建这些值，普通的整行 upsert 可能将下游原值覆盖为占位符。需要完整 TOAST 值时，请使用 `REPLICA IDENTITY FULL`。详情见 [Debezium TOAST 文档](https://debezium.io/documentation/reference/1.9/connectors/postgresql.html#postgresql-toasted-values)。
+
+从 checkpoint 或 savepoint 恢复时应保持 changelog 模式不变。切换模式会改变事件语义，切换时请启动新的 pipeline。运行期间不要修改 replica identity 或主键定义。Relation 事件的元数据校验不受 `schema-change.enabled` 控制，但查询得到的是数据库当前元数据，可能与积压 WAL 生成时的元数据不同。
 
 ## 启动模式
 

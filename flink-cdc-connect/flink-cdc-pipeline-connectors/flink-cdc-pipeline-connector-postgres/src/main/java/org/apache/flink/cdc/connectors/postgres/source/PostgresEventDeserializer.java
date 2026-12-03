@@ -18,33 +18,48 @@
 package org.apache.flink.cdc.connectors.postgres.source;
 
 import org.apache.flink.cdc.common.annotation.Internal;
+import org.apache.flink.cdc.common.data.DateData;
+import org.apache.flink.cdc.common.data.DecimalData;
+import org.apache.flink.cdc.common.data.LocalZonedTimestampData;
 import org.apache.flink.cdc.common.data.RecordData;
+import org.apache.flink.cdc.common.data.TimeData;
+import org.apache.flink.cdc.common.data.ZonedTimestampData;
 import org.apache.flink.cdc.common.data.binary.BinaryStringData;
+import org.apache.flink.cdc.common.event.CreateTableEvent;
+import org.apache.flink.cdc.common.event.DataChangeEvent;
 import org.apache.flink.cdc.common.event.SchemaChangeEvent;
 import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.schema.Column;
+import org.apache.flink.cdc.common.types.DecimalType;
+import org.apache.flink.cdc.common.types.RowType;
 import org.apache.flink.cdc.connectors.postgres.table.PostgreSQLReadableMetadata;
+import org.apache.flink.cdc.connectors.postgres.utils.PostgresSchemaUtils;
 import org.apache.flink.cdc.debezium.event.DebeziumEventDeserializationSchema;
 import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
+import org.apache.flink.cdc.runtime.typeutils.BinaryRecordDataGenerator;
 import org.apache.flink.table.data.TimestampData;
-import org.apache.flink.util.Preconditions;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.debezium.data.Envelope;
 import io.debezium.data.geometry.Geography;
 import io.debezium.data.geometry.Geometry;
 import io.debezium.data.geometry.Point;
+import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.io.WKBReader;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /** Event deserializer for {@link PostgresDataSource}. */
 @Internal
@@ -54,6 +69,9 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
     private List<PostgreSQLReadableMetadata> readableMetadataList;
     private final boolean includeDatabaseInTableId;
     private final String databaseName;
+    private final boolean deleteNonKeyNullAsDefault;
+    private final Map<io.debezium.relational.TableId, Set<String>> deleteBeforeColumns =
+            new HashMap<>();
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
@@ -79,23 +97,205 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
             List<PostgreSQLReadableMetadata> readableMetadataList,
             boolean includeDatabaseInTableId,
             String databaseName) {
+        this(changelogMode, readableMetadataList, includeDatabaseInTableId, databaseName, false);
+    }
+
+    public PostgresEventDeserializer(
+            DebeziumChangelogMode changelogMode,
+            List<PostgreSQLReadableMetadata> readableMetadataList,
+            boolean includeDatabaseInTableId,
+            String databaseName,
+            boolean deleteNonKeyNullAsDefault) {
         super(new PostgresSchemaDataTypeInference(), changelogMode);
         this.readableMetadataList = readableMetadataList;
         this.includeDatabaseInTableId = includeDatabaseInTableId;
         this.databaseName = databaseName;
+        this.deleteNonKeyNullAsDefault = deleteNonKeyNullAsDefault;
+    }
+
+    public DebeziumChangelogMode getChangelogMode() {
+        return changelogMode;
+    }
+
+    public void setDeleteBeforeColumns(
+            io.debezium.relational.TableId tableId, Set<String> columns) {
+        deleteBeforeColumns.put(tableId, new HashSet<>(columns));
     }
 
     @Override
-    protected RecordData extractBeforeDataRecord(Struct value, Schema valueSchema)
-            throws Exception {
-        Struct beforeValue = fieldStruct(value, Envelope.FieldName.BEFORE);
-        Preconditions.checkNotNull(
-                beforeValue,
-                "Before data is null for UPDATE/DELETE event. "
-                        + "This usually happens when the source table is not configured with "
-                        + "REPLICA IDENTITY FULL. Schema name: "
-                        + valueSchema.name());
-        return super.extractBeforeDataRecord(value, valueSchema);
+    public List<DataChangeEvent> deserializeDataChangeRecord(SourceRecord record) throws Exception {
+        Envelope.Operation operation = Envelope.operationFor(record);
+        TableId tableId = getTableId(record);
+        Struct value = (Struct) record.value();
+        if (changelogMode == DebeziumChangelogMode.UPSERT
+                && operation == Envelope.Operation.DELETE) {
+            return Collections.singletonList(
+                    DataChangeEvent.deleteEvent(
+                            tableId, extractDeleteRecord(record, tableId), getMetadata(record)));
+        }
+        if (changelogMode == DebeziumChangelogMode.ALL
+                && (operation == Envelope.Operation.UPDATE
+                        || operation == Envelope.Operation.DELETE)) {
+            Struct before = fieldStruct(value, Envelope.FieldName.BEFORE);
+            if (before == null) {
+                throw missingBefore(tableId, operation, "the before image is missing");
+            }
+            for (Field field : before.schema().fields()) {
+                if (!field.schema().isOptional()
+                        && before.getWithoutDefault(field.name()) == null) {
+                    throw missingBefore(
+                            tableId,
+                            operation,
+                            "the before image is missing required column '" + field.name() + "'");
+                }
+            }
+        }
+        List<DataChangeEvent> events = super.deserializeDataChangeRecord(record);
+        if (changelogMode == DebeziumChangelogMode.UPSERT
+                && operation == Envelope.Operation.UPDATE) {
+            DataChangeEvent event = events.get(0);
+            return Collections.singletonList(
+                    DataChangeEvent.replaceEvent(tableId, event.after(), event.meta()));
+        }
+        return events;
+    }
+
+    private IllegalStateException missingBefore(
+            TableId tableId, Envelope.Operation operation, String reason) {
+        return new IllegalStateException(
+                String.format(
+                        "Cannot deserialize %s event for PostgreSQL table '%s': %s, but changelog-mode='all' requires complete before images. This can happen when REPLICA IDENTITY is not FULL. %s",
+                        operation,
+                        tableId,
+                        reason,
+                        PostgresSchemaUtils.replicaIdentityHint(
+                                PostgresSchemaUtils.toDbzTableId(tableId))));
+    }
+
+    private RecordData extractDeleteRecord(SourceRecord record, TableId tableId) throws Exception {
+        CreateTableEvent createTableEvent =
+                getCreateTableEventCache()
+                        .get(
+                                new io.debezium.relational.TableId(
+                                        null, tableId.getSchemaName(), tableId.getTableName()));
+        if (createTableEvent == null || createTableEvent.getSchema().primaryKeys().isEmpty()) {
+            throw new IllegalStateException(
+                    "Cannot deserialize DELETE event for PostgreSQL table '"
+                            + tableId
+                            + "': a table schema with a primary key is required by changelog-mode='upsert'.");
+        }
+        org.apache.flink.cdc.common.schema.Schema schema = createTableEvent.getSchema();
+        Set<String> beforeColumns =
+                deleteBeforeColumns.get(
+                        new io.debezium.relational.TableId(
+                                null, tableId.getSchemaName(), tableId.getTableName()));
+        if (beforeColumns == null) {
+            throw new IllegalStateException(
+                    "Cannot deserialize DELETE event for PostgreSQL table '"
+                            + tableId
+                            + "': replica identity metadata has not been initialized.");
+        }
+        Struct key = record.key() instanceof Struct ? (Struct) record.key() : null;
+        Struct before = fieldStruct((Struct) record.value(), Envelope.FieldName.BEFORE);
+        Object[] fields = new Object[schema.getColumnCount()];
+        for (String primaryKey : schema.primaryKeys()) {
+            Struct keySource = key;
+            if (keySource == null
+                    || keySource.schema().field(primaryKey) == null
+                    || keySource.getWithoutDefault(primaryKey) == null) {
+                keySource = before;
+            }
+            if (keySource == null
+                    || keySource.schema().field(primaryKey) == null
+                    || keySource.getWithoutDefault(primaryKey) == null) {
+                throw new IllegalStateException(
+                        "Cannot deserialize DELETE event for PostgreSQL table '"
+                                + tableId
+                                + "': primary key column '"
+                                + primaryKey
+                                + "' is missing, but changelog-mode='upsert' requires a complete delete key. "
+                                + "Ensure REPLICA IDENTITY DEFAULT or FULL is configured and primary key columns are captured.");
+            }
+            int index = schema.getColumnNames().indexOf(primaryKey);
+            Column column = schema.getColumns().get(index);
+            fields[index] =
+                    createNotNullConverter(column.getType())
+                            .convert(
+                                    keySource.getWithoutDefault(primaryKey),
+                                    keySource.schema().field(primaryKey).schema());
+        }
+        for (int index = 0; index < schema.getColumnCount(); index++) {
+            Column column = schema.getColumns().get(index);
+            if (schema.primaryKeys().contains(column.getName())) {
+                continue;
+            }
+            Object oldValue =
+                    // Debezium may already have filled unavailable fields with SQL defaults.
+                    !beforeColumns.contains(column.getName())
+                                    || before == null
+                                    || before.schema().field(column.getName()) == null
+                            ? null
+                            : before.getWithoutDefault(column.getName());
+            if (oldValue != null) {
+                fields[index] =
+                        createNotNullConverter(column.getType())
+                                .convert(
+                                        oldValue, before.schema().field(column.getName()).schema());
+            } else if (!column.getType().isNullable()) {
+                if (!deleteNonKeyNullAsDefault) {
+                    throw new IllegalStateException(
+                            String.format(
+                                    "Cannot deserialize DELETE event for PostgreSQL table '%s': non-primary-key column '%s' is NOT NULL, but its old value is null or unavailable. Set REPLICA IDENTITY FULL to capture complete old values, or enable scan.delete.non-key-null-as-default.enabled with changelog-mode='upsert' only if the downstream pipeline uses solely the primary key for deletes.",
+                                    tableId, column.getName()));
+                }
+                fields[index] = deletePlaceholder(tableId, column);
+            }
+        }
+        return new BinaryRecordDataGenerator((RowType) schema.toRowDataType()).generate(fields);
+    }
+
+    private Object deletePlaceholder(TableId tableId, Column column) {
+        switch (column.getType().getTypeRoot()) {
+            case BOOLEAN:
+                return false;
+            case TINYINT:
+                return (byte) 0;
+            case SMALLINT:
+                return (short) 0;
+            case INTEGER:
+                return 0;
+            case DATE:
+                return DateData.fromEpochDay(0);
+            case TIME_WITHOUT_TIME_ZONE:
+                return TimeData.fromMillisOfDay(0);
+            case BIGINT:
+                return 0L;
+            case FLOAT:
+                return 0.0f;
+            case DOUBLE:
+                return 0.0d;
+            case DECIMAL:
+                DecimalType type = (DecimalType) column.getType();
+                return DecimalData.fromBigDecimal(
+                        BigDecimal.ZERO, type.getPrecision(), type.getScale());
+            case CHAR:
+            case VARCHAR:
+                return BinaryStringData.fromString("");
+            case BINARY:
+            case VARBINARY:
+                return new byte[0];
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+                return org.apache.flink.cdc.common.data.TimestampData.fromMillis(0);
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                return LocalZonedTimestampData.fromEpochMillis(0);
+            case TIMESTAMP_WITH_TIME_ZONE:
+                return ZonedTimestampData.of(0, 0, "UTC");
+            default:
+                throw new IllegalStateException(
+                        String.format(
+                                "Cannot deserialize DELETE event for PostgreSQL table '%s': no placeholder is supported for NOT NULL non-primary-key column '%s' of type %s when scan.delete.non-key-null-as-default.enabled=true. Set REPLICA IDENTITY FULL to capture its old value.",
+                                tableId, column.getName(), column.getType()));
+        }
     }
 
     @Override

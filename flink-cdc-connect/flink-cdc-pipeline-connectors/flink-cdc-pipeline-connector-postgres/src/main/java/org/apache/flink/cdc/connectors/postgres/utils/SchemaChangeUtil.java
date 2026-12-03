@@ -82,7 +82,6 @@ public class SchemaChangeUtil {
             Table tableAfter,
             PostgresSourceConfig sourceConfig,
             TypeRegistry typeRegistry) {
-
         if (tableBefore == null) {
             return Collections.singletonList(
                     toCreateTableEvent(tableAfter, sourceConfig, typeRegistry));
