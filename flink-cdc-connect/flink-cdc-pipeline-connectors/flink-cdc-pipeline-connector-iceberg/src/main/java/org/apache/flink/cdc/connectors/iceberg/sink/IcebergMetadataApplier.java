@@ -324,9 +324,9 @@ public class IcebergMetadataApplier implements MetadataApplier {
 
     private void applyAlterColumnType(AlterColumnTypeEvent event) {
         try {
-            UpdateSchema updateSchema =
-                    catalog.loadTable(TableIdentifier.parse(event.tableId().identifier()))
-                            .updateSchema();
+            Table table = catalog.loadTable(TableIdentifier.parse(event.tableId().identifier()));
+            Schema currentSchema = table.schema();
+            UpdateSchema updateSchema = table.updateSchema();
             event.getTypeMapping()
                     .forEach(
                             (name, newType) -> {
@@ -336,6 +336,15 @@ public class IcebergMetadataApplier implements MetadataApplier {
                                                                 .getLogicalType())
                                                 .asPrimitiveType();
                                 updateSchema.updateColumn(name, type);
+                                Types.NestedField field = currentSchema.findField(name);
+                                if (newType.isNullable()
+                                        && field != null
+                                        && field.isRequired()
+                                        && !currentSchema
+                                                .identifierFieldIds()
+                                                .contains(field.fieldId())) {
+                                    updateSchema.makeColumnOptional(name);
+                                }
                             });
             updateSchema.commit();
         } catch (Exception e) {
