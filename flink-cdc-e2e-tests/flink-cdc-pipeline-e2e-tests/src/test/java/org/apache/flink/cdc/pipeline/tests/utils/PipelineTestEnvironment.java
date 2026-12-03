@@ -19,7 +19,6 @@ package org.apache.flink.cdc.pipeline.tests.utils;
 
 import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.JobStatus;
-import org.apache.flink.api.common.time.Deadline;
 import org.apache.flink.cdc.common.test.utils.TestUtils;
 import org.apache.flink.cdc.connectors.mysql.testutils.MySqlContainer;
 import org.apache.flink.cdc.connectors.mysql.testutils.MySqlVersion;
@@ -29,9 +28,7 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.RestOptions;
 import org.apache.flink.core.execution.CheckpointType;
 import org.apache.flink.runtime.checkpoint.CheckpointException;
-import org.apache.flink.runtime.client.JobStatusMessage;
 import org.apache.flink.runtime.messages.FlinkJobNotFoundException;
-import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.util.ExceptionUtils;
 import org.apache.flink.util.TestLogger;
 
@@ -67,7 +64,6 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -454,63 +450,31 @@ public abstract class PipelineTestEnvironment extends TestLogger {
         waitUntilJobState(timeout, JobStatus.FINISHED);
     }
 
+    public void waitUntilJobFinished(JobID jobID, Duration timeout) {
+        waitUntilJobState(jobID, timeout, JobStatus.FINISHED);
+    }
+
     public void waitUntilJobState(Duration timeout, JobStatus expectedStatus) {
-        RestClusterClient<?> clusterClient = getRestClusterClient();
-        Deadline deadline = Deadline.fromNow(timeout);
-        while (deadline.hasTimeLeft()) {
-            Collection<JobStatusMessage> jobStatusMessages;
-            try {
-                jobStatusMessages = clusterClient.listJobs().get(10, TimeUnit.SECONDS);
-            } catch (Exception e) {
-                LOG.warn("Error when fetching job status.", e);
-                continue;
-            }
-            if (jobStatusMessages != null && !jobStatusMessages.isEmpty()) {
-                JobStatusMessage message = jobStatusMessages.iterator().next();
-                JobStatus jobStatus = message.getJobState();
-                if (!expectedStatus.isTerminalState() && jobStatus.isTerminalState()) {
-                    throw new ValidationException(
-                            String.format(
-                                    "Job has been terminated! JobName: %s, JobID: %s, Status: %s",
-                                    message.getJobName(),
-                                    message.getJobId(),
-                                    message.getJobState()));
-                } else if (jobStatus == expectedStatus) {
-                    return;
-                }
-            }
-        }
+        waitForJobState(null, timeout, expectedStatus);
     }
 
     public void waitUntilJobState(JobID jobID, Duration timeout, JobStatus expectedStatus) {
+        waitForJobState(jobID, timeout, expectedStatus);
+    }
+
+    private void waitForJobState(
+            @Nullable JobID jobID, Duration timeout, JobStatus expectedStatus) {
         RestClusterClient<?> clusterClient = getRestClusterClient();
-        Deadline deadline = Deadline.fromNow(timeout);
-        while (deadline.hasTimeLeft()) {
-            Collection<JobStatusMessage> jobStatusMessages;
-            try {
-                jobStatusMessages = clusterClient.listJobs().get(10, TimeUnit.SECONDS);
-            } catch (Exception e) {
-                LOG.warn("Error when fetching job status.", e);
-                continue;
+        try {
+            JobStatusWaiter.waitUntil(clusterClient::listJobs, jobID, timeout, expectedStatus);
+        } catch (RuntimeException e) {
+            if (jobManagerConsumer != null) {
+                LOG.error("JobManager logs:\n{}", jobManagerConsumer.toUtf8String());
             }
-            if (jobStatusMessages != null && !jobStatusMessages.isEmpty()) {
-                for (JobStatusMessage message : jobStatusMessages) {
-                    if (!jobID.equals(message.getJobId())) {
-                        continue;
-                    }
-                    JobStatus jobStatus = message.getJobState();
-                    if (!expectedStatus.isTerminalState() && jobStatus.isTerminalState()) {
-                        throw new ValidationException(
-                                String.format(
-                                        "Job has been terminated! JobName: %s, JobID: %s, Status: %s",
-                                        message.getJobName(),
-                                        message.getJobId(),
-                                        message.getJobState()));
-                    } else if (jobStatus == expectedStatus) {
-                        return;
-                    }
-                }
+            if (taskManagerConsumer != null) {
+                LOG.error("TaskManager logs:\n{}", taskManagerConsumer.toUtf8String());
             }
+            throw e;
         }
     }
 
