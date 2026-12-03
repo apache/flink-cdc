@@ -339,7 +339,7 @@ Data Type Mapping
     <tr>
       <td>ARRAY&lt;T&gt;</td>
       <td>LIST&lt;T&gt;</td>
-      <td>T must be one of the types listed above or ARRAY.</td>
+      <td>T must be one of the types listed above or ARRAY. The element type and element nullability of an existing column cannot be changed.</td>
     </tr>
     </tbody>
 </table>

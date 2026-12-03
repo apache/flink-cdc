@@ -23,8 +23,11 @@ import org.apache.flink.cdc.common.event.CreateTableEvent;
 import org.apache.flink.cdc.common.event.DropColumnEvent;
 import org.apache.flink.cdc.common.event.RenameColumnEvent;
 import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.exceptions.UnsupportedSchemaChangeEventException;
+import org.apache.flink.cdc.common.schema.Column;
 import org.apache.flink.cdc.common.schema.PhysicalColumn;
 import org.apache.flink.cdc.common.schema.Schema;
+import org.apache.flink.cdc.common.types.DataType;
 import org.apache.flink.cdc.common.types.DataTypes;
 import org.apache.flink.cdc.connectors.iceberg.sink.utils.HiveContainer;
 
@@ -36,9 +39,13 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Literal;
+import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.testcontainers.lifecycle.Startables;
 
 import java.io.File;
@@ -47,11 +54,14 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** A test for {@link IcebergMetadataApplier}. */
 public class IcebergMetadataApplierTest {
@@ -723,5 +733,217 @@ public class IcebergMetadataApplierTest {
                                         .build()),
                         new HashSet<>(Collections.singletonList(1)));
         assertThat(table.schema().sameSchema(schemaAfterAddColumn)).isTrue();
+    }
+
+    @Test
+    void testAlterArrayColumnToSameType() {
+        Map<String, String> catalogOptions = createHadoopCatalogOptions();
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        TableId tableId = TableId.parse("test.items");
+        icebergMetadataApplier.applySchemaChange(
+                new CreateTableEvent(
+                        tableId,
+                        Schema.newBuilder()
+                                .physicalColumn("id", DataTypes.BIGINT().notNull())
+                                .physicalColumn("tags", DataTypes.ARRAY(DataTypes.STRING()))
+                                .physicalColumn(
+                                        "matrix",
+                                        DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.INT().notNull())))
+                                .primaryKey("id")
+                                .build()));
+        org.apache.iceberg.Schema schemaBefore = loadSchema(catalog, tableId);
+
+        // ALTER TABLE items MODIFY tags SET('a', 'b', 'c') changes members but not the CDC type.
+        Map<String, DataType> typeMapping = new LinkedHashMap<>();
+        typeMapping.put("tags", DataTypes.ARRAY(DataTypes.STRING()));
+        typeMapping.put("matrix", DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.INT().notNull())));
+        icebergMetadataApplier.applySchemaChange(new AlterColumnTypeEvent(tableId, typeMapping));
+
+        org.apache.iceberg.Schema schemaAfter = loadSchema(catalog, tableId);
+        assertThat(schemaAfter.asStruct()).isEqualTo(schemaBefore.asStruct());
+        assertThat(schemaAfter.identifierFieldIds()).isEqualTo(schemaBefore.identifierFieldIds());
+    }
+
+    @Test
+    void testAlterArrayColumnNullabilityWithPrimitiveColumn() {
+        Map<String, String> catalogOptions = createHadoopCatalogOptions();
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        TableId tableId = TableId.parse("test.items");
+        icebergMetadataApplier.applySchemaChange(
+                new CreateTableEvent(
+                        tableId,
+                        Schema.newBuilder()
+                                .physicalColumn("id", DataTypes.BIGINT().notNull())
+                                .physicalColumn(
+                                        "tags", DataTypes.ARRAY(DataTypes.STRING()).notNull())
+                                .physicalColumn("cnt", DataTypes.INT())
+                                .primaryKey("id")
+                                .build()));
+        Types.NestedField tagsBefore = loadSchema(catalog, tableId).findField("tags");
+        assertThat(tagsBefore.isRequired()).isTrue();
+
+        Map<String, DataType> typeMapping = new LinkedHashMap<>();
+        typeMapping.put("tags", DataTypes.ARRAY(DataTypes.STRING()));
+        typeMapping.put("cnt", DataTypes.BIGINT());
+        icebergMetadataApplier.applySchemaChange(new AlterColumnTypeEvent(tableId, typeMapping));
+
+        org.apache.iceberg.Schema schemaAfter = loadSchema(catalog, tableId);
+        Types.NestedField tagsAfter = schemaAfter.findField("tags");
+        assertThat(tagsAfter.isOptional()).isTrue();
+        assertThat(tagsAfter.fieldId()).isEqualTo(tagsBefore.fieldId());
+        assertThat(tagsAfter.type()).isEqualTo(tagsBefore.type());
+        assertThat(schemaAfter.findField("cnt").type()).isEqualTo(Types.LongType.get());
+    }
+
+    static Stream<Arguments> incompatibleArrayTypeChanges() {
+        return Stream.of(
+                Arguments.of(
+                        "tags", DataTypes.ARRAY(DataTypes.INT()), "list<string>", "ARRAY<INT>"),
+                Arguments.of(
+                        "tags",
+                        DataTypes.ARRAY(DataTypes.STRING().notNull()),
+                        "list<string>",
+                        "ARRAY<STRING NOT NULL>"),
+                Arguments.of(
+                        "requiredTags",
+                        DataTypes.ARRAY(DataTypes.STRING()),
+                        "list<string>",
+                        "ARRAY<STRING>"),
+                Arguments.of(
+                        "matrix",
+                        DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.STRING().notNull())),
+                        "list<list<string>>",
+                        "ARRAY<ARRAY<STRING NOT NULL>>"),
+                Arguments.of("tags", DataTypes.STRING(), "list<string>", "STRING"),
+                Arguments.of(
+                        "name", DataTypes.ARRAY(DataTypes.STRING()), "string", "ARRAY<STRING>"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("incompatibleArrayTypeChanges")
+    void testAlterArrayColumnToIncompatibleType(
+            String columnName, DataType newType, String currentType, String requestedType) {
+        Map<String, String> catalogOptions = createHadoopCatalogOptions();
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        TableId tableId = TableId.parse("test.items");
+        icebergMetadataApplier.applySchemaChange(
+                new CreateTableEvent(
+                        tableId,
+                        Schema.newBuilder()
+                                .physicalColumn("id", DataTypes.BIGINT().notNull())
+                                .physicalColumn("cnt", DataTypes.INT())
+                                .physicalColumn("name", DataTypes.STRING())
+                                .physicalColumn("tags", DataTypes.ARRAY(DataTypes.STRING()))
+                                .physicalColumn(
+                                        "requiredTags",
+                                        DataTypes.ARRAY(DataTypes.STRING().notNull()))
+                                .physicalColumn(
+                                        "matrix",
+                                        DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.STRING())))
+                                .primaryKey("id")
+                                .build()));
+        org.apache.iceberg.Schema schemaBefore = loadSchema(catalog, tableId);
+
+        // The primitive change comes first so that a partially applied event would be visible.
+        Map<String, DataType> typeMapping = new LinkedHashMap<>();
+        typeMapping.put("cnt", DataTypes.BIGINT());
+        typeMapping.put(columnName, newType);
+        AlterColumnTypeEvent event = new AlterColumnTypeEvent(tableId, typeMapping);
+
+        assertThatThrownBy(() -> icebergMetadataApplier.applySchemaChange(event))
+                .isInstanceOfSatisfying(
+                        UnsupportedSchemaChangeEventException.class,
+                        e ->
+                                assertThat(e.getExceptionMessage())
+                                        .contains(columnName, currentType, requestedType));
+        assertThat(loadSchema(catalog, tableId).asStruct()).isEqualTo(schemaBefore.asStruct());
+    }
+
+    @Test
+    void testRenameArrayColumn() {
+        Map<String, String> catalogOptions = createHadoopCatalogOptions();
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        TableId tableId = TableId.parse("test.items");
+        icebergMetadataApplier.applySchemaChange(
+                new CreateTableEvent(
+                        tableId,
+                        Schema.newBuilder()
+                                .physicalColumn("id", DataTypes.BIGINT().notNull())
+                                .physicalColumn("tags", DataTypes.ARRAY(DataTypes.STRING()))
+                                .primaryKey("id")
+                                .build()));
+        Types.NestedField tagsBefore = loadSchema(catalog, tableId).findField("tags");
+
+        icebergMetadataApplier.applySchemaChange(
+                new RenameColumnEvent(tableId, Collections.singletonMap("tags", "labels")));
+
+        org.apache.iceberg.Schema schemaAfter = loadSchema(catalog, tableId);
+        assertThat(schemaAfter.findField("tags")).isNull();
+        Types.NestedField labels = schemaAfter.findField("labels");
+        assertThat(labels.fieldId()).isEqualTo(tagsBefore.fieldId());
+        assertThat(labels.type()).isEqualTo(tagsBefore.type());
+    }
+
+    @Test
+    void testDropAndReAddArrayColumn() {
+        Map<String, String> catalogOptions = createHadoopCatalogOptions();
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        TableId tableId = TableId.parse("test.items");
+        icebergMetadataApplier.applySchemaChange(
+                new CreateTableEvent(
+                        tableId,
+                        Schema.newBuilder()
+                                .physicalColumn("id", DataTypes.BIGINT().notNull())
+                                .physicalColumn("tags", DataTypes.ARRAY(DataTypes.STRING()))
+                                .primaryKey("id")
+                                .build()));
+        org.apache.iceberg.Schema schemaBefore = loadSchema(catalog, tableId);
+        Set<Integer> idsBefore = TypeUtil.indexById(schemaBefore.asStruct()).keySet();
+
+        icebergMetadataApplier.applySchemaChange(
+                new DropColumnEvent(tableId, Collections.singletonList("tags")));
+        assertThat(loadSchema(catalog, tableId).findField("tags")).isNull();
+        icebergMetadataApplier.applySchemaChange(
+                new AddColumnEvent(
+                        tableId,
+                        Collections.singletonList(
+                                AddColumnEvent.last(
+                                        Column.physicalColumn(
+                                                "tags", DataTypes.ARRAY(DataTypes.STRING()))))));
+
+        Types.NestedField tagsAfter = loadSchema(catalog, tableId).findField("tags");
+        Types.ListType listAfter = tagsAfter.type().asListType();
+        assertThat(listAfter.elementType()).isEqualTo(Types.StringType.get());
+        assertThat(listAfter.isElementOptional()).isTrue();
+        assertThat(idsBefore).doesNotContain(tagsAfter.fieldId(), listAfter.elementId());
+    }
+
+    private static Map<String, String> createHadoopCatalogOptions() {
+        Map<String, String> catalogOptions = new HashMap<>();
+        catalogOptions.put("type", "hadoop");
+        catalogOptions.put(
+                "warehouse",
+                new File(temporaryFolder.toFile(), UUID.randomUUID().toString()).toString());
+        catalogOptions.put("cache-enabled", "false");
+        return catalogOptions;
+    }
+
+    private static org.apache.iceberg.Schema loadSchema(Catalog catalog, TableId tableId) {
+        return catalog.loadTable(TableIdentifier.parse(tableId.identifier())).schema();
     }
 }

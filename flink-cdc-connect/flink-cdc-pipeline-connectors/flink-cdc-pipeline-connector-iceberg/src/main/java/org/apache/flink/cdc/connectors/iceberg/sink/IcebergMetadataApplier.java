@@ -335,13 +335,27 @@ public class IcebergMetadataApplier implements MetadataApplier {
             event.getTypeMapping()
                     .forEach(
                             (name, newType) -> {
-                                Type.PrimitiveType type =
+                                Type type =
                                         FlinkSchemaUtil.convert(
-                                                        DataTypeUtils.toFlinkDataType(newType)
-                                                                .getLogicalType())
-                                                .asPrimitiveType();
-                                updateSchema.updateColumn(name, type);
+                                                DataTypeUtils.toFlinkDataType(newType)
+                                                        .getLogicalType());
                                 Types.NestedField field = currentSchema.findField(name);
+                                if (field != null
+                                        && !(type.isPrimitiveType()
+                                                && field.type().isPrimitiveType())) {
+                                    // Iceberg cannot update nested types in place. A source may
+                                    // re-send the same type, e.g. MySQL SET member changes.
+                                    if (!IcebergTypeUtils.sameTypeIgnoringFieldIds(
+                                            field.type(), type)) {
+                                        throw new UnsupportedSchemaChangeEventException(
+                                                event,
+                                                String.format(
+                                                        "Unsupported schema change: cannot change the type of column %s from %s to %s",
+                                                        name, field.type(), newType));
+                                    }
+                                } else {
+                                    updateSchema.updateColumn(name, type.asPrimitiveType());
+                                }
                                 if (newType.isNullable()
                                         && field != null
                                         && field.isRequired()
@@ -352,6 +366,8 @@ public class IcebergMetadataApplier implements MetadataApplier {
                                 }
                             });
             updateSchema.commit();
+        } catch (SchemaEvolveException e) {
+            throw e;
         } catch (Exception e) {
             throw new SchemaEvolveException(event, e.getMessage(), e);
         }

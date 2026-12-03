@@ -339,7 +339,7 @@ Pipeline 连接器选项
     <tr>
       <td>ARRAY&lt;T&gt;</td>
       <td>LIST&lt;T&gt;</td>
-      <td>T 必须是上表中列出的类型或 ARRAY。</td>
+      <td>T 必须是上表中列出的类型或 ARRAY。已有列的元素类型和元素可空性不能修改。</td>
     </tr>
     </tbody>
 </table>

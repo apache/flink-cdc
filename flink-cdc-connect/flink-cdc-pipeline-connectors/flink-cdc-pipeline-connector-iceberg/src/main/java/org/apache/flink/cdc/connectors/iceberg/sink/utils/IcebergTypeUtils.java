@@ -204,6 +204,51 @@ public class IcebergTypeUtils {
         }
     }
 
+    /**
+     * Returns whether two Iceberg types are the same when the ids of their nested fields are
+     * ignored. Nested field names, optionality and order are compared; docs are not.
+     */
+    public static boolean sameTypeIgnoringFieldIds(Type left, Type right) {
+        if (left.isPrimitiveType() || right.isPrimitiveType()) {
+            return left.equals(right);
+        }
+        if (left.typeId() != right.typeId()) {
+            return false;
+        }
+        switch (left.typeId()) {
+            case LIST:
+                Types.ListType leftList = left.asListType();
+                Types.ListType rightList = right.asListType();
+                return leftList.isElementOptional() == rightList.isElementOptional()
+                        && sameTypeIgnoringFieldIds(
+                                leftList.elementType(), rightList.elementType());
+            case MAP:
+                Types.MapType leftMap = left.asMapType();
+                Types.MapType rightMap = right.asMapType();
+                return leftMap.isValueOptional() == rightMap.isValueOptional()
+                        && sameTypeIgnoringFieldIds(leftMap.keyType(), rightMap.keyType())
+                        && sameTypeIgnoringFieldIds(leftMap.valueType(), rightMap.valueType());
+            case STRUCT:
+                List<Types.NestedField> leftFields = left.asStructType().fields();
+                List<Types.NestedField> rightFields = right.asStructType().fields();
+                if (leftFields.size() != rightFields.size()) {
+                    return false;
+                }
+                for (int i = 0; i < leftFields.size(); i++) {
+                    Types.NestedField leftField = leftFields.get(i);
+                    Types.NestedField rightField = rightFields.get(i);
+                    if (!leftField.name().equals(rightField.name())
+                            || leftField.isOptional() != rightField.isOptional()
+                            || !sameTypeIgnoringFieldIds(leftField.type(), rightField.type())) {
+                        return false;
+                    }
+                }
+                return true;
+            default:
+                return false;
+        }
+    }
+
     public static List<RecordData.FieldGetter> createFieldGetters(Schema schema, ZoneId zoneId) {
         List<Column> columns = schema.getColumns();
         List<RecordData.FieldGetter> fieldGetters = new ArrayList<>(columns.size());
