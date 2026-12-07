@@ -339,7 +339,7 @@ Data Type Mapping
     <tr>
       <td>ARRAY&lt;T&gt;</td>
       <td>LIST&lt;T&gt;</td>
-      <td>T must be one of the element types supported by the sink, including nested ARRAY. MAP and ROW are not supported as element types. The element type and element nullability of an existing column cannot be changed.</td>
+      <td>T must be one of the element types supported by the sink, including nested ARRAY. MAP and ROW are not supported as element types. An existing column can promote its element type as Iceberg allows (for example INT to BIGINT, FLOAT to DOUBLE, or a wider DECIMAL precision) and make its elements nullable, also in nested ARRAYs. Making elements NOT NULL or other element type changes are not supported.</td>
     </tr>
     </tbody>
 </table>

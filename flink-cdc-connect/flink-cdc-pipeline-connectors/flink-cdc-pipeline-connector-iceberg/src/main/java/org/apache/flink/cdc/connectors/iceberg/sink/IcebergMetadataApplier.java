@@ -51,6 +51,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.flink.FlinkSchemaUtil;
 import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -343,10 +344,7 @@ public class IcebergMetadataApplier implements MetadataApplier {
                                 if (field != null
                                         && !(type.isPrimitiveType()
                                                 && field.type().isPrimitiveType())) {
-                                    // Iceberg cannot update nested types in place. A source may
-                                    // re-send the same type, e.g. MySQL SET member changes.
-                                    if (!IcebergTypeUtils.sameTypeIgnoringFieldIds(
-                                            field.type(), type)) {
+                                    if (!updateNestedType(updateSchema, name, field.type(), type)) {
                                         throw new UnsupportedSchemaChangeEventException(
                                                 event,
                                                 String.format(
@@ -371,6 +369,42 @@ public class IcebergMetadataApplier implements MetadataApplier {
         } catch (Exception e) {
             throw new SchemaEvolveException(event, e.getMessage(), e);
         }
+    }
+
+    /**
+     * Stages the changes from {@code current} to {@code requested} for list elements at any depth:
+     * primitive promotions allowed by Iceberg and making elements optional. Returns false if any
+     * other change is needed, in which case the caller must not commit {@code updateSchema}.
+     */
+    private static boolean updateNestedType(
+            UpdateSchema updateSchema, String path, Type current, Type requested) {
+        if (current.isPrimitiveType() && requested.isPrimitiveType()) {
+            if (current.equals(requested)) {
+                return true;
+            }
+            if (!TypeUtil.isPromotionAllowed(current, requested.asPrimitiveType())) {
+                return false;
+            }
+            updateSchema.updateColumn(path, requested.asPrimitiveType());
+            return true;
+        }
+        if (current.isListType() && requested.isListType()) {
+            Types.ListType currentList = current.asListType();
+            Types.ListType requestedList = requested.asListType();
+            String elementPath = path + "." + currentList.field(currentList.elementId()).name();
+            if (currentList.isElementOptional() && requestedList.isElementRequired()) {
+                return false;
+            }
+            if (currentList.isElementRequired() && requestedList.isElementOptional()) {
+                updateSchema.makeColumnOptional(elementPath);
+            }
+            return updateNestedType(
+                    updateSchema,
+                    elementPath,
+                    currentList.elementType(),
+                    requestedList.elementType());
+        }
+        return IcebergTypeUtils.sameTypeIgnoringFieldIds(current, requested);
     }
 
     private PartitionSpec generatePartitionSpec(Schema schema, List<String> partitionColumns) {

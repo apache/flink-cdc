@@ -810,11 +810,17 @@ public class IcebergMetadataApplierTest {
                         DataTypes.ARRAY(DataTypes.STRING().notNull()),
                         "list<string>",
                         "ARRAY<STRING NOT NULL>"),
+                Arguments.of("longs", DataTypes.ARRAY(DataTypes.INT()), "list<long>", "ARRAY<INT>"),
                 Arguments.of(
-                        "requiredTags",
-                        DataTypes.ARRAY(DataTypes.STRING()),
-                        "list<string>",
-                        "ARRAY<STRING>"),
+                        "ints",
+                        DataTypes.ARRAY(DataTypes.MAP(DataTypes.STRING(), DataTypes.INT())),
+                        "list<int>",
+                        "ARRAY<MAP<"),
+                Arguments.of(
+                        "ints",
+                        DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD("a", DataTypes.INT()))),
+                        "list<int>",
+                        "ARRAY<ROW<"),
                 Arguments.of(
                         "matrix",
                         DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.STRING().notNull())),
@@ -843,9 +849,8 @@ public class IcebergMetadataApplierTest {
                                 .physicalColumn("cnt", DataTypes.INT())
                                 .physicalColumn("name", DataTypes.STRING())
                                 .physicalColumn("tags", DataTypes.ARRAY(DataTypes.STRING()))
-                                .physicalColumn(
-                                        "requiredTags",
-                                        DataTypes.ARRAY(DataTypes.STRING().notNull()))
+                                .physicalColumn("longs", DataTypes.ARRAY(DataTypes.BIGINT()))
+                                .physicalColumn("ints", DataTypes.ARRAY(DataTypes.INT()))
                                 .physicalColumn(
                                         "matrix",
                                         DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.STRING())))
@@ -866,6 +871,68 @@ public class IcebergMetadataApplierTest {
                                 assertThat(e.getExceptionMessage())
                                         .contains(columnName, currentType, requestedType));
         assertThat(loadSchema(catalog, tableId).asStruct()).isEqualTo(schemaBefore.asStruct());
+    }
+
+    @Test
+    void testAlterArrayElementTypeAndNullability() {
+        Map<String, String> catalogOptions = createHadoopCatalogOptions();
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        TableId tableId = TableId.parse("test.items");
+        icebergMetadataApplier.applySchemaChange(
+                new CreateTableEvent(
+                        tableId,
+                        Schema.newBuilder()
+                                .physicalColumn("id", DataTypes.BIGINT().notNull())
+                                .physicalColumn(
+                                        "scores", DataTypes.ARRAY(DataTypes.INT().notNull()))
+                                .physicalColumn("ratios", DataTypes.ARRAY(DataTypes.FLOAT()))
+                                .physicalColumn("prices", DataTypes.ARRAY(DataTypes.DECIMAL(10, 2)))
+                                .physicalColumn(
+                                        "tags", DataTypes.ARRAY(DataTypes.STRING().notNull()))
+                                .physicalColumn(
+                                        "matrix",
+                                        DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.INT().notNull()))
+                                                .notNull())
+                                .physicalColumn("cnt", DataTypes.INT())
+                                .primaryKey("id")
+                                .build()));
+        org.apache.iceberg.Schema schemaBefore = loadSchema(catalog, tableId);
+
+        Map<String, DataType> typeMapping = new LinkedHashMap<>();
+        typeMapping.put("scores", DataTypes.ARRAY(DataTypes.BIGINT()));
+        typeMapping.put("ratios", DataTypes.ARRAY(DataTypes.DOUBLE()));
+        typeMapping.put("prices", DataTypes.ARRAY(DataTypes.DECIMAL(12, 2)));
+        typeMapping.put("tags", DataTypes.ARRAY(DataTypes.STRING()));
+        typeMapping.put("matrix", DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.BIGINT())));
+        typeMapping.put("cnt", DataTypes.BIGINT());
+        icebergMetadataApplier.applySchemaChange(new AlterColumnTypeEvent(tableId, typeMapping));
+
+        org.apache.iceberg.Schema schemaAfter = loadSchema(catalog, tableId);
+        assertThat(TypeUtil.indexById(schemaAfter.asStruct()).keySet())
+                .isEqualTo(TypeUtil.indexById(schemaBefore.asStruct()).keySet());
+        assertThat(schemaAfter.findField("scores").type())
+                .isEqualTo(
+                        Types.ListType.ofOptional(
+                                schemaBefore.findField("scores.element").fieldId(),
+                                Types.LongType.get()));
+        assertThat(schemaAfter.findField("ratios").type().asListType().elementType())
+                .isEqualTo(Types.DoubleType.get());
+        assertThat(schemaAfter.findField("prices").type().asListType().elementType())
+                .isEqualTo(Types.DecimalType.of(12, 2));
+        assertThat(schemaAfter.findField("tags").type().asListType().isElementOptional()).isTrue();
+        Types.NestedField matrix = schemaAfter.findField("matrix");
+        assertThat(matrix.isOptional()).isTrue();
+        assertThat(matrix.type())
+                .isEqualTo(
+                        Types.ListType.ofOptional(
+                                schemaBefore.findField("matrix.element").fieldId(),
+                                Types.ListType.ofOptional(
+                                        schemaBefore.findField("matrix.element.element").fieldId(),
+                                        Types.LongType.get())));
+        assertThat(schemaAfter.findField("cnt").type()).isEqualTo(Types.LongType.get());
     }
 
     @Test
