@@ -25,9 +25,14 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.Callable;
+
+import static org.awaitility.Awaitility.await;
 
 /** Proxy to communicate with database using JDBC protocol. */
 public class JdbcProxy {
@@ -42,6 +47,21 @@ public class JdbcProxy {
         this.userName = userName;
         this.password = password;
         this.driverClass = driverClass;
+    }
+
+    /** Waits until the database can open a JDBC connection and execute a query. */
+    public static void waitForDatabase(Callable<Connection> connectionFactory, Duration timeout) {
+        await("database accepts SQL queries")
+                .atMost(timeout)
+                .ignoreExceptionsInstanceOf(SQLException.class)
+                .until(
+                        () -> {
+                            try (Connection connection = connectionFactory.call();
+                                    Statement statement = connection.createStatement();
+                                    ResultSet result = statement.executeQuery("SELECT 1")) {
+                                return result.next() && result.getInt(1) == 1;
+                            }
+                        });
     }
 
     private void checkResult(List<String> expectedResult, String table, String[] fields)
