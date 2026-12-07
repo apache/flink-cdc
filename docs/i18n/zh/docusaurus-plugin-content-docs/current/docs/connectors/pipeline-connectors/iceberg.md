@@ -336,6 +336,11 @@ Pipeline 连接器选项
       <td>VARCHAR(n)</td>
       <td></td>
     </tr>
+    <tr>
+      <td>ARRAY&lt;T&gt;</td>
+      <td>LIST&lt;T&gt;</td>
+      <td>T 必须是 sink 支持的元素类型，包括嵌套的 ARRAY。不支持 MAP 和 ROW 作为元素类型。已有列可以按 Iceberg 允许的方式提升元素类型（例如 INT 到 BIGINT、FLOAT 到 DOUBLE，或扩大 DECIMAL 的精度），也可以将元素改为可空，嵌套的 ARRAY 同样适用。不支持将元素改为 NOT NULL 或其他元素类型变更。</td>
+    </tr>
     </tbody>
 </table>
 </div>

@@ -51,6 +51,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.flink.FlinkSchemaUtil;
 import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,6 +62,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -179,10 +181,14 @@ public class IcebergMetadataApplier implements MetadataApplier {
             org.apache.flink.cdc.common.schema.Schema cdcSchema = event.getSchema();
             List<Types.NestedField> columns = new ArrayList<>();
             Set<Integer> identifierFieldIds = new HashSet<>();
+            // Top-level columns use ids [0, columnCount); nested fields continue from there.
+            AtomicInteger nextNestedFieldId = new AtomicInteger(cdcSchema.getColumnCount());
             for (int index = 0; index < event.getSchema().getColumnCount(); index++) {
                 columns.add(
                         IcebergTypeUtils.convertCdcColumnToIcebergField(
-                                index, (PhysicalColumn) cdcSchema.getColumns().get(index)));
+                                index,
+                                (PhysicalColumn) cdcSchema.getColumns().get(index),
+                                nextNestedFieldId::getAndIncrement));
                 if (cdcSchema.primaryKeys().contains(cdcSchema.getColumns().get(index).getName())) {
                     identifierFieldIds.add(index);
                 }
@@ -330,13 +336,24 @@ public class IcebergMetadataApplier implements MetadataApplier {
             event.getTypeMapping()
                     .forEach(
                             (name, newType) -> {
-                                Type.PrimitiveType type =
+                                Type type =
                                         FlinkSchemaUtil.convert(
-                                                        DataTypeUtils.toFlinkDataType(newType)
-                                                                .getLogicalType())
-                                                .asPrimitiveType();
-                                updateSchema.updateColumn(name, type);
+                                                DataTypeUtils.toFlinkDataType(newType)
+                                                        .getLogicalType());
                                 Types.NestedField field = currentSchema.findField(name);
+                                if (field != null
+                                        && !(type.isPrimitiveType()
+                                                && field.type().isPrimitiveType())) {
+                                    if (!updateNestedType(updateSchema, name, field.type(), type)) {
+                                        throw new UnsupportedSchemaChangeEventException(
+                                                event,
+                                                String.format(
+                                                        "Unsupported schema change: cannot change the type of column %s from %s to %s",
+                                                        name, field.type(), newType));
+                                    }
+                                } else {
+                                    updateSchema.updateColumn(name, type.asPrimitiveType());
+                                }
                                 if (newType.isNullable()
                                         && field != null
                                         && field.isRequired()
@@ -347,9 +364,47 @@ public class IcebergMetadataApplier implements MetadataApplier {
                                 }
                             });
             updateSchema.commit();
+        } catch (SchemaEvolveException e) {
+            throw e;
         } catch (Exception e) {
             throw new SchemaEvolveException(event, e.getMessage(), e);
         }
+    }
+
+    /**
+     * Stages the changes from {@code current} to {@code requested} for list elements at any depth:
+     * primitive promotions allowed by Iceberg and making elements optional. Returns false if any
+     * other change is needed, in which case the caller must not commit {@code updateSchema}.
+     */
+    private static boolean updateNestedType(
+            UpdateSchema updateSchema, String path, Type current, Type requested) {
+        if (current.isPrimitiveType() && requested.isPrimitiveType()) {
+            if (current.equals(requested)) {
+                return true;
+            }
+            if (!TypeUtil.isPromotionAllowed(current, requested.asPrimitiveType())) {
+                return false;
+            }
+            updateSchema.updateColumn(path, requested.asPrimitiveType());
+            return true;
+        }
+        if (current.isListType() && requested.isListType()) {
+            Types.ListType currentList = current.asListType();
+            Types.ListType requestedList = requested.asListType();
+            String elementPath = path + "." + currentList.field(currentList.elementId()).name();
+            if (currentList.isElementOptional() && requestedList.isElementRequired()) {
+                return false;
+            }
+            if (currentList.isElementRequired() && requestedList.isElementOptional()) {
+                updateSchema.makeColumnOptional(elementPath);
+            }
+            return updateNestedType(
+                    updateSchema,
+                    elementPath,
+                    currentList.elementType(),
+                    requestedList.elementType());
+        }
+        return IcebergTypeUtils.sameTypeIgnoringFieldIds(current, requested);
     }
 
     private PartitionSpec generatePartitionSpec(Schema schema, List<String> partitionColumns) {
