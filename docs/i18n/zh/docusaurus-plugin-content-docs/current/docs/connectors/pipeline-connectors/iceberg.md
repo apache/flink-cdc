@@ -339,7 +339,7 @@ Pipeline 连接器选项
     <tr>
       <td>ARRAY&lt;T&gt;</td>
       <td>LIST&lt;T&gt;</td>
-      <td>T 必须是上表中列出的类型或 ARRAY。已有列的元素类型和元素可空性不能修改。</td>
+      <td>T 必须是 sink 支持的元素类型，包括嵌套的 ARRAY。不支持 MAP 和 ROW 作为元素类型。已有列的元素类型和元素可空性不能修改。</td>
     </tr>
     </tbody>
 </table>

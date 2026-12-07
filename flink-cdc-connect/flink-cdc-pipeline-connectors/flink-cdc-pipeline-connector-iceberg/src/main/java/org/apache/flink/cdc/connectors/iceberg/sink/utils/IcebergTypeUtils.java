@@ -54,7 +54,7 @@ public class IcebergTypeUtils {
 
     private static final Logger LOG = LoggerFactory.getLogger(IcebergTypeUtils.class);
 
-    /** Convert column from Flink CDC to Iceberg format. */
+    /** Rejects nested types when no supplier of nested field ids is available. */
     private static final IntSupplier NO_NESTED_FIELD_IDS =
             () -> {
                 throw new IllegalArgumentException(

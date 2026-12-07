@@ -339,7 +339,7 @@ Data Type Mapping
     <tr>
       <td>ARRAY&lt;T&gt;</td>
       <td>LIST&lt;T&gt;</td>
-      <td>T must be one of the types listed above or ARRAY. The element type and element nullability of an existing column cannot be changed.</td>
+      <td>T must be one of the element types supported by the sink, including nested ARRAY. MAP and ROW are not supported as element types. The element type and element nullability of an existing column cannot be changed.</td>
     </tr>
     </tbody>
 </table>
