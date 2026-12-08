@@ -83,7 +83,15 @@ public class OceanBaseMetadataApplier implements MetadataApplier {
 
     @Override
     public Set<SchemaChangeEventType> getSupportedSchemaEvolutionTypes() {
-        return EnumSet.allOf(SchemaChangeEventType.class);
+        return EnumSet.of(
+                SchemaChangeEventType.ADD_COLUMN,
+                SchemaChangeEventType.ALTER_COLUMN_TYPE,
+                SchemaChangeEventType.CREATE_TABLE,
+                SchemaChangeEventType.DROP_COLUMN,
+                SchemaChangeEventType.DROP_TABLE,
+                SchemaChangeEventType.RENAME_COLUMN,
+                SchemaChangeEventType.TRUNCATE_TABLE,
+                SchemaChangeEventType.ALTER_TABLE_COMMENT);
     }
 
     @Override
