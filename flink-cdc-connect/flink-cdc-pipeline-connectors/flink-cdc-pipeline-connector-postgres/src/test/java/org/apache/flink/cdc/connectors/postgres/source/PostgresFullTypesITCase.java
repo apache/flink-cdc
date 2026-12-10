@@ -1010,18 +1010,15 @@ public class PostgresFullTypesITCase extends PostgresTestBase {
                 (FlinkSourceProvider)
                         new PostgresDataSource(configFactory).getEventSourceProvider();
 
-        CloseableIterator<Event> events =
+        try (CloseableIterator<Event> events =
                 env.fromSource(
                                 sourceProvider.getSource(),
                                 WatermarkStrategy.noWatermarks(),
                                 PostgresDataSourceFactory.IDENTIFIER,
                                 new EventTypeInfo())
-                        .executeAndCollect();
-        try {
-            List<Event> snapshotResults = fetchResultsAndCreateTableEvent(events, 1).f0;
-        } catch (Exception e) {
-            Assertions.assertThat(getRootCause(e))
-                    .hasMessage(
+                        .executeAndCollect()) {
+            Assertions.assertThatThrownBy(() -> fetchResultsAndCreateTableEvent(events, 1))
+                    .hasRootCauseMessage(
                             "Unable to convert multidimensional array value '[null, null]' to a flat array.");
         }
     }
@@ -1079,14 +1076,6 @@ public class PostgresFullTypesITCase extends PostgresTestBase {
         Assertions.assertThat(actualIntArray.getInt(0)).isEqualTo(1);
         Assertions.assertThat(actualIntArray.isNullAt(1)).isTrue();
         Assertions.assertThat(actualIntArray.getInt(2)).isEqualTo(3);
-    }
-
-    public Throwable getRootCause(Throwable throwable) {
-        Throwable cause = throwable;
-        while (cause.getCause() != null && cause.getCause() != cause) {
-            cause = cause.getCause();
-        }
-        return cause;
     }
 
     private <T> Tuple2<List<T>, List<CreateTableEvent>> fetchResultsAndCreateTableEvent(
