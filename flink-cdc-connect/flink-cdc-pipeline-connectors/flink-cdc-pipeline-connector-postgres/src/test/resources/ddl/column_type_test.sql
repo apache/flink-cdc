@@ -196,6 +196,9 @@ CREATE TABLE array_types_unsupported_matrix (
                              matrix_a1 INTEGER[][]
 );
 
+ALTER TABLE inventory.array_types_unsupported_matrix
+    REPLICA IDENTITY FULL;
+
 INSERT INTO array_types_unsupported_matrix (id,matrix_a1)
 VALUES
     (1,
