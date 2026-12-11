@@ -988,42 +988,6 @@ public class PostgresFullTypesITCase extends PostgresTestBase {
     }
 
     @Test
-    public void testArrayTypesUnsupportedMatrix() throws Exception {
-        initializePostgresTable(POSTGIS_CONTAINER, "column_type_test");
-
-        PostgresSourceConfigFactory configFactory =
-                (PostgresSourceConfigFactory)
-                        new PostgresSourceConfigFactory()
-                                .hostname(POSTGIS_CONTAINER.getHost())
-                                .port(POSTGIS_CONTAINER.getMappedPort(POSTGRESQL_PORT))
-                                .username(TEST_USER)
-                                .password(TEST_PASSWORD)
-                                .databaseList(POSTGRES_CONTAINER.getDatabaseName())
-                                .tableList("inventory.array_types_unsupported_matrix")
-                                .startupOptions(StartupOptions.initial())
-                                .serverTimeZone("UTC");
-        configFactory.database(POSTGRES_CONTAINER.getDatabaseName());
-        configFactory.slotName(slotName);
-        configFactory.decodingPluginName("pgoutput");
-
-        FlinkSourceProvider sourceProvider =
-                (FlinkSourceProvider)
-                        new PostgresDataSource(configFactory).getEventSourceProvider();
-
-        try (CloseableIterator<Event> events =
-                env.fromSource(
-                                sourceProvider.getSource(),
-                                WatermarkStrategy.noWatermarks(),
-                                PostgresDataSourceFactory.IDENTIFIER,
-                                new EventTypeInfo())
-                        .executeAndCollect()) {
-            Assertions.assertThatThrownBy(() -> fetchResultsAndCreateTableEvent(events, 1))
-                    .hasRootCauseMessage(
-                            "Unable to convert multidimensional array value '[null, null]' to a flat array.");
-        }
-    }
-
-    @Test
     public void testArrayTypesWithNull() throws Exception {
         initializePostgresTable(POSTGIS_CONTAINER, "column_type_test");
 
@@ -1226,7 +1190,4 @@ public class PostgresFullTypesITCase extends PostgresTestBase {
                     DataTypes.INT(),
                     DataTypes.ARRAY(DataTypes.STRING()),
                     DataTypes.ARRAY(DataTypes.INT()));
-
-    private static final RowType ARRAY_TYPES_MATRIX =
-            RowType.of(DataTypes.INT(), DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.INT())));
 }

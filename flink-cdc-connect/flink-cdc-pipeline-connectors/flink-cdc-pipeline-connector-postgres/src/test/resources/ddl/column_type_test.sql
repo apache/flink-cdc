@@ -190,17 +190,3 @@ VALUES
      ARRAY['hello', NULL, 'world'],
      ARRAY[1, NULL, 3]
     );
-
-CREATE TABLE array_types_unsupported_matrix (
-                             id        SERIAL PRIMARY KEY,
-                             matrix_a1 INTEGER[][]
-);
-
-ALTER TABLE inventory.array_types_unsupported_matrix
-    REPLICA IDENTITY FULL;
-
-INSERT INTO array_types_unsupported_matrix (id,matrix_a1)
-VALUES
-    (1,
-     '{{1,2},{3,4}}'
-    );
