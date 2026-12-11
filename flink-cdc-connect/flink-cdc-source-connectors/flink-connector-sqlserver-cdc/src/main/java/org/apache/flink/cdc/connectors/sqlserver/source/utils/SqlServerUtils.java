@@ -140,7 +140,19 @@ public class SqlServerUtils {
                             .filter(col -> chunkKeyColumn.equals(col.name()))
                             .findFirst();
             if (targetColumn.isPresent()) {
-                return targetColumn.get();
+                Column column = targetColumn.get();
+                if (column.isOptional()) {
+                    throw new ValidationException(
+                            String.format(
+                                    "Chunk key column '%s' is nullable in table %s. A nullable"
+                                            + " chunk key column can silently omit rows with NULL"
+                                            + " values from the snapshot, because the split range"
+                                            + " predicates never match NULL. Please configure a"
+                                            + " non-nullable column as the chunk key column.",
+                                    chunkKeyColumn,
+                                    table.id()));
+                }
+                return column;
             }
             throw new ValidationException(
                     String.format(

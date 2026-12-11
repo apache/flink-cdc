@@ -33,8 +33,18 @@ class SqlServerUtilsTest {
 
     private static final TableId TABLE_ID = new TableId("testdb", "dbo", "customers");
 
-    // Builds a table with columns: id (PK), name, created_at
+    // Builds a table with columns: id (PK), name, created_at.
+    // The non-primary-key columns are non-nullable, so they can be used as chunk key columns.
     private static Table buildTable() {
+        return buildTable(false);
+    }
+
+    // Builds the same table, but with a nullable created_at column.
+    private static Table buildTableWithNullableChunkKeyColumn() {
+        return buildTable(true);
+    }
+
+    private static Table buildTable(boolean nullableCreatedAt) {
         Column id =
                 Column.editor()
                         .name("id")
@@ -49,7 +59,7 @@ class SqlServerUtilsTest {
                         .jdbcType(Types.VARCHAR)
                         .type("VARCHAR", "VARCHAR(255)")
                         .position(2)
-                        .optional(true)
+                        .optional(false)
                         .create();
         Column createdAt =
                 Column.editor()
@@ -57,7 +67,7 @@ class SqlServerUtilsTest {
                         .jdbcType(Types.BIGINT)
                         .type("BIGINT", "BIGINT")
                         .position(3)
-                        .optional(true)
+                        .optional(nullableCreatedAt)
                         .create();
 
         TableEditor editor = Table.editor().tableId(TABLE_ID);
@@ -84,7 +94,7 @@ class SqlServerUtilsTest {
                         .jdbcType(Types.BIGINT)
                         .type("BIGINT", "BIGINT")
                         .position(2)
-                        .optional(true)
+                        .optional(false)
                         .create();
 
         TableEditor editor = Table.editor().tableId(TABLE_ID);
@@ -130,6 +140,17 @@ class SqlServerUtilsTest {
         // guard. Now it should succeed when chunkKeyColumn is provided.
         Column splitColumn = SqlServerUtils.getSplitColumn(table, "created_at");
         Assertions.assertThat(splitColumn.name()).isEqualTo("created_at");
+    }
+
+    @Test
+    void testGetSplitColumnThrowsWhenChunkKeyColumnIsNullable() {
+        Table table = buildTableWithNullableChunkKeyColumn();
+        // A nullable chunk key column would silently omit rows with NULL values from the
+        // snapshot, because the split range predicates never match NULL.
+        Assertions.assertThatThrownBy(() -> SqlServerUtils.getSplitColumn(table, "created_at"))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("is nullable")
+                .hasMessageContaining("created_at");
     }
 
     @Test
