@@ -28,7 +28,6 @@ limitations under the License.
     <artifactId>flink-cdc-pipeline-e2e-tests</artifactId>
 
     <properties>
-        <flink-1.20>1.20.3</flink-1.20>
         <flink-major-1.20>1.20</flink-major-1.20>
         <mysql.driver.version>8.0.27</mysql.driver.version>
         <starrocks.connector.version>1.2.16_flink-${flink-major-1.20}</starrocks.connector.version>
@@ -734,7 +733,7 @@ limitations under the License.
                             <groupId>org.apache.fluss</groupId>
                             <artifactId>fluss-flink-${flink-major-1.20}</artifactId>
                             <version>${fluss.version}</version>
-                            <destFileName>fluss-flink-${flink-1.20}.jar</destFileName>
+                            <destFileName>fluss-flink-${flink.1.x.version}.jar</destFileName>
                             <type>jar</type>
                             <outputDirectory>${project.build.directory}/dependencies
                             </outputDirectory>
@@ -743,7 +742,7 @@ limitations under the License.
                             <groupId>org.apache.fluss</groupId>
                             <artifactId>fluss-flink-2.2</artifactId>
                             <version>${fluss.version}</version>
-                            <destFileName>fluss-flink-2.2.0.jar</destFileName>
+                            <destFileName>fluss-flink-${flink.2.x.version}.jar</destFileName>
                             <type>jar</type>
                             <outputDirectory>${project.build.directory}/dependencies
                             </outputDirectory>
@@ -824,7 +823,7 @@ limitations under the License.
                             <groupId>org.apache.paimon</groupId>
                             <artifactId>paimon-flink-${flink-major-1.20}</artifactId>
                             <version>${paimon.version}</version>
-                            <destFileName>paimon-sql-connector-${flink-1.20}.jar</destFileName>
+                            <destFileName>paimon-sql-connector-${flink.1.x.version}.jar</destFileName>
                             <type>jar</type>
                             <outputDirectory>${project.build.directory}/dependencies
                             </outputDirectory>
@@ -833,7 +832,7 @@ limitations under the License.
                             <groupId>org.apache.paimon</groupId>
                             <artifactId>paimon-flink-2.1</artifactId>
                             <version>${paimon.version}</version>
-                            <destFileName>paimon-sql-connector-2.2.0.jar</destFileName>
+                            <destFileName>paimon-sql-connector-${flink.2.x.version}.jar</destFileName>
                             <type>jar</type>
                             <outputDirectory>${project.build.directory}/dependencies
                             </outputDirectory>

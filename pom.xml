@@ -69,8 +69,8 @@ limitations under the License.
         <flink.reuseForks>true</flink.reuseForks>
 
         <!-- dependencies versions -->
-        <flink.1.x.version>1.20.3</flink.1.x.version>
-        <flink.2.x.version>2.2.0</flink.2.x.version>
+        <flink.1.x.version>1.20.6</flink.1.x.version>
+        <flink.2.x.version>2.2.2</flink.2.x.version>
         <flink.version>${flink.1.x.version}</flink.version>
         <flink.major.version>1.20</flink.major.version>
         <flink.1.x.shaded.guava.version>31.1-jre-17.0</flink.1.x.shaded.guava.version>
