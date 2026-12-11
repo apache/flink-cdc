@@ -35,19 +35,13 @@ import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConf
 import org.apache.flink.cdc.connectors.postgres.source.offset.PostgresOffsetFactory;
 import org.apache.flink.cdc.connectors.postgres.source.reader.PostgresPipelineRecordEmitter;
 import org.apache.flink.cdc.connectors.postgres.table.PostgreSQLReadableMetadata;
-import org.apache.flink.cdc.connectors.postgres.utils.PostgresSchemaUtils;
 import org.apache.flink.cdc.debezium.DebeziumDeserializationSchema;
 import org.apache.flink.cdc.debezium.event.DebeziumEventDeserializationSchema;
 import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
 
-import io.debezium.connector.postgresql.connection.PostgresConnection;
-import io.debezium.relational.TableId;
-import io.debezium.relational.history.TableChanges.TableChange;
-
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 /** A {@link DataSource} for Postgres cdc connector. */
 @Internal
@@ -103,18 +97,6 @@ public class PostgresDataSource implements DataSource {
 
         PostgresOffsetFactory postgresOffsetFactory = new PostgresOffsetFactory();
         PostgresDialect postgresDialect = new PostgresDialect(postgresSourceConfig);
-        Map<TableId, TableChange> tableSchemas =
-                postgresDialect.discoverDataCollectionSchemas(postgresSourceConfig);
-        try (PostgresConnection jdbc = postgresDialect.openJdbcConnection()) {
-            tableSchemas.forEach(
-                    (tableId, tableChange) ->
-                            PostgresSchemaUtils.validateChangelogMode(
-                                    jdbc,
-                                    tableId,
-                                    tableChange.getTable().primaryKeyColumnNames(),
-                                    changelogMode));
-        }
-
         PostgresSourceBuilder.PostgresIncrementalSource<Event> source =
                 new PostgresPipelineSource<>(
                         configFactory,
@@ -128,7 +110,7 @@ public class PostgresDataSource implements DataSource {
 
     @Override
     public MetadataAccessor getMetadataAccessor() {
-        return new PostgresMetadataAccessor(postgresSourceConfig, changelogMode);
+        return new PostgresMetadataAccessor(postgresSourceConfig);
     }
 
     @VisibleForTesting

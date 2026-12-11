@@ -38,13 +38,13 @@ import org.apache.flink.cdc.debezium.event.DebeziumEventDeserializationSchema;
 import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 import org.apache.flink.cdc.runtime.typeutils.BinaryRecordDataGenerator;
 import org.apache.flink.table.data.TimestampData;
+import org.apache.flink.util.Preconditions;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.debezium.data.Envelope;
 import io.debezium.data.geometry.Geography;
 import io.debezium.data.geometry.Geometry;
 import io.debezium.data.geometry.Point;
-import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
@@ -126,31 +126,31 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
     public List<DataChangeEvent> deserializeDataChangeRecord(SourceRecord record) throws Exception {
         Envelope.Operation operation = Envelope.operationFor(record);
         TableId tableId = getTableId(record);
-        Struct value = (Struct) record.value();
         if (changelogMode == DebeziumChangelogMode.UPSERT
                 && operation == Envelope.Operation.DELETE) {
             return Collections.singletonList(
                     DataChangeEvent.deleteEvent(
                             tableId, extractDeleteRecord(record, tableId), getMetadata(record)));
         }
-        if (changelogMode == DebeziumChangelogMode.ALL
-                && (operation == Envelope.Operation.UPDATE
-                        || operation == Envelope.Operation.DELETE)) {
-            Struct before = fieldStruct(value, Envelope.FieldName.BEFORE);
-            if (before == null) {
-                throw missingBefore(tableId, operation, "the before image is missing");
+        List<DataChangeEvent> events;
+        try {
+            events = super.deserializeDataChangeRecord(record);
+        } catch (NullPointerException e) {
+            if (changelogMode == DebeziumChangelogMode.ALL
+                    && (operation == Envelope.Operation.UPDATE
+                            || operation == Envelope.Operation.DELETE)
+                    && fieldStruct((Struct) record.value(), Envelope.FieldName.BEFORE) == null) {
+                throw new IllegalStateException(
+                        String.format(
+                                "Cannot deserialize %s event for PostgreSQL table '%s' with changelog-mode='all'. Maybe REPLICA IDENTITY is not FULL and the before image is unavailable. %s",
+                                operation,
+                                tableId,
+                                PostgresSchemaUtils.replicaIdentityHint(
+                                        PostgresSchemaUtils.toDbzTableId(tableId))),
+                        e);
             }
-            for (Field field : before.schema().fields()) {
-                if (!field.schema().isOptional()
-                        && before.getWithoutDefault(field.name()) == null) {
-                    throw missingBefore(
-                            tableId,
-                            operation,
-                            "the before image is missing required column '" + field.name() + "'");
-                }
-            }
+            throw e;
         }
-        List<DataChangeEvent> events = super.deserializeDataChangeRecord(record);
         if (changelogMode == DebeziumChangelogMode.UPSERT
                 && operation == Envelope.Operation.UPDATE) {
             DataChangeEvent event = events.get(0);
@@ -160,16 +160,17 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
         return events;
     }
 
-    private IllegalStateException missingBefore(
-            TableId tableId, Envelope.Operation operation, String reason) {
-        return new IllegalStateException(
-                String.format(
-                        "Cannot deserialize %s event for PostgreSQL table '%s': %s, but changelog-mode='all' requires complete before images. This can happen when REPLICA IDENTITY is not FULL. %s",
-                        operation,
-                        tableId,
-                        reason,
-                        PostgresSchemaUtils.replicaIdentityHint(
-                                PostgresSchemaUtils.toDbzTableId(tableId))));
+    @Override
+    protected RecordData extractBeforeDataRecord(Struct value, Schema valueSchema)
+            throws Exception {
+        Struct beforeValue = fieldStruct(value, Envelope.FieldName.BEFORE);
+        Preconditions.checkNotNull(
+                beforeValue,
+                "Before data is null for UPDATE/DELETE event. "
+                        + "This usually happens when the source table is not configured with "
+                        + "REPLICA IDENTITY FULL. Schema name: "
+                        + valueSchema.name());
+        return super.extractBeforeDataRecord(value, valueSchema);
     }
 
     private RecordData extractDeleteRecord(SourceRecord record, TableId tableId) throws Exception {
@@ -213,8 +214,8 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
                                 + tableId
                                 + "': primary key column '"
                                 + primaryKey
-                                + "' is missing, but changelog-mode='upsert' requires a complete delete key. "
-                                + "Ensure REPLICA IDENTITY DEFAULT or FULL is configured and primary key columns are captured.");
+                                + "' is missing, but changelog-mode='upsert' requires a complete delete key. Maybe the replica identity does not include this column. "
+                                + "Please check that REPLICA IDENTITY DEFAULT or FULL is configured and primary key columns are captured.");
             }
             int index = schema.getColumnNames().indexOf(primaryKey);
             Column column = schema.getColumns().get(index);

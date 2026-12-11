@@ -22,7 +22,6 @@ import org.apache.flink.cdc.common.schema.Column;
 import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.connectors.postgres.source.PostgresDialect;
 import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConfig;
-import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 
 import io.debezium.connector.postgresql.PostgresConnectorConfig;
 import io.debezium.connector.postgresql.PostgresObjectUtils;
@@ -30,7 +29,6 @@ import io.debezium.connector.postgresql.PostgresSchema;
 import io.debezium.connector.postgresql.PostgresTopicSelector;
 import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
-import io.debezium.connector.postgresql.connection.ServerInfo.ReplicaIdentity;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.Table;
 import io.debezium.schema.TopicSelector;
@@ -157,14 +155,6 @@ public class PostgresSchemaUtils {
             io.debezium.relational.TableId tableId,
             PostgresSourceConfig sourceConfig,
             PostgresConnection jdbc) {
-        return getTableSchema(tableId, sourceConfig, jdbc, DebeziumChangelogMode.ALL);
-    }
-
-    public static Schema getTableSchema(
-            io.debezium.relational.TableId tableId,
-            PostgresSourceConfig sourceConfig,
-            PostgresConnection jdbc,
-            DebeziumChangelogMode changelogMode) {
         try {
             // fetch table schemas
             TopicSelector<io.debezium.relational.TableId> topicSelector =
@@ -179,8 +169,6 @@ public class PostgresSchemaUtils {
                             topicSelector,
                             valueConverterBuilder.build(jdbc.getTypeRegistry()));
             Table tableSchema = postgresSchema.tableFor(tableId);
-            validateChangelogMode(
-                    jdbc, tableId, tableSchema.primaryKeyColumnNames(), changelogMode);
             return toSchema(
                     tableSchema, sourceConfig.getDbzConnectorConfig(), jdbc.getTypeRegistry());
         } catch (SQLException e) {
@@ -202,65 +190,12 @@ public class PostgresSchemaUtils {
                 .build();
     }
 
-    public static ReplicaIdentity validateChangelogMode(
-            PostgresConnection jdbc,
-            io.debezium.relational.TableId tableId,
-            List<String> primaryKeys,
-            DebeziumChangelogMode changelogMode) {
-        if (changelogMode == DebeziumChangelogMode.UPSERT && primaryKeys.isEmpty()) {
-            throw new IllegalArgumentException(
-                    "PostgreSQL table '"
-                            + tableId
-                            + "' requires a primary key when changelog-mode='upsert'.");
-        }
-        try {
-            if (changelogMode == DebeziumChangelogMode.UPSERT) {
-                List<String> databasePrimaryKeys =
-                        jdbc.readPrimaryKeyNames(jdbc.connection().getMetaData(), tableId);
-                if (databasePrimaryKeys.isEmpty()) {
-                    throw new IllegalArgumentException(
-                            "PostgreSQL table '"
-                                    + tableId
-                                    + "' requires a database primary key when changelog-mode='upsert'; a UNIQUE index inferred by Debezium is not sufficient.");
-                }
-                if (!new HashSet<>(databasePrimaryKeys).equals(new HashSet<>(primaryKeys))) {
-                    throw new IllegalArgumentException(
-                            String.format(
-                                    "PostgreSQL table '%s' has database primary key %s, but the captured schema uses %s. A matching primary key is required when changelog-mode='upsert'.",
-                                    tableId, databasePrimaryKeys, primaryKeys));
-                }
-            }
-            ReplicaIdentity identity = jdbc.readReplicaIdentityInfo(tableId);
-            if (changelogMode == DebeziumChangelogMode.ALL) {
-                if (identity != ReplicaIdentity.FULL) {
-                    throw new IllegalArgumentException(
-                            String.format(
-                                    "PostgreSQL table '%s' uses REPLICA IDENTITY %s, but changelog-mode='all' requires complete before images. %s",
-                                    tableId, identity, replicaIdentityHint(tableId)));
-                }
-            } else if (identity != ReplicaIdentity.DEFAULT
-                    && identity != ReplicaIdentity.FULL
-                    && !(identity == ReplicaIdentity.INDEX
-                            && replicaIdentityColumns(jdbc, tableId).containsAll(primaryKeys))) {
-                throw new IllegalArgumentException(
-                        String.format(
-                                "PostgreSQL table '%s' uses REPLICA IDENTITY %s, which does not provide the complete primary key %s required by changelog-mode='upsert'. Set REPLICA IDENTITY DEFAULT or FULL, or use an identity index containing all primary key columns.",
-                                tableId, identity, primaryKeys));
-            }
-            return identity;
-        } catch (SQLException e) {
-            throw new IllegalStateException(
-                    "Failed to validate replica identity for PostgreSQL table '" + tableId + "'.",
-                    e);
-        }
-    }
-
     public static String replicaIdentityHint(io.debezium.relational.TableId tableId) {
         String qualifiedTable =
                 quote(tableId.schema() == null ? "public" : tableId.schema())
                         + "."
                         + quote(tableId.table());
-        return "Run ALTER TABLE "
+        return "Please check the replica identity and, if complete old values are needed, run ALTER TABLE "
                 + qualifiedTable
                 + " REPLICA IDENTITY FULL; "
                 + "Alternatively, use changelog-mode='upsert' if the table has a primary key and the downstream pipeline supports upsert semantics.";

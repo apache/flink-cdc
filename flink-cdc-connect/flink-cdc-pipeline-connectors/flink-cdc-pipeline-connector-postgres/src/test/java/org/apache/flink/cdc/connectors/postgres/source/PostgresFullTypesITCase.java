@@ -988,6 +988,45 @@ public class PostgresFullTypesITCase extends PostgresTestBase {
     }
 
     @Test
+    public void testArrayTypesUnsupportedMatrix() throws Exception {
+        initializePostgresTable(POSTGIS_CONTAINER, "column_type_test");
+
+        PostgresSourceConfigFactory configFactory =
+                (PostgresSourceConfigFactory)
+                        new PostgresSourceConfigFactory()
+                                .hostname(POSTGIS_CONTAINER.getHost())
+                                .port(POSTGIS_CONTAINER.getMappedPort(POSTGRESQL_PORT))
+                                .username(TEST_USER)
+                                .password(TEST_PASSWORD)
+                                .databaseList(POSTGRES_CONTAINER.getDatabaseName())
+                                .tableList("inventory.array_types_unsupported_matrix")
+                                .startupOptions(StartupOptions.initial())
+                                .serverTimeZone("UTC");
+        configFactory.database(POSTGRES_CONTAINER.getDatabaseName());
+        configFactory.slotName(slotName);
+        configFactory.decodingPluginName("pgoutput");
+
+        FlinkSourceProvider sourceProvider =
+                (FlinkSourceProvider)
+                        new PostgresDataSource(configFactory).getEventSourceProvider();
+
+        CloseableIterator<Event> events =
+                env.fromSource(
+                                sourceProvider.getSource(),
+                                WatermarkStrategy.noWatermarks(),
+                                PostgresDataSourceFactory.IDENTIFIER,
+                                new EventTypeInfo())
+                        .executeAndCollect();
+        try {
+            List<Event> snapshotResults = fetchResultsAndCreateTableEvent(events, 1).f0;
+        } catch (Exception e) {
+            Assertions.assertThat(getRootCause(e))
+                    .hasMessage(
+                            "Unable to convert multidimensional array value '[null, null]' to a flat array.");
+        }
+    }
+
+    @Test
     public void testArrayTypesWithNull() throws Exception {
         initializePostgresTable(POSTGIS_CONTAINER, "column_type_test");
 
@@ -1040,6 +1079,14 @@ public class PostgresFullTypesITCase extends PostgresTestBase {
         Assertions.assertThat(actualIntArray.getInt(0)).isEqualTo(1);
         Assertions.assertThat(actualIntArray.isNullAt(1)).isTrue();
         Assertions.assertThat(actualIntArray.getInt(2)).isEqualTo(3);
+    }
+
+    public Throwable getRootCause(Throwable throwable) {
+        Throwable cause = throwable;
+        while (cause.getCause() != null && cause.getCause() != cause) {
+            cause = cause.getCause();
+        }
+        return cause;
     }
 
     private <T> Tuple2<List<T>, List<CreateTableEvent>> fetchResultsAndCreateTableEvent(
@@ -1190,4 +1237,7 @@ public class PostgresFullTypesITCase extends PostgresTestBase {
                     DataTypes.INT(),
                     DataTypes.ARRAY(DataTypes.STRING()),
                     DataTypes.ARRAY(DataTypes.INT()));
+
+    private static final RowType ARRAY_TYPES_MATRIX =
+            RowType.of(DataTypes.INT(), DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.INT())));
 }
