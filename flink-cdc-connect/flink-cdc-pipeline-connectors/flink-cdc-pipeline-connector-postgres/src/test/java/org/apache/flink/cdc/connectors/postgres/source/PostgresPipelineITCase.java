@@ -60,7 +60,6 @@ import org.apache.flink.streaming.api.operators.collect.CollectStreamSink;
 import org.apache.flink.streaming.util.RestartStrategyUtils;
 import org.apache.flink.table.planner.factories.TestValuesTableFactory;
 import org.apache.flink.util.CloseableIterator;
-import org.apache.flink.util.FlinkRuntimeException;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -76,7 +75,6 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -85,14 +83,12 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.awaitility.Awaitility.await;
 import static org.testcontainers.containers.PostgreSQLContainer.POSTGRESQL_PORT;
 
 /** Integration tests for Postgres source. */
@@ -243,27 +239,14 @@ public class PostgresPipelineITCase extends PostgresTestBase {
         finishedSavePointPath = triggerSavepointWithRetry(jobClient, savepointDirectory);
         LOG.info("Savepoint created at: {}", finishedSavePointPath);
         iterator.close();
-        jobClient.getJobExecutionResult().handle((result, error) -> null).get(30, TimeUnit.SECONDS);
 
         // Restore from savepoint
         LOG.info("Restoring from savepoint: {}", finishedSavePointPath);
         StreamExecutionEnvironment restoredEnv =
                 getStreamExecutionEnvironment(finishedSavePointPath, 4);
         FlinkSourceProvider restoredSourceProvider =
-                // Coordinator cleanup can still clear the shared JDBC pools after job completion.
-                await().atMost(Duration.ofSeconds(30))
-                        .ignoreExceptionsMatching(
-                                error ->
-                                        error instanceof FlinkRuntimeException
-                                                && error.getMessage()
-                                                        .startsWith(
-                                                                "Pool factory identifier is required"))
-                        .until(
-                                () ->
-                                        (FlinkSourceProvider)
-                                                new PostgresDataSource(configFactory)
-                                                        .getEventSourceProvider(),
-                                provider -> provider != null);
+                (FlinkSourceProvider)
+                        new PostgresDataSource(configFactory).getEventSourceProvider();
 
         DataStreamSource<Event> restoredSource =
                 restoredEnv.fromSource(
@@ -310,10 +293,6 @@ public class PostgresPipelineITCase extends PostgresTestBase {
         }
         restoredIterator.close();
         restoredJobClient.cancel().get();
-        restoredJobClient
-                .getJobExecutionResult()
-                .handle((result, error) -> null)
-                .get(30, TimeUnit.SECONDS);
 
         // Check if CreateTableEvent for new_products is present
         boolean hasCreateTableEvent =
@@ -912,10 +891,6 @@ public class PostgresPipelineITCase extends PostgresTestBase {
             try {
                 iterator.close();
                 jobClient.cancel().get();
-                jobClient
-                        .getJobExecutionResult()
-                        .handle((result, error) -> null)
-                        .get(30, TimeUnit.SECONDS);
             } catch (Exception e) {
                 LOG.warn("Failed to cancel job: {}", e.getMessage());
             }
@@ -947,7 +922,6 @@ public class PostgresPipelineITCase extends PostgresTestBase {
                         java.sql.DriverManager.getConnection(jdbcUrl, TEST_USER, TEST_PASSWORD);
                 Statement statement = connection.createStatement()) {
             statement.execute("CREATE TABLE test_table (id INT PRIMARY KEY, name VARCHAR(100))");
-            statement.execute("ALTER TABLE test_table REPLICA IDENTITY FULL");
             statement.execute(
                     "INSERT INTO test_table VALUES (1, 'test1'), (2, 'test2'), (3, 'test3')");
         }
@@ -1061,10 +1035,6 @@ public class PostgresPipelineITCase extends PostgresTestBase {
             try {
                 iterator.close();
                 jobClient.cancel().get();
-                jobClient
-                        .getJobExecutionResult()
-                        .handle((result, error) -> null)
-                        .get(30, TimeUnit.SECONDS);
             } catch (Exception e) {
                 LOG.warn("Failed to cancel job: {}", e.getMessage());
             }
@@ -1248,7 +1218,11 @@ public class PostgresPipelineITCase extends PostgresTestBase {
     }
 
     @Test
-    public void testRejectsMissingReplicaIdentityFullBeforeStarting() throws Exception {
+    public void testUpdateWithoutReplicaIdentityFullThrowsHelpfulNPE() throws Exception {
+        // Use a dedicated database and a table that is NOT configured with REPLICA IDENTITY FULL.
+        // A freshly created table defaults to REPLICA IDENTITY DEFAULT, and with the pgoutput
+        // plugin UPDATE events do not carry a before-data, which is exactly the situation the
+        // user-facing error message should help diagnose.
         String dbName = "replica_identity_test";
         try (Connection connection = getJdbcConnection(POSTGRES_CONTAINER);
                 Statement statement = connection.createStatement()) {
@@ -1284,9 +1258,40 @@ public class PostgresPipelineITCase extends PostgresTestBase {
         configFactory.slotName(slotName);
         configFactory.decodingPluginName("pgoutput");
 
-        assertThatThrownBy(() -> new PostgresDataSource(configFactory).getEventSourceProvider())
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContainingAll(
-                        "public.products", "changelog-mode='all'", "REPLICA IDENTITY FULL");
+        StreamExecutionEnvironment testEnv = StreamExecutionEnvironment.getExecutionEnvironment();
+        testEnv.setParallelism(1);
+        testEnv.enableCheckpointing(1000);
+        RestartStrategyUtils.configureNoRestartStrategy(testEnv);
+
+        FlinkSourceProvider sourceProvider =
+                (FlinkSourceProvider)
+                        new PostgresDataSource(configFactory).getEventSourceProvider();
+        CloseableIterator<Event> events =
+                testEnv.fromSource(
+                                sourceProvider.getSource(),
+                                WatermarkStrategy.noWatermarks(),
+                                PostgresDataSourceFactory.IDENTIFIER,
+                                new EventTypeInfo())
+                        .executeAndCollect();
+
+        Thread.sleep(5000);
+
+        try (Connection connection =
+                        java.sql.DriverManager.getConnection(jdbcUrl, TEST_USER, TEST_PASSWORD);
+                Statement statement = connection.createStatement()) {
+            statement.execute("UPDATE products SET name='test_2' WHERE id=1");
+        }
+
+        // The pipeline runs in changelog mode ALL, so the UPDATE triggers extractBeforeDataRecord.
+        // With a null before-data, the source fails with the REPLICA IDENTITY hint instead of the
+        // original unhelpful NullPointerException.
+        assertThatThrownBy(
+                        () -> {
+                            while (events.hasNext()) {
+                                events.next();
+                            }
+                        })
+                .hasStackTraceContaining("Before data is null")
+                .hasStackTraceContaining("REPLICA IDENTITY FULL");
     }
 }

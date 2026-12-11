@@ -73,17 +73,22 @@ class PostgresEventDeserializerTest {
                     .field(Envelope.FieldName.OPERATION, Schema.STRING_SCHEMA)
                     .build();
 
-    @Test
-    void testAllRejectsMissingBeforeWithActionableError() {
+    @ParameterizedTest
+    @ValueSource(strings = {"u", "d"})
+    void testAllMissingBeforeIncludesRuntimeHint(String operation) {
         PostgresEventDeserializer deserializer = deserializer(DebeziumChangelogMode.ALL);
-        SourceRecord record = record("u", null, row(1, 100), key(1));
+        SourceRecord record = record(operation, null, row(1, 100), key(1));
 
         assertThatThrownBy(() -> deserializer.deserializeDataChangeRecord(record))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("public.orders")
-                .hasMessageContaining("UPDATE")
+                .hasMessageContaining(Envelope.Operation.forCode(operation).name())
                 .hasMessageContaining("changelog-mode='all'")
-                .hasMessageContaining("REPLICA IDENTITY FULL");
+                .hasMessageContaining("Maybe")
+                .hasMessageContaining("Please")
+                .hasMessageContaining("ALTER TABLE \"public\".\"orders\" REPLICA IDENTITY FULL")
+                .hasCauseInstanceOf(NullPointerException.class)
+                .hasStackTraceContaining("Before data is null");
     }
 
     @Test
@@ -322,21 +327,6 @@ class PostgresEventDeserializerTest {
                                         record("d", null, null, key(1))))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("primary key column 'amount'");
-    }
-
-    @Test
-    void testAllRejectsIncompleteRequiredBeforeValues() {
-        assertThatThrownBy(
-                        () ->
-                                deserializer(DebeziumChangelogMode.ALL)
-                                        .deserializeDataChangeRecord(
-                                                record(
-                                                        "d",
-                                                        new Struct(ROW_SCHEMA).put("id", 1),
-                                                        null,
-                                                        key(1))))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContainingAll("DELETE", "amount", "REPLICA IDENTITY FULL");
     }
 
     private static PostgresEventDeserializer deserializer(DebeziumChangelogMode mode) {

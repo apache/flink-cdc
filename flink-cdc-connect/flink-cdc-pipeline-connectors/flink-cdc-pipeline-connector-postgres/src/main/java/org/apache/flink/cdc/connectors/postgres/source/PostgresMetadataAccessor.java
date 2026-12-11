@@ -23,9 +23,6 @@ import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.common.source.MetadataAccessor;
 import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConfig;
 import org.apache.flink.cdc.connectors.postgres.utils.PostgresSchemaUtils;
-import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
-
-import io.debezium.connector.postgresql.connection.PostgresConnection;
 
 import javax.annotation.Nullable;
 
@@ -36,16 +33,9 @@ import java.util.List;
 public class PostgresMetadataAccessor implements MetadataAccessor {
 
     private final PostgresSourceConfig sourceConfig;
-    private final DebeziumChangelogMode changelogMode;
 
     public PostgresMetadataAccessor(PostgresSourceConfig sourceConfig) {
-        this(sourceConfig, DebeziumChangelogMode.ALL);
-    }
-
-    public PostgresMetadataAccessor(
-            PostgresSourceConfig sourceConfig, DebeziumChangelogMode changelogMode) {
         this.sourceConfig = sourceConfig;
-        this.changelogMode = changelogMode;
     }
 
     /**
@@ -88,10 +78,6 @@ public class PostgresMetadataAccessor implements MetadataAccessor {
      */
     @Override
     public Schema getTableSchema(TableId tableId) {
-        try (PostgresConnection jdbc =
-                PostgresSchemaUtils.getPostgresDialect(sourceConfig).openJdbcConnection()) {
-            return PostgresSchemaUtils.getTableSchema(
-                    PostgresSchemaUtils.toDbzTableId(tableId), sourceConfig, jdbc, changelogMode);
-        }
+        return PostgresSchemaUtils.getTableSchema(sourceConfig, tableId);
     }
 }

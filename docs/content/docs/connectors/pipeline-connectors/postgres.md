@@ -130,7 +130,7 @@ pipeline:
       <td>optional</td>
       <td>all</td>
       <td>String</td>
-      <td>Supported values are <code>all</code> and <code>upsert</code>. <code>all</code> requires <code>REPLICA IDENTITY FULL</code>. <code>upsert</code> requires a database primary key and emits after-only updates. Source column nullability is preserved in both modes. See the changelog mode section below for DELETE behavior and limitations.</td>
+      <td>Supported values are <code>all</code> and <code>upsert</code>. <code>all</code> requires <code>REPLICA IDENTITY FULL</code> for complete UPDATE/DELETE before images. <code>upsert</code> requires a database primary key and emits after-only updates. Source column nullability is preserved in both modes. See the changelog mode section below for DELETE behavior and limitations.</td>
     </tr>
     <tr>
       <td>scan.delete.non-key-null-as-default.enabled</td>
@@ -333,13 +333,13 @@ Note:
 
 ## Changelog Mode and Replica Identity
 
-The default `changelog-mode: all` emits complete before and after images for updates and complete before images for deletes. Configure every captured table with `REPLICA IDENTITY FULL`, for example:
+The default `changelog-mode: all` emits before and after images for updates and before images for deletes. To capture complete old values for these events, configure the table with `REPLICA IDENTITY FULL`, for example:
 
 ```sql
 ALTER TABLE public.orders REPLICA IDENTITY FULL;
 ```
 
-The source validates this requirement before starting, including in `snapshot` startup mode. Compared with versions without this validation, a table using `DEFAULT` is now rejected before reading, even if the job would only read snapshot rows.
+The connector does not validate replica identity before reading. Snapshot and insert events do not require before images. If an UPDATE or DELETE fails because its before image is missing, the runtime exception preserves the original cause and includes the table, operation, possible replica identity cause, and configuration advice.
 
 To consume tables with PostgreSQL's default replica identity, configure upsert mode:
 
@@ -350,7 +350,7 @@ source:
   changelog-mode: upsert
 ```
 
-In upsert mode, every captured table must have a database primary key; a UNIQUE index alone does not satisfy this requirement. `REPLICA IDENTITY DEFAULT` and `FULL` are supported. `USING INDEX` is supported when the identity index's key columns contain all primary key columns. `NOTHING` is not supported. The connector validates these requirements before starting the source and when assigning splits, including restored and newly discovered tables. Missing before images or delete keys also produce runtime errors identifying the affected table and operation.
+In upsert mode, every captured table must have a database primary key; a UNIQUE index alone does not satisfy this requirement. `REPLICA IDENTITY DEFAULT` and `FULL` are supported. `USING INDEX` is supported when the identity index's key columns contain all primary key columns. `NOTHING` is not supported. These requirements are not checked before starting the source or assigning splits. If a DELETE event cannot be reconstructed from the available key and old values, the runtime error identifies the affected table and missing information.
 
 Snapshot and insert events contain the new row. Updates emit `REPLACE` events containing only the after image; a primary key value change emits a DELETE for the old key followed by an INSERT for the new key. Deletes preserve the old primary key and available non-key values. With `DEFAULT`, non-key old values are generally unavailable; with `FULL`, available old values are retained. The emitted CDC schema preserves source column nullability, both initially and during schema evolution.
 
@@ -385,7 +385,7 @@ Enabling DELETE placeholders does not remove these restrictions. For example, de
 
 Under `REPLICA IDENTITY DEFAULT`, unchanged TOAST values can be absent even from update after images. Debezium supplies an unavailable-value placeholder, which this connector does not reconstruct. An ordinary full-row upsert can overwrite a stored value with that placeholder. Use `REPLICA IDENTITY FULL` when complete TOAST values are required. See [Debezium's TOAST documentation](https://debezium.io/documentation/reference/1.9/connectors/postgresql.html#postgresql-toasted-values).
 
-Keep the same changelog mode when restoring a pipeline from a checkpoint or savepoint. Switching modes changes event semantics; start a new pipeline when changing modes. Do not change replica identity or primary key definitions while the pipeline is running. Relation events trigger metadata validation independently of `schema-change.enabled`, but queries see current database metadata, which may differ from the metadata at the time buffered WAL records were generated.
+Keep the same changelog mode when restoring a pipeline from a checkpoint or savepoint. Switching modes changes event semantics; start a new pipeline when changing modes. Do not change replica identity or primary key definitions while the pipeline is running. In upsert mode, the connector reads replica identity metadata to distinguish available DELETE values from SQL defaults, including when `schema-change.enabled` is false. These queries see current database metadata, which may differ from the metadata at the time buffered WAL records were generated.
 
 ## Startup Reading Position
 

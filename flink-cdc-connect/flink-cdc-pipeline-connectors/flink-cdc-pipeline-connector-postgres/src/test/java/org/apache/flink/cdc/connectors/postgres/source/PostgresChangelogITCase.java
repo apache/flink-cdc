@@ -31,7 +31,6 @@ import org.apache.flink.cdc.common.types.DataTypes;
 import org.apache.flink.cdc.connectors.base.relational.connection.JdbcConnectionPools;
 import org.apache.flink.cdc.connectors.postgres.PostgresTestBase;
 import org.apache.flink.cdc.connectors.postgres.factory.PostgresDataSourceFactory;
-import org.apache.flink.cdc.connectors.postgres.utils.PostgresSchemaUtils;
 import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 import org.apache.flink.cdc.runtime.typeutils.EventTypeInfo;
 import org.apache.flink.core.execution.JobClient;
@@ -39,7 +38,6 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.util.RestartStrategyUtils;
 import org.apache.flink.util.CloseableIterator;
 
-import io.debezium.connector.postgresql.connection.PostgresConnection;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -50,14 +48,12 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
@@ -166,20 +162,6 @@ class PostgresChangelogITCase extends PostgresTestBase {
     }
 
     @Test
-    void testUniqueIndexIsNotADatabasePrimaryKey() throws Exception {
-        execute("ALTER TABLE public." + tableName + " DROP CONSTRAINT " + tableName + "_pkey");
-        execute(
-                "CREATE UNIQUE INDEX "
-                        + tableName
-                        + "_unique ON public."
-                        + tableName
-                        + " (id, tenant)");
-        assertThatThrownBy(() -> source("upsert").getEventSourceProvider())
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContainingAll(tableName, "database primary key", "UNIQUE");
-    }
-
-    @Test
     void testDefaultIdentityDeleteFailsWithoutPlaceholders() throws Exception {
         afterSnapshot(
                 source("upsert"),
@@ -234,21 +216,6 @@ class PostgresChangelogITCase extends PostgresTestBase {
                 });
     }
 
-    @Test
-    void testIdentityChangeIsValidatedWithSchemaChangesDisabled() throws Exception {
-        execute("ALTER TABLE public." + tableName + " REPLICA IDENTITY FULL");
-        execute("ALTER TABLE public." + tableName + " ALTER COLUMN amount DROP NOT NULL");
-        afterSnapshot(
-                source("all", 20, false, false),
-                events -> {
-                    execute("ALTER TABLE public." + tableName + " REPLICA IDENTITY DEFAULT");
-                    execute("DELETE FROM public." + tableName + " WHERE id = 1");
-                    assertThatThrownBy(() -> nextData(events))
-                            .hasStackTraceContaining("REPLICA IDENTITY DEFAULT")
-                            .hasStackTraceContaining("changelog-mode='all'");
-                });
-    }
-
     private void afterSnapshot(PostgresDataSource source, StreamingAction action) throws Exception {
         FlinkSourceProvider provider = (FlinkSourceProvider) source.getEventSourceProvider();
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
@@ -279,67 +246,6 @@ class PostgresChangelogITCase extends PostgresTestBase {
     @FunctionalInterface
     private interface StreamingAction {
         void run(CloseableIterator<Event> events) throws Exception;
-    }
-
-    @Test
-    void testAllRejectsDefaultAndAcceptsFull() throws Exception {
-        assertThatThrownBy(() -> source("all", 2).getEventSourceProvider())
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContainingAll(
-                        tableName, "REPLICA IDENTITY DEFAULT", "changelog-mode='all'");
-        execute("ALTER TABLE public." + tableName + " REPLICA IDENTITY FULL");
-        assertThatCode(() -> source("all", 2).getEventSourceProvider()).doesNotThrowAnyException();
-    }
-
-    @Test
-    void testReplicaIdentityIndexMustCoverPrimaryKey() throws Exception {
-        PostgresDataSource source = source("upsert");
-        try (PostgresConnection jdbc =
-                new PostgresDialect(source.getPostgresSourceConfig()).openJdbcConnection()) {
-            io.debezium.relational.TableId id =
-                    new io.debezium.relational.TableId(null, "public", tableName);
-            execute(
-                    "CREATE UNIQUE INDEX "
-                            + tableName
-                            + "_partial_key ON public."
-                            + tableName
-                            + " (tenant) INCLUDE (id)");
-            execute(
-                    "ALTER TABLE public."
-                            + tableName
-                            + " REPLICA IDENTITY USING INDEX "
-                            + tableName
-                            + "_partial_key");
-            assertThatThrownBy(
-                            () ->
-                                    PostgresSchemaUtils.validateChangelogMode(
-                                            jdbc,
-                                            id,
-                                            Arrays.asList("id", "tenant"),
-                                            DebeziumChangelogMode.UPSERT))
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContainingAll("complete primary key", "INDEX");
-            execute(
-                    "CREATE UNIQUE INDEX "
-                            + tableName
-                            + "_full_key ON public."
-                            + tableName
-                            + " (tenant, id)");
-            execute(
-                    "ALTER TABLE public."
-                            + tableName
-                            + " REPLICA IDENTITY USING INDEX "
-                            + tableName
-                            + "_full_key");
-            assertThatCode(
-                            () ->
-                                    PostgresSchemaUtils.validateChangelogMode(
-                                            jdbc,
-                                            id,
-                                            Arrays.asList("id", "tenant"),
-                                            DebeziumChangelogMode.UPSERT))
-                    .doesNotThrowAnyException();
-        }
     }
 
     private PostgresDataSource source(String mode) {
