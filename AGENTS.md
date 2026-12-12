@@ -66,8 +66,8 @@ Flink CDC is organized around the Pipeline abstraction: a user-defined data pipe
 
 Currently, Flink CDC supports two Flink generations simultaneously:
 
-- `flink-cdc-flink-1.20` — Flink 1.x compatibility layer (currently 1.20.3), under the `flink-cdc-compat` aggregate. Default profile.
-- `flink-cdc-flink-2.2` — Flink 2.x compatibility layer (currently 2.2.0), under the `flink-cdc-compat` aggregate. Activated via `-Pflink2`.
+- `flink-cdc-flink1-common` / `flink-cdc-flink2-common` — shared compatibility classes per Flink generation (baselines 1.20.6 / 2.2.2), under the `flink-cdc-compat` aggregate. The active generation is selected via `flink.compat.artifactId` (default profile vs `-Pflink2`).
+- `flink-cdc-flink-1.20` / `flink-cdc-flink-2.2` — line-pinned thin modules (`flink.1.20.version` / `flink.2.2.version` root properties) that depend on the matching common module; future intra-generation minor differences live here.
 
 All modules that depend on Flink APIs must declare their Flink dependencies as `provided` and reference `${flink.version}`, which is resolved by the active profile.
 Please verify your changes in both Flink 1.20 (LTS) and Flink 2.x (latest).
