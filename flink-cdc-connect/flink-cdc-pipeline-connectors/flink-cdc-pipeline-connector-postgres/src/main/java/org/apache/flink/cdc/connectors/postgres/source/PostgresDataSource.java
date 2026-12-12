@@ -49,6 +49,8 @@ public class PostgresDataSource implements DataSource {
 
     private final PostgresSourceConfigFactory configFactory;
     private final PostgresSourceConfig postgresSourceConfig;
+    private final DebeziumChangelogMode changelogMode;
+    private final boolean deleteNonKeyNullAsDefault;
 
     private final List<PostgreSQLReadableMetadata> readableMetadataList;
 
@@ -59,9 +61,26 @@ public class PostgresDataSource implements DataSource {
     public PostgresDataSource(
             PostgresSourceConfigFactory configFactory,
             List<PostgreSQLReadableMetadata> readableMetadataList) {
+        this(configFactory, readableMetadataList, DebeziumChangelogMode.ALL);
+    }
+
+    public PostgresDataSource(
+            PostgresSourceConfigFactory configFactory,
+            List<PostgreSQLReadableMetadata> readableMetadataList,
+            DebeziumChangelogMode changelogMode) {
+        this(configFactory, readableMetadataList, changelogMode, false);
+    }
+
+    public PostgresDataSource(
+            PostgresSourceConfigFactory configFactory,
+            List<PostgreSQLReadableMetadata> readableMetadataList,
+            DebeziumChangelogMode changelogMode,
+            boolean deleteNonKeyNullAsDefault) {
         this.configFactory = configFactory;
         this.postgresSourceConfig = configFactory.create(0);
         this.readableMetadataList = readableMetadataList;
+        this.changelogMode = changelogMode;
+        this.deleteNonKeyNullAsDefault = deleteNonKeyNullAsDefault;
     }
 
     @Override
@@ -70,14 +89,14 @@ public class PostgresDataSource implements DataSource {
         boolean includeDatabaseInTableId = postgresSourceConfig.isIncludeDatabaseInTableId();
         DebeziumEventDeserializationSchema deserializer =
                 new PostgresEventDeserializer(
-                        DebeziumChangelogMode.ALL,
+                        changelogMode,
                         readableMetadataList,
                         includeDatabaseInTableId,
-                        databaseName);
+                        databaseName,
+                        deleteNonKeyNullAsDefault);
 
         PostgresOffsetFactory postgresOffsetFactory = new PostgresOffsetFactory();
         PostgresDialect postgresDialect = new PostgresDialect(postgresSourceConfig);
-
         PostgresSourceBuilder.PostgresIncrementalSource<Event> source =
                 new PostgresPipelineSource<>(
                         configFactory,
@@ -97,6 +116,11 @@ public class PostgresDataSource implements DataSource {
     @VisibleForTesting
     public PostgresSourceConfig getPostgresSourceConfig() {
         return postgresSourceConfig;
+    }
+
+    @VisibleForTesting
+    public DebeziumChangelogMode getChangelogMode() {
+        return changelogMode;
     }
 
     @Override

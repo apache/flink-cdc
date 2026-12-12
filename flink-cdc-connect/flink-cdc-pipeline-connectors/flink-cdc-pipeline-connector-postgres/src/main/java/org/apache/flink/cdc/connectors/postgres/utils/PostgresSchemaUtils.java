@@ -40,8 +40,10 @@ import javax.annotation.Nullable;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -141,7 +143,7 @@ public class PostgresSchemaUtils {
     }
 
     public static String quote(String dbOrTableName) {
-        return "\"" + dbOrTableName + "\"";
+        return "\"" + dbOrTableName.replace("\"", "\"\"") + "\"";
     }
 
     public static Schema getTableSchema(
@@ -186,6 +188,40 @@ public class PostgresSchemaUtils {
                 .primaryKey(table.primaryKeyColumnNames())
                 .comment(table.comment())
                 .build();
+    }
+
+    public static String replicaIdentityHint(io.debezium.relational.TableId tableId) {
+        String qualifiedTable =
+                quote(tableId.schema() == null ? "public" : tableId.schema())
+                        + "."
+                        + quote(tableId.table());
+        return "Please check the replica identity and, if complete old values are needed, run ALTER TABLE "
+                + qualifiedTable
+                + " REPLICA IDENTITY FULL; "
+                + "Alternatively, use changelog-mode='upsert' if the table has a primary key and the downstream pipeline supports upsert semantics.";
+    }
+
+    public static Set<String> replicaIdentityColumns(
+            PostgresConnection jdbc, io.debezium.relational.TableId tableId) throws SQLException {
+        Set<String> columns = new HashSet<>();
+        jdbc.prepareQuery(
+                "SELECT a.attname FROM pg_catalog.pg_index i "
+                        + "JOIN pg_catalog.pg_class c ON c.oid = i.indrelid "
+                        + "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                        + "CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position) "
+                        + "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum "
+                        + "WHERE i.indisreplident AND n.nspname = ? AND c.relname = ? "
+                        + "AND k.position <= COALESCE((to_jsonb(i)->>'indnkeyatts')::integer, i.indnatts)",
+                statement -> {
+                    statement.setString(1, tableId.schema() == null ? "public" : tableId.schema());
+                    statement.setString(2, tableId.table());
+                },
+                result -> {
+                    while (result.next()) {
+                        columns.add(result.getString(1));
+                    }
+                });
+        return columns;
     }
 
     public static Column toColumn(

@@ -126,6 +126,20 @@ pipeline:
           <br/>Slot names must conform to <a href="https://www.postgresql.org/docs/current/static/warm-standby.html#STREAMING-REPLICATION-SLOTS-MANIPULATION">PostgreSQL replication slot naming rules</a>, which state: "Each replication slot has a name, which can contain lower-case letters, numbers, and the underscore character."</td>
     </tr> 
     <tr>
+      <td>changelog-mode</td>
+      <td>optional</td>
+      <td>all</td>
+      <td>String</td>
+      <td>Supported values are <code>all</code> and <code>upsert</code>. <code>all</code> requires <code>REPLICA IDENTITY FULL</code> for complete UPDATE/DELETE before images. <code>upsert</code> requires a database primary key and emits after-only updates. Source column nullability is preserved in both modes. See the changelog mode section below for DELETE behavior and limitations.</td>
+    </tr>
+    <tr>
+      <td>scan.delete.non-key-null-as-default.enabled</td>
+      <td>optional</td>
+      <td>false</td>
+      <td>Boolean</td>
+      <td>Only supported with <code>changelog-mode: upsert</code>. Fills null NOT NULL non-primary-key fields in DELETE events with type-specific placeholders. These are not historical values. Enable only when the downstream pipeline relies solely on primary keys for deletes. See the placeholder types and limitations below.</td>
+    </tr>
+    <tr>
       <td>decoding.plugin.name</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">(none)</td>
@@ -316,6 +330,62 @@ pipeline:
 
 Note:
 1. The `tables` configuration option specifies the tables to be captured by Postgres CDC, in the format db.schema1.table1,db.schema2.table2. All db values must be the same, as the PostgreSQL connection URL requires a single database name. Currently, CDC only supports connecting to one database.
+
+## Changelog Mode and Replica Identity
+
+The default `changelog-mode: all` emits before and after images for updates and before images for deletes. To capture complete old values for these events, configure the table with `REPLICA IDENTITY FULL`, for example:
+
+```sql
+ALTER TABLE public.orders REPLICA IDENTITY FULL;
+```
+
+The connector does not validate replica identity before reading. Snapshot and insert events do not require before images. If an UPDATE or DELETE fails because its before image is missing, the runtime exception preserves the original cause and includes the table, operation, possible replica identity cause, and configuration advice.
+
+To consume tables with PostgreSQL's default replica identity, configure upsert mode:
+
+```yaml
+source:
+  type: postgres
+  # Other connection and table options...
+  changelog-mode: upsert
+```
+
+In upsert mode, every captured table must have a database primary key; a UNIQUE index alone does not satisfy this requirement. `REPLICA IDENTITY DEFAULT` and `FULL` are supported. `USING INDEX` is supported when the identity index's key columns contain all primary key columns. `NOTHING` is not supported. These requirements are not checked before starting the source or assigning splits. If a DELETE event cannot be reconstructed from the available key and old values, the runtime error identifies the affected table and missing information.
+
+Snapshot and insert events contain the new row. Updates emit `REPLACE` events containing only the after image; a primary key value change emits a DELETE for the old key followed by an INSERT for the new key. Deletes preserve the old primary key and available non-key values. With `DEFAULT`, non-key old values are generally unavailable; with `FULL`, available old values are retained. The emitted CDC schema preserves source column nullability, both initially and during schema evolution.
+
+By default, a null or unavailable DELETE value in a NOT NULL non-key column causes an error identifying the table and column. Nullable fields remain null. To keep the source NOT NULL constraints while allowing deletes that only require the primary key downstream, explicitly enable:
+
+```yaml
+source:
+  type: postgres
+  # Other connection and table options...
+  changelog-mode: upsert
+  scan.delete.non-key-null-as-default.enabled: true
+```
+
+This option only fills null NOT NULL non-key fields in DELETE events. It never fills missing primary keys, replaces available values, changes nullable nulls, or fills INSERT/UPDATE after images. It cannot be enabled in `all` mode. Placeholders are fixed by the emitted CDC type; source SQL DEFAULT expressions are not evaluated or used to reconstruct old values.
+
+| CDC type | DELETE placeholder |
+| --- | --- |
+| BOOLEAN | `false` |
+| TINYINT, SMALLINT, INT, BIGINT, FLOAT, DOUBLE, DECIMAL | Zero, preserving the numeric type and decimal scale |
+| CHAR, VARCHAR / STRING | Empty string |
+| BINARY, VARBINARY / BYTES | Empty byte array |
+| DATE | `1970-01-01` |
+| TIME | `00:00:00` |
+| TIMESTAMP | `1970-01-01 00:00:00` |
+| TIMESTAMP_LTZ, TIMESTAMP_TZ | Unix epoch, with UTC for TIMESTAMP_TZ |
+
+Other types, including ARRAY, MAP, ROW and VARIANT, have no placeholder and still fail with a column-specific error. These placeholders only satisfy the CDC representation; they do not reconstruct old values or guarantee that source-specific domains and sink constraints accept them.
+
+Use upsert mode only with sinks that support after-only updates and key-only deletes. Preserve the primary key through transformations. Filters on mutable non-key columns and transformations or sink partitioning that require non-key values on deletes are not supported without additional state to reconstruct the missing values. For example, a filter `amount > 100` cannot retract a previously matching row after its amount falls below 100 when the old row is unavailable. Use `all` with `FULL` for such pipelines.
+
+Enabling DELETE placeholders does not remove these restrictions. For example, deleting `(id=1, amount=200)` may emit `(id=1, amount=0)`; a filter `amount > 100` would discard the delete. Soft-delete transformations can also persist the placeholders as real data.
+
+Under `REPLICA IDENTITY DEFAULT`, unchanged TOAST values can be absent even from update after images. Debezium supplies an unavailable-value placeholder, which this connector does not reconstruct. An ordinary full-row upsert can overwrite a stored value with that placeholder. Use `REPLICA IDENTITY FULL` when complete TOAST values are required. See [Debezium's TOAST documentation](https://debezium.io/documentation/reference/1.9/connectors/postgresql.html#postgresql-toasted-values).
+
+Keep the same changelog mode when restoring a pipeline from a checkpoint or savepoint. Switching modes changes event semantics; start a new pipeline when changing modes. Do not change replica identity or primary key definitions while the pipeline is running. In upsert mode, the connector reads replica identity metadata to distinguish available DELETE values from SQL defaults, including when `schema-change.enabled` is false. These queries see current database metadata, which may differ from the metadata at the time buffered WAL records were generated.
 
 ## Startup Reading Position
 
