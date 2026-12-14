@@ -132,6 +132,7 @@ class TiDBE2eITCase extends FlinkContainerTestEnvironment {
         Startables.deepStart(Stream.of(PD, TIKV, TIDB)).join();
         LOG.info("Containers are started.");
         super.before();
+        JdbcProxy.waitForDatabase(() -> getTidbJdbcConnection(""), Duration.ofMinutes(2));
         initializeTidbTable("tidb_inventory");
     }
 
@@ -244,7 +245,8 @@ class TiDBE2eITCase extends FlinkContainerTestEnvironment {
                         + ":"
                         + TIDB.getMappedPort(TIDB_PORT)
                         + "/"
-                        + databaseName,
+                        + databaseName
+                        + "?connectTimeout=5000&socketTimeout=10000",
                 TIDB_USER,
                 TIDB_PASSWORD);
     }

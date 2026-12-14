@@ -26,26 +26,34 @@ import org.apache.flink.cdc.common.source.discover.TableDiscoverer;
 import org.apache.flink.cdc.connectors.fluss.source.discover.FlussDefaultDiscoverer;
 import org.apache.flink.cdc.connectors.fluss.source.discover.FlussSubscriberTableDiscoverer;
 import org.apache.flink.cdc.connectors.fluss.source.event.FinishedKvSnapshotConsumeEvent;
+import org.apache.flink.cdc.connectors.fluss.source.event.ReaderSplitReportEvent;
 import org.apache.flink.cdc.connectors.fluss.source.event.TableRemovalAckEvent;
 import org.apache.flink.cdc.connectors.fluss.source.event.TableSubscriptionEvent;
 import org.apache.flink.cdc.connectors.fluss.source.reader.LeaseContext;
 import org.apache.flink.cdc.connectors.fluss.source.split.FlussHybridSnapshotLogSplit;
 import org.apache.flink.cdc.connectors.fluss.source.split.FlussLogSplit;
 import org.apache.flink.cdc.connectors.fluss.source.split.FlussSplitBase;
-import org.apache.flink.table.api.EnvironmentSettings;
-import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.util.FlinkRuntimeException;
 
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.batch.BatchScanUtils;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.types.DataTypes;
@@ -53,21 +61,27 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
-import static org.apache.fluss.config.ConfigOptions.BOOTSTRAP_SERVERS;
-import static org.apache.fluss.server.testutils.FlussClusterExtension.BUILTIN_DATABASE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -97,27 +111,25 @@ class FlussSourceEnumeratorTest {
                     .setNumOfTabletServers(3)
                     .build();
 
-    private TableEnvironment tBatchEnv;
+    private Connection fixtureConnection;
 
     @BeforeEach
     void before() throws Exception {
-        waitForFlussClusterReady();
-        String bootstrapServers = FLUSS_CLUSTER_EXTENSION.getBootstrapServers();
-        tBatchEnv =
-                TableEnvironment.create(EnvironmentSettings.newInstance().inBatchMode().build());
-        tBatchEnv.executeSql(
-                String.format(
-                        "CREATE CATALOG test_catalog WITH ('type' = 'fluss', '%s' = '%s')",
-                        BOOTSTRAP_SERVERS.key(), bootstrapServers));
-        tBatchEnv.executeSql("USE CATALOG test_catalog");
-        tBatchEnv.executeSql("CREATE DATABASE " + DATABASE_NAME);
-        tBatchEnv.useDatabase(DATABASE_NAME);
+        fixtureConnection =
+                ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig());
+        fixtureConnection
+                .getAdmin()
+                .createDatabase(DATABASE_NAME, DatabaseDescriptor.EMPTY, false)
+                .get();
     }
 
     @AfterEach
-    void after() {
-        tBatchEnv.useDatabase(BUILTIN_DATABASE);
-        tBatchEnv.executeSql(String.format("DROP DATABASE %s CASCADE", DATABASE_NAME));
+    void after() throws Exception {
+        try {
+            fixtureConnection.getAdmin().dropDatabase(DATABASE_NAME, true, true).get();
+        } finally {
+            fixtureConnection.close();
+        }
     }
 
     // =====================================================================
@@ -223,7 +235,10 @@ class FlussSourceEnumeratorTest {
                 assertThat(assignedTableNames(context)).containsExactlyInAnyOrder(tableA, tableB);
                 int assignmentsAfterFirst = context.getSplitsAssignmentSequence().size();
 
-                tBatchEnv.executeSql(String.format("DROP TABLE %s", tableB)).await();
+                fixtureConnection
+                        .getAdmin()
+                        .dropTable(TablePath.of(DATABASE_NAME, tableB), false)
+                        .get();
                 runDiscoveryCycle(context);
 
                 assertThat(context.getSplitsAssignmentSequence()).hasSize(assignmentsAfterFirst);
@@ -265,7 +280,10 @@ class FlussSourceEnumeratorTest {
                 runDiscoveryCycle(context);
 
                 TablePath tablePath = TablePath.of(DATABASE_NAME, tableB);
-                tBatchEnv.executeSql(String.format("DROP TABLE %s", tableB)).await();
+                fixtureConnection
+                        .getAdmin()
+                        .dropTable(TablePath.of(DATABASE_NAME, tableB), false)
+                        .get();
                 runDiscoveryCycle(context);
                 long firstRequestId =
                         latestSubscriptionEvent(context, 0)
@@ -276,17 +294,22 @@ class FlussSourceEnumeratorTest {
                         .contains(tablePath);
                 enumerator.snapshotState(1L);
                 enumerator.addReader(0);
+                enumerator.handleSourceEvent(0, new ReaderSplitReportEvent(Collections.emptySet()));
                 assertThat(latestSubscriptionEvent(context, 0).getFencedTablePaths())
                         .contains(tablePath);
                 enumerator.snapshotState(2L);
                 enumerator.notifyCheckpointComplete(2L);
                 enumerator.addReader(0);
+                enumerator.handleSourceEvent(0, new ReaderSplitReportEvent(Collections.emptySet()));
                 assertThat(latestSubscriptionEvent(context, 0).getFencedTablePaths())
                         .doesNotContain(tablePath);
 
                 createPkTable(tableB);
                 runDiscoveryCycle(context);
-                tBatchEnv.executeSql(String.format("DROP TABLE %s", tableB)).await();
+                fixtureConnection
+                        .getAdmin()
+                        .dropTable(TablePath.of(DATABASE_NAME, tableB), false)
+                        .get();
                 runDiscoveryCycle(context);
                 long secondRequestId =
                         latestSubscriptionEvent(context, 0)
@@ -299,7 +322,10 @@ class FlussSourceEnumeratorTest {
 
                 createPkTable(tableB);
                 runDiscoveryCycle(context);
-                tBatchEnv.executeSql(String.format("DROP TABLE %s", tableB)).await();
+                fixtureConnection
+                        .getAdmin()
+                        .dropTable(TablePath.of(DATABASE_NAME, tableB), false)
+                        .get();
                 runDiscoveryCycle(context);
                 long thirdRequestId =
                         latestSubscriptionEvent(context, 0)
@@ -309,12 +335,14 @@ class FlussSourceEnumeratorTest {
 
                 enumerator.notifyCheckpointComplete(3L);
                 enumerator.addReader(0);
+                enumerator.handleSourceEvent(0, new ReaderSplitReportEvent(Collections.emptySet()));
                 assertThat(latestSubscriptionEvent(context, 0).getFencedTablePaths())
                         .contains(tablePath);
 
                 enumerator.snapshotState(4L);
                 enumerator.notifyCheckpointComplete(4L);
                 enumerator.addReader(0);
+                enumerator.handleSourceEvent(0, new ReaderSplitReportEvent(Collections.emptySet()));
                 assertThat(latestSubscriptionEvent(context, 0).getFencedTablePaths())
                         .doesNotContain(tablePath);
             } finally {
@@ -343,12 +371,7 @@ class FlussSourceEnumeratorTest {
                 runDiscoveryCycle(context);
 
                 TablePath tablePath = TablePath.of(DATABASE_NAME, targetTable);
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 runDiscoveryCycle(context);
                 long requestId =
                         latestSubscriptionEvent(context, 0)
@@ -370,24 +393,16 @@ class FlussSourceEnumeratorTest {
                                 .flatMap(List::stream)
                                 .collect(Collectors.toList());
                 assertThat(freshSplits).hasSize(2);
+                Map<TableBucket, Integer> owners = assignedOwners(context);
                 FlussLogSplit freshB0 =
                         freshSplits.stream()
-                                .filter(
-                                        split ->
-                                                FlussSourceEnumerator.getSplitOwner(
-                                                                split.getTableBucket(), NUM_READERS)
-                                                        == 0)
+                                .filter(split -> owners.get(split.getTableBucket()) == 0)
                                 .map(FlussSplitBase::asLogSplit)
                                 .findFirst()
                                 .orElseThrow(AssertionError::new);
                 assertThat(
                                 freshSplits.stream()
-                                        .filter(
-                                                split ->
-                                                        FlussSourceEnumerator.getSplitOwner(
-                                                                        split.getTableBucket(),
-                                                                        NUM_READERS)
-                                                                == 1))
+                                        .filter(split -> owners.get(split.getTableBucket()) == 1))
                         .singleElement();
 
                 FlussLogSplit staleB0 =
@@ -419,19 +434,185 @@ class FlussSourceEnumeratorTest {
     @Test
     void testDroppedPartitionDoesNotCreateTableRemovalTombstone() throws Throwable {
         String tableName = "partition_still_subscribed";
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "CREATE TABLE %s (id INT, ds STRING, val STRING, "
-                                        + "PRIMARY KEY (id, ds) NOT ENFORCED) PARTITIONED BY (ds)",
-                                tableName))
-                .await();
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "INSERT INTO %s VALUES (1, '20260904', 'first'), (2, '20260905', 'second')",
-                                tableName))
-                .await();
+        createPartitionedPkTable(tableName, null);
+        insertPartitionRow(tableName, 1, "20260904", "first");
+        insertPartitionRow(tableName, 2, "20260905", "second");
+
+        try (MockSplitEnumeratorContext<FlussSplitBase> context =
+                        new MockSplitEnumeratorContext<>(NUM_READERS);
+                Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
+            FlussSourceEnumerator enumerator =
+                    newEnumerator(
+                            context,
+                            new FlussDefaultDiscoverer(),
+                            fqnRegex(DATABASE_NAME, tableName));
+            try {
+                enumerator.start();
+                registerAllReaders(context, enumerator);
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                context.unregisterReader(0);
+                context.runNextOneTimeCallable();
+                FlussSourceEnumStateSerializer serializer = new FlussSourceEnumStateSerializer();
+                assertThat(enumerator.snapshotState(0L).getRemainingSplits()).isNotEmpty();
+                byte[] pendingCheckpoint = serializer.serialize(enumerator.snapshotState(0L));
+                context.registerReader(new ReaderInfo(0, "restarted_0"));
+                enumerator.addReader(0);
+                enumerator.handleSourceEvent(0, new ReaderSplitReportEvent(Collections.emptySet()));
+
+                TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+                PhysicalTablePath droppedPartition = PhysicalTablePath.of(tablePath, "20260904");
+                PhysicalTablePath retainedPartition = PhysicalTablePath.of(tablePath, "20260905");
+                assertThat(enumerator.snapshotState(0L).getAssignedPhysicalTablePaths())
+                        .containsExactlyInAnyOrder(droppedPartition, retainedPartition);
+                byte[] beforeDropCheckpoint = serializer.serialize(enumerator.snapshotState(0L));
+                List<FlussSplitBase> droppedSplits =
+                        context.getSplitsAssignmentSequence().stream()
+                                .flatMap(assignment -> assignment.assignment().values().stream())
+                                .flatMap(List::stream)
+                                .filter(
+                                        split ->
+                                                split.getPhysicalTablePath()
+                                                        .equals(droppedPartition))
+                                .collect(Collectors.toList());
+                connection
+                        .getAdmin()
+                        .dropPartition(
+                                tablePath,
+                                new PartitionSpec(Collections.singletonMap("ds", "20260904")),
+                                false)
+                        .get();
+                runDiscoveryCycle(context);
+
+                assertThat(enumerator.snapshotState(1L).getAssignedPhysicalTablePaths())
+                        .containsExactly(retainedPartition);
+                assertThat(enumerator.snapshotState(1L).getPendingRemovalTablePaths()).isEmpty();
+                assertThat(enumerator.snapshotState(1L).getPendingRemovalPartitionPaths())
+                        .containsExactly(droppedPartition);
+                TableSubscriptionEvent subscription = latestSubscriptionEvent(context, 0);
+                assertThat(subscription.getSubscribedTablePaths()).containsExactly(tablePath);
+                assertThat(subscription.getPendingRemovalRequests()).isEmpty();
+                assertThat(subscription.getPendingPartitionRemovalRequests())
+                        .containsOnlyKeys(droppedPartition);
+                assertThat(subscription.getSubscribedPhysicalTablePaths())
+                        .containsExactly(retainedPartition);
+                int assignmentCount = context.getSplitsAssignmentSequence().size();
+                enumerator.addSplitsBack(droppedSplits, 0);
+                assertThat(context.getSplitsAssignmentSequence()).hasSize(assignmentCount);
+
+                for (byte[] checkpointBytes :
+                        List.of(
+                                pendingCheckpoint,
+                                beforeDropCheckpoint,
+                                serializer.serialize(enumerator.snapshotState(2L)))) {
+                    FlussSourceEnumState checkpoint =
+                            serializer.deserialize(serializer.getVersion(), checkpointBytes);
+                    try (MockSplitEnumeratorContext<FlussSplitBase> restoredContext =
+                            new MockSplitEnumeratorContext<>(NUM_READERS)) {
+                        FlussSourceEnumerator restored =
+                                new FlussSourceEnumerator(
+                                        restoredContext,
+                                        new FlussDefaultDiscoverer(),
+                                        FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                                        buildSourceConfig(
+                                                FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                                                fqnRegex(DATABASE_NAME, tableName)),
+                                        OffsetsInitializer.earliest(),
+                                        DISCOVERY_INTERVAL_MS,
+                                        checkpoint,
+                                        LeaseContext.fromConf(
+                                                new org.apache.flink.configuration
+                                                        .Configuration()));
+                        try {
+                            restored.start();
+                            registerAllReaders(restoredContext, restored);
+                            if (checkpoint.getRemainingSplits().isEmpty()) {
+                                runDiscoveryCycle(restoredContext);
+                            } else {
+                                restoredContext.unregisterReader(0);
+                                runDiscoveryCycle(restoredContext);
+                                assertThat(restored.snapshotState(1L).getRemainingSplits())
+                                        .extracting(FlussSplitBase::getPhysicalTablePath)
+                                        .containsOnly(retainedPartition);
+                                restoredContext.registerReader(new ReaderInfo(0, "restarted_0"));
+                                restored.addReader(0);
+                                restored.handleSourceEvent(
+                                        0, new ReaderSplitReportEvent(Collections.emptySet()));
+                            }
+                            assertThat(restored.snapshotState(1L).getAssignedPhysicalTablePaths())
+                                    .containsExactly(retainedPartition);
+                            if (checkpoint
+                                            .getAssignedPhysicalTablePaths()
+                                            .contains(droppedPartition)
+                                    || checkpoint
+                                            .getPendingRemovalPartitionPaths()
+                                            .contains(droppedPartition)
+                                    || checkpoint.getRemainingSplits().stream()
+                                            .anyMatch(
+                                                    split ->
+                                                            split.getPhysicalTablePath()
+                                                                    .equals(droppedPartition))) {
+                                assertThat(
+                                                latestSubscriptionEvent(restoredContext, 0)
+                                                        .getPendingPartitionRemovalRequests())
+                                        .containsOnlyKeys(droppedPartition);
+                            }
+                            assertThat(
+                                            latestSubscriptionEvent(restoredContext, 0)
+                                                    .getSubscribedPhysicalTablePaths())
+                                    .containsExactly(retainedPartition);
+                            restored.addReader(0);
+                            assertThat(
+                                            latestSubscriptionEvent(restoredContext, 0)
+                                                    .getSubscribedPhysicalTablePaths())
+                                    .containsExactly(retainedPartition);
+                        } finally {
+                            restored.close();
+                        }
+                    }
+                }
+
+                connection
+                        .getAdmin()
+                        .dropPartition(
+                                tablePath,
+                                new PartitionSpec(Collections.singletonMap("ds", "20260905")),
+                                false)
+                        .get();
+                runDiscoveryCycle(context);
+                assertThat(enumerator.snapshotState(3L).getAssignedPhysicalTablePaths()).isEmpty();
+                assertThat(latestSubscriptionEvent(context, 0).getSubscribedTablePaths())
+                        .containsExactly(tablePath);
+                assertThat(latestSubscriptionEvent(context, 0).getSubscribedPhysicalTablePaths())
+                        .isEmpty();
+
+                fixtureConnection
+                        .getAdmin()
+                        .dropTable(TablePath.of(DATABASE_NAME, tableName), false)
+                        .get();
+                runDiscoveryCycle(context);
+
+                TableSubscriptionEvent removal = latestSubscriptionEvent(context, 0);
+                assertThat(enumerator.snapshotState(4L).getPendingRemovalTablePaths())
+                        .containsExactly(tablePath);
+                assertThat(removal.getPendingRemovalRequests()).containsKey(tablePath);
+                assertThat(removal.getPendingPartitionRemovalRequests()).isEmpty();
+            } finally {
+                enumerator.close();
+            }
+        }
+    }
+
+    @Test
+    void testPartitionRemovalWaitsForRegisteredReadersAndFreshAcknowledgements() throws Throwable {
+        String tableName = "partition_ack_restart";
+        createPartitionedPkTable(tableName, 1);
+        insertPartitionRow(tableName, 1, "expired", "first");
+        insertPartitionRow(tableName, 2, "live", "second");
+        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+        PhysicalTablePath expired = PhysicalTablePath.of(tablePath, "expired");
+        PhysicalTablePath live = PhysicalTablePath.of(tablePath, "live");
 
         try (MockSplitEnumeratorContext<FlussSplitBase> context =
                         new MockSplitEnumeratorContext<>(NUM_READERS);
@@ -447,29 +628,504 @@ class FlussSourceEnumeratorTest {
                 enumerator.start();
                 registerAllReaders(context, enumerator);
                 runDiscoveryCycle(context);
+                FlussSplitBase expiredSplit =
+                        context.getSplitsAssignmentSequence().stream()
+                                .flatMap(assignment -> assignment.assignment().values().stream())
+                                .flatMap(List::stream)
+                                .filter(split -> split.getPhysicalTablePath().equals(expired))
+                                .findFirst()
+                                .orElseThrow(AssertionError::new);
 
-                TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
                 connection
                         .getAdmin()
                         .dropPartition(
                                 tablePath,
-                                new PartitionSpec(Collections.singletonMap("ds", "20260904")),
+                                new PartitionSpec(Collections.singletonMap("ds", "expired")),
                                 false)
                         .get();
                 runDiscoveryCycle(context);
-
-                assertThat(enumerator.snapshotState(1L).getPendingRemovalTablePaths()).isEmpty();
-                TableSubscriptionEvent subscription = latestSubscriptionEvent(context, 0);
-                assertThat(subscription.getSubscribedTablePaths()).containsExactly(tablePath);
-                assertThat(subscription.getPendingRemovalRequests()).isEmpty();
-
-                tBatchEnv.executeSql(String.format("DROP TABLE %s", tableName)).await();
-                runDiscoveryCycle(context);
-
                 TableSubscriptionEvent removal = latestSubscriptionEvent(context, 0);
-                assertThat(enumerator.snapshotState(2L).getPendingRemovalTablePaths())
+                assertThat(removal.getPendingPartitionRemovalRequests()).containsOnlyKeys(expired);
+                long firstRequestId = removal.getPendingPartitionRemovalRequests().get(expired);
+                assertThat(removal.getPendingRemovalRequests()).isEmpty();
+                assertThat(enumerator.snapshotState(1L).getAssignedPhysicalTablePaths())
+                        .containsExactly(live);
+
+                acknowledgePartitionRemoval(enumerator, expired, firstRequestId - 1);
+                assertThat(latestSubscriptionEvent(context, 0).getPendingPartitionRemovalRequests())
+                        .containsEntry(expired, firstRequestId);
+                enumerator.handleSourceEvent(
+                        0,
+                        new TableRemovalAckEvent(
+                                Collections.emptyMap(),
+                                Collections.singletonMap(expired, firstRequestId)));
+                assertThat(latestSubscriptionEvent(context, 0).getPendingPartitionRemovalRequests())
+                        .containsEntry(expired, firstRequestId);
+                context.unregisterReader(0);
+                enumerator.handleSourceEvent(
+                        1,
+                        new TableRemovalAckEvent(
+                                Collections.emptyMap(),
+                                Collections.singletonMap(expired, firstRequestId)));
+                assertThat(latestSubscriptionEvent(context, 1).getPendingPartitionRemovalRequests())
+                        .containsEntry(expired, firstRequestId);
+
+                context.registerReader(new ReaderInfo(0, "restarted_0"));
+                enumerator.addReader(0);
+                long restartedRequestId =
+                        latestSubscriptionEvent(context, 0)
+                                .getPendingPartitionRemovalRequests()
+                                .get(expired);
+                assertThat(restartedRequestId).isNotEqualTo(firstRequestId);
+                acknowledgePartitionRemoval(enumerator, expired, firstRequestId);
+                assertThat(latestSubscriptionEvent(context, 0).getPendingPartitionRemovalRequests())
+                        .containsEntry(expired, restartedRequestId);
+                enumerator.handleSourceEvent(
+                        0,
+                        new TableRemovalAckEvent(
+                                Collections.emptyMap(),
+                                Collections.singletonMap(expired, restartedRequestId)));
+                assertThat(latestSubscriptionEvent(context, 0).getPendingPartitionRemovalRequests())
+                        .containsEntry(expired, restartedRequestId);
+                enumerator.handleSourceEvent(
+                        1,
+                        new TableRemovalAckEvent(
+                                Collections.emptyMap(),
+                                Collections.singletonMap(expired, restartedRequestId)));
+                assertThat(latestSubscriptionEvent(context, 0).getPendingPartitionRemovalRequests())
+                        .isEmpty();
+                assertThat(latestSubscriptionEvent(context, 0).getFencedPartitionPaths())
+                        .containsExactly(expired);
+
+                int assignmentCount = context.getSplitsAssignmentSequence().size();
+                enumerator.addSplitsBack(
+                        Collections.singletonList(expiredSplit),
+                        FlussSourceEnumerator.getSplitOwner(
+                                expiredSplit.getTableBucket(), NUM_READERS));
+                assertThat(context.getSplitsAssignmentSequence()).hasSize(assignmentCount);
+                assertThat(enumerator.snapshotState(20L).getRemainingSplits()).isEmpty();
+                enumerator.notifyCheckpointComplete(19L);
+                enumerator.addReader(0);
+                assertThat(latestSubscriptionEvent(context, 0).getFencedPartitionPaths())
+                        .containsExactly(expired);
+                enumerator.notifyCheckpointComplete(20L);
+                enumerator.addReader(0);
+                assertThat(latestSubscriptionEvent(context, 0).getFencedPartitionPaths()).isEmpty();
+            } finally {
+                enumerator.close();
+            }
+        }
+    }
+
+    @Test
+    void testTableRemovalSupersedesPendingPartitionRemoval() throws Throwable {
+        String tableName = "partition_then_table_removal";
+        createPartitionedPkTable(tableName, 1);
+        insertPartitionRow(tableName, 1, "expired", "first");
+        insertPartitionRow(tableName, 2, "live", "second");
+        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+        PhysicalTablePath expired = PhysicalTablePath.of(tablePath, "expired");
+
+        try (MockSplitEnumeratorContext<FlussSplitBase> context =
+                        new MockSplitEnumeratorContext<>(NUM_READERS);
+                Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
+            FlussSourceEnumerator enumerator =
+                    newEnumerator(
+                            context,
+                            new FlussDefaultDiscoverer(),
+                            fqnRegex(DATABASE_NAME, tableName));
+            try {
+                enumerator.start();
+                registerAllReaders(context, enumerator);
+                runDiscoveryCycle(context);
+                connection
+                        .getAdmin()
+                        .dropPartition(
+                                tablePath,
+                                new PartitionSpec(Collections.singletonMap("ds", "expired")),
+                                false)
+                        .get();
+                runDiscoveryCycle(context);
+                long partitionRequestId =
+                        latestSubscriptionEvent(context, 0)
+                                .getPendingPartitionRemovalRequests()
+                                .get(expired);
+
+                fixtureConnection
+                        .getAdmin()
+                        .dropTable(TablePath.of(DATABASE_NAME, tableName), false)
+                        .get();
+                runDiscoveryCycle(context);
+                TableSubscriptionEvent removal = latestSubscriptionEvent(context, 0);
+                assertThat(removal.getPendingPartitionRemovalRequests()).isEmpty();
+                assertThat(removal.getFencedPartitionPaths()).isEmpty();
+                assertThat(removal.getPendingRemovalRequests()).containsOnlyKeys(tablePath);
+                long tableRequestId = removal.getPendingRemovalRequests().get(tablePath);
+
+                acknowledgePartitionRemoval(enumerator, expired, partitionRequestId);
+                assertThat(enumerator.snapshotState(1L).getPendingRemovalTablePaths())
                         .containsExactly(tablePath);
-                assertThat(removal.getPendingRemovalRequests()).containsKey(tablePath);
+                acknowledgeRemoval(enumerator, tablePath, tableRequestId);
+                assertThat(enumerator.snapshotState(2L).getPendingRemovalTablePaths()).isEmpty();
+                assertThat(latestSubscriptionEvent(context, 0).getFencedTablePaths())
+                        .containsExactly(tablePath);
+                assertThat(latestSubscriptionEvent(context, 0).getFencedPartitionPaths()).isEmpty();
+            } finally {
+                enumerator.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRestorePendingPartitionRemovalRegeneratesRequestId(boolean readerRestarts)
+            throws Throwable {
+        String tableName = "partition_ack_restore";
+        createPartitionedPkTable(tableName, 1);
+        insertPartitionRow(tableName, 1, "expired", "first");
+        insertPartitionRow(tableName, 2, "live", "second");
+        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+        PhysicalTablePath expired = PhysicalTablePath.of(tablePath, "expired");
+        FlussSourceEnumStateSerializer serializer = new FlussSourceEnumStateSerializer();
+        byte[] checkpoint;
+        long oldRequestId;
+
+        try (MockSplitEnumeratorContext<FlussSplitBase> context =
+                        new MockSplitEnumeratorContext<>(NUM_READERS);
+                Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
+            FlussSourceEnumerator enumerator =
+                    newEnumerator(
+                            context,
+                            new FlussDefaultDiscoverer(),
+                            fqnRegex(DATABASE_NAME, tableName));
+            try {
+                enumerator.start();
+                registerAllReaders(context, enumerator);
+                runDiscoveryCycle(context);
+                connection
+                        .getAdmin()
+                        .dropPartition(
+                                tablePath,
+                                new PartitionSpec(Collections.singletonMap("ds", "expired")),
+                                false)
+                        .get();
+                runDiscoveryCycle(context);
+                oldRequestId =
+                        latestSubscriptionEvent(context, 0)
+                                .getPendingPartitionRemovalRequests()
+                                .get(expired);
+                FlussSourceEnumState state = enumerator.snapshotState(1L);
+                assertThat(state.getAssignedPhysicalTablePaths()).doesNotContain(expired);
+                assertThat(state.getRemainingSplits()).isEmpty();
+                assertThat(state.getPendingRemovalPartitionPaths()).containsExactly(expired);
+                checkpoint = serializer.serialize(state);
+            } finally {
+                enumerator.close();
+            }
+        }
+
+        FlussSourceEnumState restoredState =
+                serializer.deserialize(serializer.getVersion(), checkpoint);
+        try (MockSplitEnumeratorContext<FlussSplitBase> context =
+                new MockSplitEnumeratorContext<>(NUM_READERS)) {
+            FlussSourceEnumerator enumerator =
+                    new FlussSourceEnumerator(
+                            context,
+                            new FlussDefaultDiscoverer(),
+                            FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                            buildSourceConfig(
+                                    FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                                    fqnRegex(DATABASE_NAME, tableName)),
+                            OffsetsInitializer.earliest(),
+                            DISCOVERY_INTERVAL_MS,
+                            restoredState,
+                            LeaseContext.fromConf(
+                                    new org.apache.flink.configuration.Configuration()));
+            try {
+                enumerator.start();
+                registerAllReaders(context, enumerator);
+                assertThat(context.getSentSourceEvent()).isEmpty();
+                if (readerRestarts) {
+                    context.unregisterReader(0);
+                }
+                runDiscoveryCycle(context);
+                if (readerRestarts) {
+                    context.registerReader(new ReaderInfo(0, "restarted_0"));
+                    enumerator.addReader(0);
+                    enumerator.handleSourceEvent(
+                            0, new ReaderSplitReportEvent(Collections.emptySet()));
+                }
+
+                long requestId =
+                        latestSubscriptionEvent(context, 0)
+                                .getPendingPartitionRemovalRequests()
+                                .get(expired);
+                assertThat(requestId).isNotEqualTo(oldRequestId);
+                acknowledgePartitionRemoval(enumerator, expired, oldRequestId);
+                assertThat(enumerator.snapshotState(2L).getPendingRemovalPartitionPaths())
+                        .containsExactly(expired);
+
+                acknowledgePartitionRemoval(enumerator, expired, requestId);
+                assertThat(enumerator.snapshotState(3L).getPendingRemovalPartitionPaths())
+                        .isEmpty();
+                assertThat(latestSubscriptionEvent(context, 0).getPendingPartitionRemovalRequests())
+                        .isEmpty();
+                assertThat(latestSubscriptionEvent(context, 0).getFencedPartitionPaths())
+                        .containsExactly(expired);
+            } finally {
+                enumerator.close();
+            }
+        }
+    }
+
+    @Test
+    void testExpiredPendingPartitionIsNotAssignedToLateReaders() throws Throwable {
+        String tableName = "expired_pending_partition";
+        createPartitionedPkTable(tableName, 1);
+        insertPartitionRow(tableName, 1, "expired", "first");
+        insertPartitionRow(tableName, 2, "live", "second");
+        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+        PhysicalTablePath livePath = PhysicalTablePath.of(tablePath, "live");
+        try (MockSplitEnumeratorContext<FlussSplitBase> context =
+                        new MockSplitEnumeratorContext<>(NUM_READERS);
+                Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
+            FlussSourceEnumerator enumerator =
+                    newEnumerator(
+                            context,
+                            new FlussDefaultDiscoverer(),
+                            fqnRegex(DATABASE_NAME, tableName));
+            try {
+                enumerator.start();
+                registerAllReaders(context, enumerator);
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                context.unregisterReader(0);
+                context.runNextOneTimeCallable();
+                assertThat(enumerator.snapshotState(0L).getRemainingSplits()).hasSize(2);
+                connection
+                        .getAdmin()
+                        .dropPartition(
+                                tablePath,
+                                new PartitionSpec(Collections.singletonMap("ds", "expired")),
+                                false)
+                        .get();
+                runDiscoveryCycle(context);
+                assertThat(enumerator.snapshotState(1L).getRemainingSplits())
+                        .hasSize(1)
+                        .allSatisfy(
+                                split ->
+                                        assertThat(split.getPhysicalTablePath())
+                                                .isEqualTo(livePath));
+                context.registerReader(new ReaderInfo(0, "restarted_0"));
+                enumerator.addReader(0);
+                enumerator.handleSourceEvent(0, new ReaderSplitReportEvent(Collections.emptySet()));
+                assertThat(enumerator.snapshotState(2L).getAssignedPhysicalTablePaths())
+                        .containsExactly(livePath);
+                for (int readerId = 0; readerId < NUM_READERS; readerId++) {
+                    assertThat(
+                                    latestSubscriptionEvent(context, readerId)
+                                            .getSubscribedPhysicalTablePaths())
+                            .containsExactly(livePath);
+                }
+            } finally {
+                enumerator.close();
+            }
+        }
+    }
+
+    @Test
+    void testMixedPartitionInitializationRetriesRetainedPartitionAfterRemoval() throws Throwable {
+        String tableName = "mixed_initializing_partitions";
+        createPartitionedPkTable(tableName, 1);
+        insertPartitionRow(tableName, 1, "expired", "first");
+        insertPartitionRow(tableName, 2, "retained", "second");
+        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+        PhysicalTablePath expiredPartition = PhysicalTablePath.of(tablePath, "expired");
+        PhysicalTablePath retainedPartition = PhysicalTablePath.of(tablePath, "retained");
+
+        try (MockSplitEnumeratorContext<FlussSplitBase> context =
+                        new MockSplitEnumeratorContext<>(NUM_READERS);
+                Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
+            FlussSourceEnumerator enumerator =
+                    newEnumerator(
+                            context,
+                            new FlussDefaultDiscoverer(),
+                            fqnRegex(DATABASE_NAME, tableName),
+                            OffsetsInitializer.full(),
+                            DISCOVERY_INTERVAL_MS);
+            try {
+                enumerator.start();
+                registerAllReaders(context, enumerator);
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                assertThat(context.getOneTimeCallables()).hasSize(1);
+
+                connection
+                        .getAdmin()
+                        .dropPartition(
+                                tablePath,
+                                new PartitionSpec(Collections.singletonMap("ds", "expired")),
+                                false)
+                        .get();
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                assertThat(latestSubscriptionEvent(context, 0).getPendingPartitionRemovalRequests())
+                        .containsOnlyKeys(expiredPartition);
+                assertThat(context.getOneTimeCallables()).hasSize(1);
+                assertThat(context.getSplitsAssignmentSequence()).isEmpty();
+
+                assertThatCode(context::runNextOneTimeCallable).doesNotThrowAnyException();
+                assertThat(context.getOneTimeCallables()).hasSize(1);
+                context.runNextOneTimeCallable();
+
+                assertThat(context.getOneTimeCallables()).isEmpty();
+                List<FlussSplitBase> assignedSplits =
+                        context.getSplitsAssignmentSequence().stream()
+                                .flatMap(assignment -> assignment.assignment().values().stream())
+                                .flatMap(List::stream)
+                                .collect(Collectors.toList());
+                assertThat(assignedSplits)
+                        .singleElement()
+                        .satisfies(
+                                split ->
+                                        assertThat(split.getPhysicalTablePath())
+                                                .isEqualTo(retainedPartition));
+                assertThat(enumerator.snapshotState(1L).getAssignedPhysicalTablePaths())
+                        .containsExactly(retainedPartition);
+
+                int assignmentCount = context.getSplitsAssignmentSequence().size();
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                assertThat(context.getOneTimeCallables()).isEmpty();
+                assertThat(context.getSplitsAssignmentSequence()).hasSize(assignmentCount);
+            } finally {
+                enumerator.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testLatePartitionInitializationCannotReviveExpiredPartition(boolean initializationFails)
+            throws Throwable {
+        String tableName = "expired_initializing_partition";
+        createPartitionedPkTable(tableName, 1);
+        insertPartitionRow(tableName, 1, "expired", "first");
+        OffsetsInitializer initializer =
+                (partitionName, bucketIds, retriever) -> {
+                    if (initializationFails) {
+                        throw new RuntimeException(
+                                "Injected expired partition initialization failure");
+                    }
+                    return bucketIds.stream()
+                            .collect(Collectors.toMap(bucket -> bucket, bucket -> 0L));
+                };
+        try (MockSplitEnumeratorContext<FlussSplitBase> context =
+                        new MockSplitEnumeratorContext<>(NUM_READERS);
+                Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
+            FlussSourceEnumerator enumerator =
+                    newEnumerator(
+                            context,
+                            new FlussDefaultDiscoverer(),
+                            fqnRegex(DATABASE_NAME, tableName),
+                            initializer,
+                            DISCOVERY_INTERVAL_MS);
+            try {
+                enumerator.start();
+                registerAllReaders(context, enumerator);
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                assertThat(context.getOneTimeCallables()).hasSize(1);
+                connection
+                        .getAdmin()
+                        .dropPartition(
+                                TablePath.of(DATABASE_NAME, tableName),
+                                new PartitionSpec(Collections.singletonMap("ds", "expired")),
+                                false)
+                        .get();
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                PhysicalTablePath expiredPartition =
+                        PhysicalTablePath.of(TablePath.of(DATABASE_NAME, tableName), "expired");
+                long requestId =
+                        latestSubscriptionEvent(context, 0)
+                                .getPendingPartitionRemovalRequests()
+                                .get(expiredPartition);
+                acknowledgePartitionRemoval(enumerator, expiredPartition, requestId);
+                assertThat(latestSubscriptionEvent(context, 0).getPendingPartitionRemovalRequests())
+                        .containsEntry(expiredPartition, requestId);
+                assertThatCode(context::runNextOneTimeCallable).doesNotThrowAnyException();
+                assertThat(context.getSplitsAssignmentSequence()).isEmpty();
+                assertThat(enumerator.snapshotState(1L).getAssignedPhysicalTablePaths()).isEmpty();
+                assertThat(latestSubscriptionEvent(context, 0).getSubscribedPhysicalTablePaths())
+                        .isEmpty();
+                assertThat(latestSubscriptionEvent(context, 0).getPendingPartitionRemovalRequests())
+                        .isEmpty();
+                assertThat(latestSubscriptionEvent(context, 0).getFencedPartitionPaths())
+                        .containsExactly(expiredPartition);
+            } finally {
+                enumerator.close();
+            }
+        }
+    }
+
+    @Test
+    void testIncompleteDiscoveryDoesNotRetirePartitions() throws Throwable {
+        String tableName = "incomplete_partition_discovery";
+        createPartitionedPkTable(tableName, 1);
+        insertPartitionRow(tableName, 1, "expired", "first");
+        AtomicBoolean failAfterTableMetadata = new AtomicBoolean();
+        TableDiscoverer discoverer =
+                new TableDiscoverer() {
+                    @Override
+                    public void open(Context context) {}
+
+                    @Override
+                    public Set<TableId> discover() {
+                        Set<TableId> tables = new LinkedHashSet<>();
+                        tables.add(TableId.tableId(DATABASE_NAME, tableName));
+                        if (failAfterTableMetadata.get()) {
+                            tables.add(TableId.tableId(DATABASE_NAME, "missing_table"));
+                        }
+                        return tables;
+                    }
+
+                    @Override
+                    public void close() {}
+                };
+        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+        PhysicalTablePath expired = PhysicalTablePath.of(tablePath, "expired");
+        try (MockSplitEnumeratorContext<FlussSplitBase> context =
+                        new MockSplitEnumeratorContext<>(NUM_READERS);
+                Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
+            FlussSourceEnumerator enumerator = newEnumerator(context, discoverer, null);
+            try {
+                enumerator.start();
+                registerAllReaders(context, enumerator);
+                runDiscoveryCycle(context);
+                int eventCount = context.getSentSourceEvent().get(0).size();
+                connection
+                        .getAdmin()
+                        .dropPartition(
+                                tablePath,
+                                new PartitionSpec(Collections.singletonMap("ds", "expired")),
+                                false)
+                        .get();
+                failAfterTableMetadata.set(true);
+                assertThatThrownBy(() -> context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX))
+                        .isInstanceOf(FlinkRuntimeException.class)
+                        .hasMessage("Failed to discover subscribed table-buckets.");
+                assertThat(enumerator.snapshotState(1L).getAssignedPhysicalTablePaths())
+                        .containsExactly(expired);
+                assertThat(context.getSentSourceEvent().get(0)).hasSize(eventCount);
+                assertThat(latestSubscriptionEvent(context, 0).getSubscribedPhysicalTablePaths())
+                        .containsExactly(expired);
             } finally {
                 enumerator.close();
             }
@@ -546,12 +1202,13 @@ class FlussSourceEnumeratorTest {
     }
 
     /**
-     * Tests that when no readers are registered yet, a completed table-bucket initialization lands
-     * in the pending assignment map instead of being lost or re-queued, and that once readers
-     * register, all pending splits are assigned exactly once.
+     * Tests that initialization completing during a reader restart stays pending until the reader
+     * re-registers, without losing or re-queuing splits.
      */
-    @Test
-    void testPendingAssignmentSurvivesDiscoveryUntilReadersRegister() throws Throwable {
+    @ParameterizedTest
+    @CsvSource({"true", "false"})
+    void testPendingAssignmentSurvivesDiscoveryWhileReaderRestarts(boolean failsDuringDiscovery)
+            throws Throwable {
         String tableName = "pending_no_reader";
         createPkTable(tableName, 3);
 
@@ -563,23 +1220,551 @@ class FlussSourceEnumeratorTest {
             FlussSourceEnumerator enumerator = newEnumerator(context, discoverer, pattern);
             try {
                 enumerator.start();
-
-                // No readers registered yet: initialization completes into the pending
-                // assignment map instead of being assigned.
-                runDiscoveryCycle(context);
+                registerAllReaders(context, enumerator);
+                if (failsDuringDiscovery) {
+                    context.unregisterReader(0);
+                }
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                if (!failsDuringDiscovery) {
+                    context.unregisterReader(0);
+                    context.runNextOneTimeCallable();
+                }
                 assertThat(context.getSplitsAssignmentSequence()).isEmpty();
+                assertThat(enumerator.snapshotState(1L).getRemainingSplits())
+                        .hasSize(failsDuringDiscovery ? 0 : 3);
 
                 // A subsequent discovery round must not re-discover or re-queue the same
                 // table-buckets while they are only pending (not yet assigned).
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
                 assertThat(context.getOneTimeCallables()).isEmpty();
 
-                registerAllReaders(context, enumerator);
+                context.registerReader(new ReaderInfo(0, "restarted_0"));
+                enumerator.addReader(0);
+                assertThat(context.getSplitsAssignmentSequence())
+                        .hasSize(failsDuringDiscovery ? 0 : 1);
+                while (!context.getOneTimeCallables().isEmpty()) {
+                    context.runNextOneTimeCallable();
+                }
 
                 assertThat(assignedBucketIds(context, tableName))
                         .containsExactlyInAnyOrder(0, 1, 2);
             } finally {
                 enumerator.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testInitializationDuringLocalRestartUsesKnownBucketDistribution(
+            boolean initializationBeforeRegistration) throws Throwable {
+        String tableName = "init_before_restored_report";
+        createPartitionedPkTable(tableName, 1);
+        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+        AtomicInteger offsetInitializationCount = new AtomicInteger();
+        OffsetsInitializer offsetsInitializer =
+                (partitionName, bucketIds, retriever) -> {
+                    long offset = 100L + offsetInitializationCount.incrementAndGet();
+                    return bucketIds.stream()
+                            .collect(Collectors.toMap(bucket -> bucket, bucket -> offset));
+                };
+
+        try (Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig());
+                MockSplitEnumeratorContext<FlussSplitBase> context =
+                        new MockSplitEnumeratorContext<>(NUM_READERS)) {
+            Admin admin = connection.getAdmin();
+            for (int partition = 0; partition < 16; partition++) {
+                createPartition(admin, tablePath, "old_" + partition);
+            }
+            FlussSourceEnumerator enumerator =
+                    newEnumerator(
+                            context,
+                            new FlussDefaultDiscoverer(),
+                            fqnRegex(DATABASE_NAME, tableName),
+                            offsetsInitializer,
+                            DISCOVERY_INTERVAL_MS);
+            try {
+                enumerator.start();
+                registerAllReaders(context, enumerator);
+                runDiscoveryCycle(context);
+                Map<TableBucket, Integer> restoredOwners = assignedOwners(context);
+                assertBalancedOwners(restoredOwners, NUM_READERS, 16);
+
+                for (int partition = 0; partition < 4; partition++) {
+                    createPartition(admin, tablePath, "new_" + partition);
+                }
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                assertThat(context.getOneTimeCallables()).hasSize(1);
+                context.unregisterReader(0);
+                List<FlussSplitBase> pendingSplits = Collections.emptyList();
+                if (initializationBeforeRegistration) {
+                    context.runNextOneTimeCallable();
+                    pendingSplits = enumerator.snapshotState(1L).getRemainingSplits();
+                    assertThat(pendingSplits).hasSize(4);
+                    context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                    assertThat(context.getOneTimeCallables()).isEmpty();
+                    assertThat(enumerator.snapshotState(2L).getRemainingSplits())
+                            .containsExactlyInAnyOrderElementsOf(pendingSplits);
+                }
+                assertThat(context.getSplitsAssignmentSequence()).hasSize(1);
+                context.registerReader(new ReaderInfo(0, "restarted_0"));
+                enumerator.addReader(0);
+                if (!initializationBeforeRegistration) {
+                    context.runNextOneTimeCallable();
+                }
+
+                assertThat(context.getSplitsAssignmentSequence()).hasSize(2);
+                List<FlussSplitBase> newSplits =
+                        context.getSplitsAssignmentSequence().get(1).assignment().values().stream()
+                                .flatMap(List::stream)
+                                .collect(Collectors.toList());
+                assertThat(newSplits)
+                        .hasSize(4)
+                        .allSatisfy(split -> assertThat(split).isInstanceOf(FlussLogSplit.class));
+                assertThat(newSplits)
+                        .extracting(split -> ((FlussLogSplit) split).getStartingOffset())
+                        .containsExactlyInAnyOrder(117L, 118L, 119L, 120L);
+                if (initializationBeforeRegistration) {
+                    assertThat(newSplits).containsExactlyInAnyOrderElementsOf(pendingSplits);
+                }
+                assertThat(
+                                assignedOwners(context).values().stream()
+                                        .collect(
+                                                Collectors.groupingBy(
+                                                        owner -> owner, Collectors.counting())))
+                        .containsEntry(0, 10L)
+                        .containsEntry(1, 10L);
+                assertThat(enumerator.snapshotState(3L).getRemainingSplits()).isEmpty();
+
+                reportOwnedBuckets(enumerator, 0, restoredOwners);
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                assertThat(context.getOneTimeCallables()).isEmpty();
+                assertThat(context.getSplitsAssignmentSequence()).hasSize(2);
+                assertThat(offsetInitializationCount.get()).isEqualTo(20);
+
+                createPartition(admin, tablePath, "after_report_0");
+                createPartition(admin, tablePath, "after_report_1");
+                runDiscoveryCycle(context);
+                assertBalancedOwners(assignedOwners(context), NUM_READERS, 22);
+                assertThat(offsetInitializationCount.get()).isEqualTo(22);
+            } finally {
+                enumerator.close();
+            }
+        }
+    }
+
+    @ParameterizedTest(name = "discoveryBeforeDefaultChange = {0}")
+    @ValueSource(booleans = {true, false})
+    void testPartitionBucketCountAfterTableDefaultChange(boolean discoveryBeforeDefaultChange)
+            throws Throwable {
+        String tableName = "partition_bucket_count_change";
+        createPartitionedPkTable(tableName, 4);
+        insertPartitionRow(tableName, 1, "existing", "first");
+        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+
+        try (Connection connection =
+                ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
+            if (!discoveryBeforeDefaultChange) {
+                connection
+                        .getAdmin()
+                        .alterTable(
+                                tablePath,
+                                Collections.singletonList(TableChange.modifyBucketCount(2)),
+                                false)
+                        .get();
+            }
+            try (MockSplitEnumeratorContext<FlussSplitBase> context =
+                    new MockSplitEnumeratorContext<>(NUM_READERS)) {
+                FlussSourceEnumerator enumerator =
+                        newEnumerator(
+                                context,
+                                new FlussDefaultDiscoverer(),
+                                fqnRegex(DATABASE_NAME, tableName));
+                try {
+                    enumerator.start();
+                    registerAllReaders(context, enumerator);
+                    context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                    context.unregisterReader(0);
+                    context.runNextOneTimeCallable();
+                    assertThat(enumerator.snapshotState(1L).getRemainingSplits()).hasSize(4);
+                    if (discoveryBeforeDefaultChange) {
+                        connection
+                                .getAdmin()
+                                .alterTable(
+                                        tablePath,
+                                        Collections.singletonList(TableChange.modifyBucketCount(2)),
+                                        false)
+                                .get();
+                    }
+                    assertThat(connection.getAdmin().getTableInfo(tablePath).get().getNumBuckets())
+                            .isEqualTo(2);
+                    assertThat(connection.getAdmin().listPartitionInfos(tablePath).get())
+                            .singleElement()
+                            .satisfies(
+                                    partitionInfo -> {
+                                        assertThat(partitionInfo.getPartitionName())
+                                                .isEqualTo("existing");
+                                        assertThat(partitionInfo.getBucketCount()).isEqualTo(4);
+                                    });
+
+                    runDiscoveryCycle(context);
+                    assertThat(context.getSplitsAssignmentSequence()).isEmpty();
+                    context.registerReader(new ReaderInfo(0, "restarted_0"));
+                    enumerator.addReader(0);
+                    enumerator.handleSourceEvent(
+                            0, new ReaderSplitReportEvent(Collections.emptySet()));
+
+                    assertThat(assignedBucketIds(context, tableName))
+                            .containsExactlyInAnyOrder(0, 1, 2, 3);
+                    assertThat(
+                                    latestSubscriptionEvent(context, 0)
+                                            .getPendingPartitionRemovalRequests())
+                            .isEmpty();
+                    int assignmentCount = context.getSplitsAssignmentSequence().size();
+                    context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                    assertThat(context.getOneTimeCallables()).isEmpty();
+                    assertThat(context.getSplitsAssignmentSequence()).hasSize(assignmentCount);
+                } finally {
+                    enumerator.close();
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0", "10000"})
+    void testDiscoveryWaitsForAllReaderReports(long discoveryInterval) throws Throwable {
+        String tableName = "wait_for_split_reports";
+        createPkTable(tableName, 2);
+        try (MockSplitEnumeratorContext<FlussSplitBase> context =
+                new MockSplitEnumeratorContext<>(NUM_READERS)) {
+            FlussSourceEnumerator enumerator =
+                    newEnumerator(
+                            context,
+                            new FlussDefaultDiscoverer(),
+                            fqnRegex(DATABASE_NAME, tableName),
+                            OffsetsInitializer.earliest(),
+                            discoveryInterval);
+            try {
+                enumerator.start();
+                for (int reader = 0; reader < NUM_READERS; reader++) {
+                    context.registerReader(new ReaderInfo(reader, "loc_" + reader));
+                    enumerator.addReader(reader);
+                }
+                assertThat(context.getPeriodicCallables()).isEmpty();
+                assertThat(context.getOneTimeCallables()).isEmpty();
+
+                enumerator.handleSourceEvent(0, new ReaderSplitReportEvent(Collections.emptySet()));
+                assertThat(context.getPeriodicCallables()).isEmpty();
+                assertThat(context.getOneTimeCallables()).isEmpty();
+                enumerator.handleSourceEvent(1, new ReaderSplitReportEvent(Collections.emptySet()));
+                enumerator.handleSourceEvent(1, new ReaderSplitReportEvent(Collections.emptySet()));
+
+                if (discoveryInterval > 0) {
+                    assertThat(context.getPeriodicCallables()).hasSize(1);
+                    runDiscoveryCycle(context);
+                } else {
+                    assertThat(context.getOneTimeCallables()).hasSize(1);
+                    while (!context.getOneTimeCallables().isEmpty()) {
+                        context.runNextOneTimeCallable();
+                    }
+                }
+                assertThat(context.getSplitsAssignmentSequence()).hasSize(1);
+                assertThat(assignedBucketIds(context, tableName)).containsExactlyInAnyOrder(0, 1);
+            } finally {
+                enumerator.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void testRoundRobinCursorAdvancesFromSelectedOwner(
+            boolean separateDiscoveries, boolean oldOnStartReader) throws Throwable {
+        String tableName = "round_robin_partitions";
+        createPartitionedPkTable(tableName, 1);
+        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+        org.apache.fluss.config.Configuration config = FLUSS_CLUSTER_EXTENSION.getClientConfig();
+        try (Connection connection = ConnectionFactory.createConnection(config);
+                MockSplitEnumeratorContext<FlussSplitBase> context =
+                        new MockSplitEnumeratorContext<>(NUM_READERS)) {
+            Admin admin = connection.getAdmin();
+            createPartition(admin, tablePath, "old");
+            long tableId = admin.getTableInfo(tablePath).get().getTableId();
+            TableBucket oldBucket =
+                    new TableBucket(
+                            tableId,
+                            admin.listPartitionInfos(tablePath).get().get(0).getPartitionId(),
+                            0);
+            int startReader = FlussSourceEnumerator.getSplitOwner(oldBucket, NUM_READERS);
+            int oldOwner = oldOnStartReader ? startReader : 1 - startReader;
+            FlussSourceEnumerator enumerator =
+                    new FlussSourceEnumerator(
+                            context,
+                            new FlussDefaultDiscoverer(),
+                            config,
+                            buildSourceConfig(config, fqnRegex(DATABASE_NAME, "round_robin_.*")),
+                            OffsetsInitializer.earliest(),
+                            DISCOVERY_INTERVAL_MS,
+                            new HashSet<>(
+                                    Collections.singleton(PhysicalTablePath.of(tablePath, "old"))),
+                            Collections.emptyList(),
+                            LeaseContext.fromConf(
+                                    new org.apache.flink.configuration.Configuration()),
+                            true);
+            try {
+                enumerator.start();
+                for (int reader = 0; reader < NUM_READERS; reader++) {
+                    context.registerReader(new ReaderInfo(reader, "loc_" + reader));
+                    enumerator.addReader(reader);
+                    reportOwnedBuckets(
+                            enumerator, reader, Collections.singletonMap(oldBucket, oldOwner));
+                }
+                runDiscoveryCycle(context);
+                assertThat(assignedOwners(context)).isEmpty();
+
+                createPartition(admin, tablePath, "new_1");
+                if (separateDiscoveries) {
+                    runDiscoveryCycle(context);
+                    assertThat(assignedOwners(context).values()).containsExactly(1 - oldOwner);
+                    createPkTable("round_robin_other");
+                    runDiscoveryCycle(context);
+                    assertThat(assignedOwners(context)).hasSize(2);
+                    assignedOwners(context)
+                            .forEach(
+                                    (bucket, owner) -> {
+                                        if (bucket.getTableId() != tableId) {
+                                            assertThat(owner)
+                                                    .isEqualTo(
+                                                            FlussSourceEnumerator.getSplitOwner(
+                                                                    bucket, NUM_READERS));
+                                        }
+                                    });
+                }
+                createPartition(admin, tablePath, "new_2");
+                runDiscoveryCycle(context);
+                assertThat(
+                                assignedOwners(context).entrySet().stream()
+                                        .filter(entry -> entry.getKey().getTableId() == tableId)
+                                        .map(Map.Entry::getValue))
+                        .containsExactlyInAnyOrder(0, 1);
+            } finally {
+                enumerator.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2", "4", "5"})
+    void testSpreadsNewPartitionAcrossReadersDespiteSkewedTableCounts(int numBuckets)
+            throws Throwable {
+        int parallelism = 4;
+        String tableName = "partition_first_assignment";
+        createPartitionedPkTable(tableName, numBuckets);
+        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+        org.apache.fluss.config.Configuration config = FLUSS_CLUSTER_EXTENSION.getClientConfig();
+        try (Connection connection = ConnectionFactory.createConnection(config);
+                MockSplitEnumeratorContext<FlussSplitBase> context =
+                        new MockSplitEnumeratorContext<>(parallelism)) {
+            Admin admin = connection.getAdmin();
+            for (int partition = 0; partition < 28; partition++) {
+                createPartition(admin, tablePath, "old_" + partition);
+            }
+            long tableId = admin.getTableInfo(tablePath).get().getTableId();
+            int[] remaining = {
+                7 * numBuckets + 2, 7 * numBuckets + 2, 7 * numBuckets - 2, 7 * numBuckets - 2
+            };
+            Set<PhysicalTablePath> assignedPaths = new HashSet<>();
+            Map<TableBucket, Integer> restoredOwners = new HashMap<>();
+            int owner = 0;
+            for (PartitionInfo partition : admin.listPartitionInfos(tablePath).get()) {
+                assignedPaths.add(PhysicalTablePath.of(tablePath, partition.getPartitionName()));
+                for (int bucket = 0; bucket < numBuckets; bucket++) {
+                    while (remaining[owner] == 0) {
+                        owner++;
+                    }
+                    restoredOwners.put(
+                            new TableBucket(tableId, partition.getPartitionId(), bucket), owner);
+                    remaining[owner]--;
+                }
+            }
+            FlussSourceEnumerator enumerator =
+                    new FlussSourceEnumerator(
+                            context,
+                            new FlussDefaultDiscoverer(),
+                            config,
+                            buildSourceConfig(config, fqnRegex(DATABASE_NAME, tableName)),
+                            OffsetsInitializer.earliest(),
+                            DISCOVERY_INTERVAL_MS,
+                            assignedPaths,
+                            Collections.emptyList(),
+                            LeaseContext.fromConf(
+                                    new org.apache.flink.configuration.Configuration()),
+                            true);
+            try {
+                enumerator.start();
+                for (int reader = 0; reader < parallelism; reader++) {
+                    context.registerReader(new ReaderInfo(reader, "restored_" + reader));
+                    enumerator.addReader(reader);
+                    reportOwnedBuckets(enumerator, reader, restoredOwners);
+                }
+                runDiscoveryCycle(context);
+                assertThat(assignedOwners(context)).isEmpty();
+
+                for (int partition = 0; partition < 2; partition++) {
+                    Set<TableBucket> previouslyAssigned = assignedOwners(context).keySet();
+                    createPartition(admin, tablePath, "new_" + partition);
+                    runDiscoveryCycle(context);
+                    Map<TableBucket, Integer> owners = assignedOwners(context);
+                    owners.keySet().removeAll(previouslyAssigned);
+                    assertBalancedOwners(owners, parallelism, numBuckets);
+                    assertThat(new HashSet<>(owners.values()))
+                            .hasSize(Math.min(numBuckets, parallelism));
+                    assertThat(
+                                    owners.entrySet().stream()
+                                            .filter(entry -> entry.getKey().getBucket() == 0)
+                                            .map(Map.Entry::getValue))
+                            .singleElement()
+                            .isIn(2, 3);
+                }
+            } finally {
+                enumerator.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1, 4", "2, 4", "3, 3"})
+    void testBalancesNewPartitionsUsingRestoredReaderReports(
+            int numBuckets, int restoredParallelism) throws Throwable {
+        String tableName = "reported_partition_assignment";
+        String otherTable = "other_partition_ids";
+        createPartitionedPkTable(tableName, numBuckets);
+        createPartitionedPkTable(otherTable, 1);
+        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+        String pattern = fqnRegex(DATABASE_NAME, tableName);
+        Map<TableBucket, Integer> restoredOwners = new HashMap<>();
+        FlussSourceEnumState state;
+        try (Connection connection =
+                ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
+            Admin admin = connection.getAdmin();
+            for (int partition = 0; partition < 4; partition++) {
+                createPartition(admin, tablePath, "p" + partition);
+                for (int other = 0; other < 3; other++) {
+                    createPartition(
+                            admin,
+                            TablePath.of(DATABASE_NAME, otherTable),
+                            "p" + partition + "_" + other);
+                }
+            }
+            try (MockSplitEnumeratorContext<FlussSplitBase> context =
+                    new MockSplitEnumeratorContext<>(4)) {
+                FlussSourceEnumerator enumerator =
+                        newEnumerator(context, new FlussDefaultDiscoverer(), pattern);
+                try {
+                    enumerator.start();
+                    registerAllReaders(context, enumerator);
+                    runDiscoveryCycle(context);
+                    assertBalancedOwners(assignedOwners(context), 4, 4 * numBuckets);
+                    for (SplitsAssignment<FlussSplitBase> assignment :
+                            context.getSplitsAssignmentSequence()) {
+                        for (Map.Entry<Integer, List<FlussSplitBase>> entry :
+                                assignment.assignment().entrySet()) {
+                            for (FlussSplitBase split : entry.getValue()) {
+                                if (!"p0".equals(split.getPhysicalTablePath().getPartitionName())) {
+                                    int reader =
+                                            restoredParallelism == 4
+                                                    ? (entry.getKey() + 1) % 4
+                                                    : restoredOwners.size() % restoredParallelism;
+                                    restoredOwners.put(split.getTableBucket(), reader);
+                                }
+                            }
+                        }
+                    }
+                    admin.dropPartition(
+                                    tablePath,
+                                    new PartitionSpec(Collections.singletonMap("ds", "p0")),
+                                    false)
+                            .get();
+                    runDiscoveryCycle(context);
+                    state = enumerator.snapshotState(1L);
+                } finally {
+                    enumerator.close();
+                }
+            }
+            createPartition(admin, tablePath, "p4");
+            try (MockSplitEnumeratorContext<FlussSplitBase> context =
+                    new MockSplitEnumeratorContext<>(restoredParallelism)) {
+                org.apache.fluss.config.Configuration config =
+                        FLUSS_CLUSTER_EXTENSION.getClientConfig();
+                FlussSourceEnumerator enumerator =
+                        new FlussSourceEnumerator(
+                                context,
+                                new FlussDefaultDiscoverer(),
+                                config,
+                                buildSourceConfig(config, pattern),
+                                OffsetsInitializer.earliest(),
+                                DISCOVERY_INTERVAL_MS,
+                                state,
+                                LeaseContext.fromConf(
+                                        new org.apache.flink.configuration.Configuration()));
+                try {
+                    enumerator.start();
+                    for (int reader = 0; reader < restoredParallelism; reader++) {
+                        context.registerReader(new ReaderInfo(reader, "restored_" + reader));
+                        enumerator.addReader(reader);
+                    }
+                    assertThat(context.getPeriodicCallables()).isEmpty();
+                    for (int reader = 0; reader < restoredParallelism; reader++) {
+                        assertThat(context.getSplitsAssignmentSequence()).isEmpty();
+                        reportOwnedBuckets(enumerator, reader, restoredOwners);
+                    }
+                    runDiscoveryCycle(context);
+                    Map<TableBucket, Integer> owners = new HashMap<>(restoredOwners);
+                    owners.putAll(assignedOwners(context));
+                    assertBalancedOwners(owners, restoredParallelism, 4 * numBuckets);
+                    assertThat(assignedOwners(context)).hasSize(numBuckets);
+
+                    Map.Entry<Integer, List<FlussSplitBase>> freshAssignment =
+                            context.getSplitsAssignmentSequence()
+                                    .get(0)
+                                    .assignment()
+                                    .entrySet()
+                                    .iterator()
+                                    .next();
+                    int failedReader = freshAssignment.getKey();
+                    List<FlussSplitBase> returned = freshAssignment.getValue();
+                    int assignmentsBeforeRestart = context.getSplitsAssignmentSequence().size();
+                    context.unregisterReader(failedReader);
+                    enumerator.addSplitsBack(returned, failedReader);
+                    context.registerReader(new ReaderInfo(failedReader, "restarted"));
+                    enumerator.addReader(failedReader);
+                    assertThat(context.getSplitsAssignmentSequence())
+                            .hasSize(assignmentsBeforeRestart + 1);
+                    reportOwnedBuckets(enumerator, failedReader, restoredOwners);
+                    assertThat(context.getSplitsAssignmentSequence())
+                            .hasSize(assignmentsBeforeRestart + 1);
+                    assertThat(
+                                    context.getSplitsAssignmentSequence()
+                                            .get(assignmentsBeforeRestart)
+                                            .assignment())
+                            .containsOnlyKeys(failedReader);
+                    assertThat(
+                                    context.getSplitsAssignmentSequence()
+                                            .get(assignmentsBeforeRestart)
+                                            .assignment()
+                                            .get(failedReader))
+                            .containsExactlyInAnyOrderElementsOf(returned);
+
+                    createPartition(admin, tablePath, "p5");
+                    runDiscoveryCycle(context);
+                    owners.putAll(assignedOwners(context));
+                    assertBalancedOwners(owners, restoredParallelism, 5 * numBuckets);
+                } finally {
+                    enumerator.close();
+                }
             }
         }
     }
@@ -840,14 +2025,125 @@ class FlussSourceEnumeratorTest {
     //  Enumerator checkpoint restore tests
     // =====================================================================
 
+    @ParameterizedTest
+    @CsvSource({"false", "true"})
+    void testRestoredPendingSplitsWaitForReportsAndDiscovery(boolean readerRestarts)
+            throws Throwable {
+        String tableName = "restore_pending_owner";
+        createPartitionedPkTable(tableName, 1);
+        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
+        org.apache.fluss.config.Configuration config = FLUSS_CLUSTER_EXTENSION.getClientConfig();
+        try (Connection connection = ConnectionFactory.createConnection(config);
+                MockSplitEnumeratorContext<FlussSplitBase> context =
+                        new MockSplitEnumeratorContext<>(NUM_READERS)) {
+            Admin admin = connection.getAdmin();
+            for (String partition : Arrays.asList("reported", "returned", "pending")) {
+                createPartition(admin, tablePath, partition);
+            }
+            long tableId = admin.getTableInfo(tablePath).get().getTableId();
+            Map<String, Long> partitionIds =
+                    admin.listPartitionInfos(tablePath).get().stream()
+                            .collect(
+                                    Collectors.toMap(
+                                            PartitionInfo::getPartitionName,
+                                            PartitionInfo::getPartitionId));
+            FlussLogSplit pendingSplit =
+                    new FlussLogSplit(
+                            PhysicalTablePath.of(tablePath, "pending"),
+                            new TableBucket(tableId, partitionIds.get("pending"), 0),
+                            123L);
+            FlussLogSplit returnedSplit =
+                    new FlussLogSplit(
+                            PhysicalTablePath.of(tablePath, "returned"),
+                            new TableBucket(tableId, partitionIds.get("returned"), 0),
+                            456L);
+            FlussLogSplit deletedPartitionSplit =
+                    new FlussLogSplit(
+                            PhysicalTablePath.of(tablePath, "deleted"),
+                            new TableBucket(tableId, Long.MAX_VALUE - 10, 0),
+                            789L);
+            int originalOwner =
+                    FlussSourceEnumerator.getSplitOwner(pendingSplit.getTableBucket(), NUM_READERS);
+            int expectedOwner = (originalOwner + 1) % NUM_READERS;
+            Map<TableBucket, Integer> reportedOwners = new HashMap<>();
+            reportedOwners.put(
+                    new TableBucket(tableId, partitionIds.get("reported"), 0), originalOwner);
+            // The first discovery must remove stale reports before choosing an owner.
+            for (int partition = 0; partition < 3; partition++) {
+                reportedOwners.put(
+                        new TableBucket(tableId, Long.MAX_VALUE - partition, 0), expectedOwner);
+            }
+            FlussSourceEnumState state =
+                    new FlussSourceEnumState(
+                            new HashSet<>(
+                                    Arrays.asList(
+                                            PhysicalTablePath.of(tablePath, "reported"),
+                                            returnedSplit.getPhysicalTablePath())),
+                            Arrays.asList(pendingSplit, deletedPartitionSplit),
+                            "restored-pending-lease");
+            FlussSourceEnumerator enumerator =
+                    new FlussSourceEnumerator(
+                            context,
+                            new FlussDefaultDiscoverer(),
+                            config,
+                            buildSourceConfig(config, fqnRegex(DATABASE_NAME, tableName)),
+                            OffsetsInitializer.earliest(),
+                            DISCOVERY_INTERVAL_MS,
+                            state,
+                            LeaseContext.fromConf(
+                                    new org.apache.flink.configuration.Configuration()));
+            try {
+                enumerator.start();
+                assertThat(enumerator.snapshotState(1L).getRemainingSplits())
+                        .containsExactlyInAnyOrder(pendingSplit, deletedPartitionSplit);
+                enumerator.addSplitsBack(Collections.singletonList(returnedSplit), originalOwner);
+                for (int reader = 0; reader < NUM_READERS; reader++) {
+                    assertThat(context.getPeriodicCallables()).isEmpty();
+                    context.registerReader(new ReaderInfo(reader, "restored_" + reader));
+                    enumerator.addReader(reader);
+                    reportOwnedBuckets(enumerator, reader, reportedOwners);
+                }
+                assertThat(context.getSplitsAssignmentSequence()).isEmpty();
+                assertThat(enumerator.snapshotState(2L).getRemainingSplits())
+                        .containsExactlyInAnyOrder(
+                                pendingSplit, deletedPartitionSplit, returnedSplit);
+                if (readerRestarts) {
+                    context.unregisterReader(originalOwner);
+                }
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                if (readerRestarts) {
+                    assertThat(context.getSplitsAssignmentSequence()).isEmpty();
+                    assertThat(enumerator.snapshotState(3L).getRemainingSplits())
+                            .containsExactlyInAnyOrder(pendingSplit, returnedSplit);
+                    context.registerReader(new ReaderInfo(originalOwner, "restarted"));
+                    enumerator.addReader(originalOwner);
+                    assertThat(context.getSplitsAssignmentSequence()).hasSize(1);
+                    reportOwnedBuckets(enumerator, originalOwner, reportedOwners);
+                }
+                assertThat(context.getOneTimeCallables()).isEmpty();
+                assertThat(assignedOwners(context))
+                        .hasSize(2)
+                        .containsEntry(pendingSplit.getTableBucket(), expectedOwner)
+                        .containsEntry(returnedSplit.getTableBucket(), originalOwner);
+                assertThat(context.getSplitsAssignmentSequence()).hasSize(1);
+                Map<Integer, List<FlussSplitBase>> assignment =
+                        context.getSplitsAssignmentSequence().get(0).assignment();
+                assertThat(assignment.get(expectedOwner)).containsExactly(pendingSplit);
+                assertThat(assignment.get(originalOwner)).containsExactly(returnedSplit);
+                assertThat(enumerator.snapshotState(4L).getRemainingSplits()).isEmpty();
+                runDiscoveryCycle(context);
+                assertThat(context.getSplitsAssignmentSequence()).hasSize(1);
+            } finally {
+                enumerator.close();
+            }
+        }
+    }
+
     @Test
     void testRestorePendingLatestSplitPreservesStartingOffsetAfterRescale() throws Throwable {
         String tableName = "restore_pending_latest";
         createPkTable(tableName);
-        tBatchEnv
-                .executeSql(
-                        String.format("INSERT INTO %s VALUES (1, 'before-checkpoint')", tableName))
-                .await();
+        upsertRow(tableName, GenericRow.of(1, BinaryString.fromString("before-checkpoint")));
 
         AtomicInteger offsetInitializationCount = new AtomicInteger();
         OffsetsInitializer latestOffsetsInitializer = OffsetsInitializer.latest();
@@ -871,8 +2167,10 @@ class FlussSourceEnumeratorTest {
                             DISCOVERY_INTERVAL_MS);
             try {
                 enumerator.start();
-
-                runDiscoveryCycle(context);
+                registerAllReaders(context, enumerator);
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                context.unregisterReader(0);
+                context.runNextOneTimeCallable();
                 checkpoint = enumerator.snapshotState(1L);
 
                 assertThat(checkpoint.getAssignedPhysicalTablePaths()).isEmpty();
@@ -886,17 +2184,9 @@ class FlussSourceEnumeratorTest {
             }
         }
 
-        tBatchEnv
-                .executeSql(
-                        String.format("INSERT INTO %s VALUES (2, 'after-checkpoint')", tableName))
-                .await();
+        upsertRow(tableName, GenericRow.of(2, BinaryString.fromString("after-checkpoint")));
 
-        int originalOwner =
-                FlussSourceEnumerator.getSplitOwner(
-                        checkpointedSplit.getTableBucket(), NUM_READERS);
-        int restoredParallelism =
-                findParallelismWithDifferentOwner(
-                        checkpointedSplit.getTableBucket(), NUM_READERS, originalOwner);
+        int restoredParallelism = NUM_READERS + 1;
         int restoredOwner =
                 FlussSourceEnumerator.getSplitOwner(
                         checkpointedSplit.getTableBucket(), restoredParallelism);
@@ -918,20 +2208,8 @@ class FlussSourceEnumeratorTest {
                                     new org.apache.flink.configuration.Configuration()));
             try {
                 restoredEnumerator.start();
-
-                // Discovery may run before the restored split's owner reader registers.
+                registerAllReaders(restoredContext, restoredEnumerator);
                 runDiscoveryCycle(restoredContext);
-
-                restoredContext.registerReader(
-                        new ReaderInfo(originalOwner, "loc_" + originalOwner));
-                restoredEnumerator.addReader(originalOwner);
-                assertThat(restoredContext.getSplitsAssignmentSequence()).isEmpty();
-
-                restoredContext.registerReader(
-                        new ReaderInfo(restoredOwner, "loc_" + restoredOwner));
-                restoredEnumerator.addReader(restoredOwner);
-
-                assertThat(restoredOwner).isNotEqualTo(originalOwner);
                 assertThat(restoredContext.getSplitsAssignmentSequence()).hasSize(1);
                 SplitsAssignment<FlussSplitBase> assignment =
                         restoredContext.getSplitsAssignmentSequence().get(0);
@@ -949,9 +2227,7 @@ class FlussSourceEnumeratorTest {
     void testRestoreHybridSplitKeepsCheckpointedSnapshotAvailable() throws Throwable {
         String tableName = "restore_snapshot_lease";
         createPkTable(tableName);
-        tBatchEnv
-                .executeSql(String.format("INSERT INTO %s VALUES (1, 'checkpointed')", tableName))
-                .await();
+        upsertRow(tableName, GenericRow.of(1, BinaryString.fromString("checkpointed")));
 
         TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
         FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tablePath);
@@ -969,7 +2245,10 @@ class FlussSourceEnumeratorTest {
                             DISCOVERY_INTERVAL_MS);
             try {
                 enumerator.start();
-                runDiscoveryCycle(context);
+                registerAllReaders(context, enumerator);
+                context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
+                context.unregisterReader(0);
+                context.runNextOneTimeCallable();
 
                 checkpoint = enumerator.snapshotState(1L);
                 assertThat(checkpoint.getRemainingSplits()).hasSize(1);
@@ -984,15 +2263,9 @@ class FlussSourceEnumeratorTest {
             }
         }
 
-        tBatchEnv
-                .executeSql(
-                        String.format("INSERT INTO %s VALUES (2, 'newer-snapshot-1')", tableName))
-                .await();
+        upsertRow(tableName, GenericRow.of(2, BinaryString.fromString("newer-snapshot-1")));
         FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tablePath);
-        tBatchEnv
-                .executeSql(
-                        String.format("INSERT INTO %s VALUES (3, 'newer-snapshot-2')", tableName))
-                .await();
+        upsertRow(tableName, GenericRow.of(3, BinaryString.fromString("newer-snapshot-2")));
         FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tablePath);
 
         try (MockSplitEnumeratorContext<FlussSplitBase> restoredContext =
@@ -1012,13 +2285,11 @@ class FlussSourceEnumeratorTest {
                                     new org.apache.flink.configuration.Configuration()));
             try {
                 restoredEnumerator.start();
-                runDiscoveryCycle(restoredContext);
-
                 int owner =
                         FlussSourceEnumerator.getSplitOwner(
                                 checkpointedSplit.getTableBucket(), NUM_READERS);
-                restoredContext.registerReader(new ReaderInfo(owner, "loc_" + owner));
-                restoredEnumerator.addReader(owner);
+                registerAllReaders(restoredContext, restoredEnumerator);
+                runDiscoveryCycle(restoredContext);
 
                 assertThat(restoredContext.getSplitsAssignmentSequence()).hasSize(1);
                 FlussHybridSnapshotLogSplit restoredSplit =
@@ -1226,12 +2497,7 @@ class FlussSourceEnumeratorTest {
                                 .findFirst()
                                 .orElseThrow(AssertionError::new);
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
 
                 runDiscoveryCycle(context);
 
@@ -1258,6 +2524,7 @@ class FlussSourceEnumeratorTest {
                         .containsExactly(tablePath);
 
                 enumerator.addReader(0);
+                enumerator.handleSourceEvent(0, new ReaderSplitReportEvent(Collections.emptySet()));
                 long restartedRequestId =
                         latestSubscriptionEvent(context, 0)
                                 .getPendingRemovalRequests()
@@ -1313,12 +2580,7 @@ class FlussSourceEnumeratorTest {
                                 .orElseThrow(AssertionError::new);
                 TablePath tablePath = TablePath.of(DATABASE_NAME, targetTable);
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 runDiscoveryCycle(context);
                 long oldRequestId =
                         latestSubscriptionEvent(context, 0)
@@ -1339,6 +2601,7 @@ class FlussSourceEnumeratorTest {
 
                 context.registerReader(new ReaderInfo(0, "restarted_0"));
                 enumerator.addReader(0);
+                enumerator.handleSourceEvent(0, new ReaderSplitReportEvent(Collections.emptySet()));
                 long restartedRequestId =
                         latestSubscriptionEvent(context, 0)
                                 .getPendingRemovalRequests()
@@ -1393,12 +2656,7 @@ class FlussSourceEnumeratorTest {
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
                 assertThat(context.getOneTimeCallables()).hasSize(2);
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
                 long requestId =
                         latestSubscriptionEvent(context, 0)
@@ -1451,12 +2709,7 @@ class FlussSourceEnumeratorTest {
                 registerAllReaders(context, enumerator);
 
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
                 context.runNextOneTimeCallable();
 
@@ -1499,12 +2752,7 @@ class FlussSourceEnumeratorTest {
                 registerAllReaders(context, enumerator);
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
 
                 TablePath tablePath = TablePath.of(DATABASE_NAME, targetTable);
@@ -1544,12 +2792,7 @@ class FlussSourceEnumeratorTest {
                 registerAllReaders(context, enumerator);
                 runDiscoveryCycle(context);
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 runDiscoveryCycle(context);
                 oldRequestId =
                         latestSubscriptionEvent(context, 0)
@@ -1572,8 +2815,8 @@ class FlussSourceEnumeratorTest {
                             restoredState);
             try {
                 enumerator.start();
-                runDiscoveryCycle(context);
                 registerAllReaders(context, enumerator);
+                runDiscoveryCycle(context);
 
                 long restoredRequestId =
                         latestSubscriptionEvent(context, 0)
@@ -1612,12 +2855,7 @@ class FlussSourceEnumeratorTest {
                 registerAllReaders(context, enumerator);
                 runDiscoveryCycle(context);
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 runDiscoveryCycle(context);
                 restoredState = enumerator.snapshotState(1L);
             } finally {
@@ -1637,12 +2875,16 @@ class FlussSourceEnumeratorTest {
                 enumerator.start();
                 context.registerReader(new ReaderInfo(0, "loc_0"));
                 enumerator.addReader(0);
+                enumerator.handleSourceEvent(0, new ReaderSplitReportEvent(Collections.emptySet()));
                 context.unregisterReader(0);
                 context.registerReader(new ReaderInfo(0, "loc_0_restarted"));
                 enumerator.addReader(0);
+                enumerator.handleSourceEvent(0, new ReaderSplitReportEvent(Collections.emptySet()));
 
                 assertThat(context.getSentSourceEvent()).doesNotContainKey(0);
-
+                context.registerReader(new ReaderInfo(1, "loc_1"));
+                enumerator.addReader(1);
+                enumerator.handleSourceEvent(1, new ReaderSplitReportEvent(Collections.emptySet()));
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
 
                 assertThat(latestSubscriptionEvent(context, 0).getPendingRemovalRequests())
@@ -1675,12 +2917,7 @@ class FlussSourceEnumeratorTest {
                 registerAllReaders(context, enumerator);
 
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, removedTable))
-                        .await();
+                deleteSubscription(subscriptionTable, removedTable);
                 context.runPeriodicCallable(DISCOVERY_CALLABLE_INDEX);
 
                 TablePath removedTablePath = TablePath.of(DATABASE_NAME, removedTable);
@@ -1733,12 +2970,7 @@ class FlussSourceEnumeratorTest {
                 assertThat(enumerator.pendingKvSnapshotBucketsForTesting())
                         .containsExactly(split.getTableBucket());
 
-                tBatchEnv
-                        .executeSql(
-                                String.format(
-                                        "DELETE FROM %s WHERE table_name = '%s.%s'",
-                                        subscriptionTable, DATABASE_NAME, targetTable))
-                        .await();
+                deleteSubscription(subscriptionTable, targetTable);
                 runDiscoveryCycle(context);
 
                 assertThat(enumerator.pendingKvSnapshotBucketsForTesting()).isEmpty();
@@ -1756,6 +2988,53 @@ class FlussSourceEnumeratorTest {
     // =====================================================================
     //  Helpers
     // =====================================================================
+
+    private static void createPartition(Admin admin, TablePath tablePath, String partition)
+            throws Exception {
+        admin.createPartition(
+                        tablePath,
+                        new PartitionSpec(Collections.singletonMap("ds", partition)),
+                        false)
+                .get();
+    }
+
+    private static Map<TableBucket, Integer> assignedOwners(
+            MockSplitEnumeratorContext<FlussSplitBase> context) {
+        Map<TableBucket, Integer> owners = new HashMap<>();
+        context.getSplitsAssignmentSequence()
+                .forEach(
+                        assignment ->
+                                assignment
+                                        .assignment()
+                                        .forEach(
+                                                (reader, splits) ->
+                                                        splits.forEach(
+                                                                split ->
+                                                                        owners.put(
+                                                                                split
+                                                                                        .getTableBucket(),
+                                                                                reader))));
+        return owners;
+    }
+
+    private static void assertBalancedOwners(
+            Map<TableBucket, Integer> owners, int parallelism, int total) {
+        assertThat(owners).hasSize(total);
+        int[] counts = new int[parallelism];
+        owners.values().forEach(reader -> counts[reader]++);
+        assertThat(Arrays.stream(counts).max().getAsInt() - Arrays.stream(counts).min().getAsInt())
+                .isLessThanOrEqualTo(1);
+    }
+
+    private static void reportOwnedBuckets(
+            FlussSourceEnumerator enumerator, int reader, Map<TableBucket, Integer> owners) {
+        Set<TableBucket> buckets =
+                owners.entrySet().stream()
+                        .filter(entry -> entry.getValue() == reader)
+                        .map(Map.Entry::getKey)
+                        .collect(Collectors.toSet());
+        enumerator.handleSourceEvent(reader, new ReaderSplitReportEvent(buckets));
+    }
 
     private FlussSourceEnumerator newEnumerator(
             MockSplitEnumeratorContext<FlussSplitBase> context,
@@ -1830,9 +3109,11 @@ class FlussSourceEnumeratorTest {
 
     private static void registerAllReaders(
             MockSplitEnumeratorContext<FlussSplitBase> context, FlussSourceEnumerator enumerator) {
-        for (int readerId = 0; readerId < NUM_READERS; readerId++) {
+        for (int readerId = 0; readerId < context.currentParallelism(); readerId++) {
             context.registerReader(new ReaderInfo(readerId, "loc_" + readerId));
             enumerator.addReader(readerId);
+            enumerator.handleSourceEvent(
+                    readerId, new ReaderSplitReportEvent(Collections.emptySet()));
         }
     }
 
@@ -1845,19 +3126,15 @@ class FlussSourceEnumeratorTest {
         }
     }
 
-    private static int findParallelismWithDifferentOwner(
-            org.apache.fluss.metadata.TableBucket tableBucket,
-            int currentParallelism,
-            int currentOwner) {
-        for (int parallelism = currentParallelism + 1;
-                parallelism <= currentParallelism + 10;
-                parallelism++) {
-            if (FlussSourceEnumerator.getSplitOwner(tableBucket, parallelism) != currentOwner) {
-                return parallelism;
-            }
+    private static void acknowledgePartitionRemoval(
+            FlussSourceEnumerator enumerator, PhysicalTablePath partitionPath, long requestId) {
+        for (int readerId = 0; readerId < NUM_READERS; readerId++) {
+            enumerator.handleSourceEvent(
+                    readerId,
+                    new TableRemovalAckEvent(
+                            Collections.emptyMap(),
+                            Collections.singletonMap(partitionPath, requestId)));
         }
-        throw new IllegalStateException(
-                "Could not find a parallelism with a different split owner");
     }
 
     /**
@@ -1946,95 +3223,99 @@ class FlussSourceEnumeratorTest {
     }
 
     private void createPkTable(String tableName) throws Exception {
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "CREATE TABLE %s (id INT, val STRING, PRIMARY KEY (id) NOT ENFORCED)",
-                                tableName))
-                .await();
+        createPkTable(tableName, null);
     }
 
-    private void createPkTable(String tableName, int bucketCount) throws Exception {
-        TablePath tablePath = TablePath.of(DATABASE_NAME, tableName);
-        try (Connection connection =
-                ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
-            connection
-                    .getAdmin()
-                    .createTable(
-                            tablePath,
-                            TableDescriptor.builder()
-                                    .schema(
-                                            org.apache.fluss.metadata.Schema.newBuilder()
-                                                    .column("id", DataTypes.INT())
-                                                    .column("val", DataTypes.STRING())
-                                                    .primaryKey("id")
-                                                    .build())
-                                    .distributedBy(bucketCount, "id")
-                                    .build(),
-                            false)
-                    .get();
+    private void createPkTable(String tableName, Integer bucketCount) throws Exception {
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(
+                                org.apache.fluss.metadata.Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("val", DataTypes.STRING())
+                                        .primaryKey("id")
+                                        .build());
+        if (bucketCount != null) {
+            builder.distributedBy(bucketCount, "id");
         }
+        fixtureConnection
+                .getAdmin()
+                .createTable(TablePath.of(DATABASE_NAME, tableName), builder.build(), false)
+                .get();
     }
 
-    private void createPartitionedPkTable(String tableName, int numBuckets) throws Exception {
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "CREATE TABLE %s (id INT, ds STRING, val STRING, "
-                                        + "PRIMARY KEY (id, ds) NOT ENFORCED) PARTITIONED BY (ds) "
-                                        + "WITH ('bucket.num' = '%d')",
-                                tableName, numBuckets))
-                .await();
+    private void createPartitionedPkTable(String tableName, Integer numBuckets) throws Exception {
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(
+                                org.apache.fluss.metadata.Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("ds", DataTypes.STRING())
+                                        .column("val", DataTypes.STRING())
+                                        .primaryKey("id", "ds")
+                                        .build())
+                        .partitionedBy("ds");
+        if (numBuckets != null) {
+            builder.distributedBy(numBuckets, "id");
+        }
+        fixtureConnection
+                .getAdmin()
+                .createTable(TablePath.of(DATABASE_NAME, tableName), builder.build(), false)
+                .get();
     }
 
     private void insertPartitionRow(String tableName, int id, String partitionValue, String val)
             throws Exception {
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "INSERT INTO %s VALUES (%d, '%s', '%s')",
-                                tableName, id, partitionValue, val))
-                .await();
+        upsertRow(
+                tableName,
+                GenericRow.of(
+                        id, BinaryString.fromString(partitionValue), BinaryString.fromString(val)));
     }
 
     private void createSubscriptionTable(String tableName) throws Exception {
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "CREATE TABLE %s (table_name STRING, PRIMARY KEY (table_name) NOT ENFORCED)",
-                                tableName))
-                .await();
+        fixtureConnection
+                .getAdmin()
+                .createTable(
+                        TablePath.of(DATABASE_NAME, tableName),
+                        TableDescriptor.builder()
+                                .schema(
+                                        org.apache.fluss.metadata.Schema.newBuilder()
+                                                .column("table_name", DataTypes.STRING())
+                                                .primaryKey("table_name")
+                                                .build())
+                                .build(),
+                        false)
+                .get();
     }
 
     private void insertSubscription(String subscriptionTable, String targetTable) throws Exception {
-        tBatchEnv
-                .executeSql(
-                        String.format(
-                                "INSERT INTO %s VALUES ('%s.%s')",
-                                subscriptionTable, DATABASE_NAME, targetTable))
-                .await();
+        upsertRow(
+                subscriptionTable,
+                GenericRow.of(BinaryString.fromString(DATABASE_NAME + "." + targetTable)));
+    }
+
+    private void deleteSubscription(String subscriptionTable, String targetTable) throws Exception {
+        writeRow(
+                subscriptionTable,
+                GenericRow.of(BinaryString.fromString(DATABASE_NAME + "." + targetTable)),
+                true);
+    }
+
+    private void upsertRow(String tableName, GenericRow row) throws Exception {
+        writeRow(tableName, row, false);
+    }
+
+    private void writeRow(String tableName, GenericRow row, boolean delete) throws Exception {
+        try (Table table = fixtureConnection.getTable(TablePath.of(DATABASE_NAME, tableName))) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            CompletableFuture<?> result = delete ? writer.delete(row) : writer.upsert(row);
+            writer.flush();
+            result.get(10, TimeUnit.SECONDS);
+        }
     }
 
     private static String fqnRegex(String database, String tablePattern) {
         return Pattern.quote(database) + "\\." + tablePattern;
-    }
-
-    private void waitForFlussClusterReady() throws Exception {
-        int maxRetries = 30;
-        int retryIntervalMs = 1000;
-        Exception lastException = null;
-        for (int i = 0; i < maxRetries; i++) {
-            try (Connection connection =
-                    ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
-                return;
-            } catch (Exception e) {
-                lastException = e;
-                Thread.sleep(retryIntervalMs);
-            }
-        }
-        throw new IllegalStateException(
-                "Failed to connect to Fluss cluster after " + maxRetries + " attempts",
-                lastException);
     }
 
     private static org.apache.fluss.config.Configuration initConfig() {

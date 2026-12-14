@@ -47,8 +47,6 @@ import org.apache.flink.test.junit5.MiniClusterExtension;
 import org.apache.flink.types.Row;
 import org.apache.flink.util.CloseableIterator;
 
-import org.apache.fluss.client.Connection;
-import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.metadata.DataLakeFormat;
@@ -57,6 +55,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -127,7 +127,6 @@ public class FlussSinkPipelineITCase {
 
     @BeforeEach
     void before() throws Exception {
-        waitForFlussClusterReady();
         // open a catalog so that we can get table from the catalog
         String bootstrapServers = FLUSS_CLUSTER_EXTENSION.getBootstrapServers();
 
@@ -145,27 +144,6 @@ public class FlussSinkPipelineITCase {
         // create database
         tBatchEnv.executeSql("create database " + DEFAULT_DB);
         tBatchEnv.useDatabase(DEFAULT_DB);
-    }
-
-    private void waitForFlussClusterReady() throws Exception {
-        int maxRetries = 30;
-        int retryIntervalMs = 1000;
-        Exception lastException = null;
-
-        for (int i = 0; i < maxRetries; i++) {
-            try (Connection connection =
-                    ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
-                // Connection successful, cluster is ready
-                return;
-            } catch (Exception e) {
-                lastException = e;
-                Thread.sleep(retryIntervalMs);
-            }
-        }
-
-        throw new IllegalStateException(
-                "Failed to connect to Fluss cluster after " + maxRetries + " attempts",
-                lastException);
     }
 
     @AfterEach
@@ -707,6 +685,58 @@ public class FlussSinkPipelineITCase {
                 TABLE_1,
                 Arrays.asList(
                         "+I[1, a, null, null]", "+I[2, b, null, null]", "+I[3, c, null, cc]"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void testWriteAfterAddColumnReplay(boolean primaryKeyTable, boolean partiallyApplied)
+            throws Exception {
+        tBatchEnv
+                .executeSql(
+                        String.format(
+                                "CREATE TABLE %s.%s (payload STRING, id STRING NOT NULL, b STRING%s%s)",
+                                TABLE_1.getSchemaName(),
+                                TABLE_1.getTableName(),
+                                partiallyApplied ? "" : ", a STRING",
+                                primaryKeyTable ? ", PRIMARY KEY (id) NOT ENFORCED" : ""))
+                .await();
+
+        Schema.Builder schemaBuilder =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.STRING().notNull())
+                        .physicalColumn("payload", DataTypes.STRING());
+        if (primaryKeyTable) {
+            schemaBuilder.primaryKey("id");
+        }
+        BinaryRecordDataGenerator generator =
+                new BinaryRecordDataGenerator(
+                        RowType.of(
+                                DataTypes.STRING().notNull(),
+                                DataTypes.STRING(),
+                                DataTypes.STRING(),
+                                DataTypes.STRING()));
+        List<Event> events =
+                Arrays.asList(
+                        new CreateTableEvent(TABLE_1, schemaBuilder.build()),
+                        new AddColumnEvent(
+                                TABLE_1,
+                                Arrays.asList(
+                                        AddColumnEvent.last(
+                                                Column.physicalColumn("a", DataTypes.STRING())),
+                                        AddColumnEvent.last(
+                                                Column.physicalColumn("b", DataTypes.STRING())))),
+                        DataChangeEvent.insertEvent(
+                                TABLE_1,
+                                generator.generate(
+                                        new Object[] {
+                                            BinaryStringData.fromString("1"),
+                                            BinaryStringData.fromString("value-1"),
+                                            BinaryStringData.fromString("a-101"),
+                                            BinaryStringData.fromString("b-202")
+                                        })));
+
+        composeAndExecuteInEvolveMode(Collections.singletonList(events));
+        checkResult(TABLE_1, Collections.singletonList("+I[value-1, 1, b-202, a-101]"));
     }
 
     private void composeAndExecuteInEvolveMode(List<List<Event>> customSourceEvents)

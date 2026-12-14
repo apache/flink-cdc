@@ -1,9 +1,9 @@
 ---
 title: "Postgres"
-weight: 5
-type: docs
-aliases:
-- /connectors/flink-sources/postgres-cdc
+slug: "/docs/connectors/flink-sources/postgres-cdc"
+sidebar_position: 5
+hide_title: true
+displayed_sidebar: docs
 ---
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
@@ -26,15 +26,21 @@ under the License.
 
 # Postgres CDC Connector
 
-The Postgres CDC connector allows for reading snapshot data and incremental data from PostgreSQL database. This document describes how to setup the Postgres CDC connector to run SQL queries against PostgreSQL databases.
+The Postgres CDC connector allows for reading snapshot data and incremental data from PostgreSQL database. This document describes how to set up the Postgres CDC connector to run SQL queries against PostgreSQL databases.
 
 ## Dependencies
 
-In order to setup the Postgres CDC connector, the following table provides dependency information for both projects using a build automation tool (such as Maven or SBT) and SQL Client with SQL JAR bundles.
+To set up the Postgres CDC connector, the following table provides dependency information for both projects using a build automation tool (such as Maven or SBT) and SQL Client with SQL JAR bundles.
 
 ### Maven dependency
 
-{{< artifact flink-connector-postgres-cdc >}}
+```xml
+<dependency>
+    <groupId>org.apache.flink</groupId>
+    <artifactId>flink-connector-postgres-cdc</artifactId>
+    <version>@@VERSION@@</version>
+</dependency>
+```
 
 ### SQL Client JAR
 
@@ -297,22 +303,14 @@ SELECT * FROM shipments;
       </td>
     </tr>
     <tr>
-      <td>scan.pre-epoch-timestamp.wall-clock-conversion.enabled</td>
+      <td>scan.rate-limit.records-per-second</td>
       <td>optional</td>
-      <td style="word-wrap: break-word;">false</td>
-      <td>Boolean</td>
+      <td style="word-wrap: break-word;">-1</td>
+      <td>Double</td>
       <td>
-        Whether to convert the values of PostgreSQL "timestamp without time zone" columns which are before 1970-01-01 (the epoch)
-        by keeping the date and time (wall clock) stored in the database.<br>
-        If enabled, such a value is not changed by the time zone of the JVM running the job, which matters in time zones which have
-        historical offsets: with the JVM time zone set to Asia/Shanghai, the stored value "1900-01-01 00:00:00.123" would otherwise
-        be read as "1900-01-01 00:05:43.123".<br>
-        If disabled (default), the previous conversion behavior is kept. Values which are not before 1970-01-01 are converted in the
-        same way whatever the value of this option is, and this option never changes the data type of a column.<br>
-        This option only takes effect when <code>scan.incremental.snapshot.enabled</code> is true, because the values of the
-        non-incremental snapshot source are converted by Debezium itself.<br>
-        When the source is created with the DataStream API, this behavior is enabled by adding the
-        "scan.pre-epoch-timestamp.wall-clock-conversion.enabled" property to the Debezium properties.
+        The maximum number of records emitted per second, the default value: -1, means no rate limiting.(only for flink2.x)<br>
+        This option only takes effect when `scan.incremental.snapshot.enabled` is `true`. The legacy non-incremental source does not support rate limiting, and configuring this option with incremental snapshot disabled fails validation.<br>
+        WARNING: Incremental/binlog phase: Rate limiting can cause the connector to fall behind the upstream change stream, risking binlog/WAL purging before the connector catches up (data loss for MySQL, replication slot issues for PostgreSQL).
       </td>
     </tr>
     </tbody>
@@ -376,9 +374,9 @@ The following options is available only when `scan.incremental.snapshot.enabled=
           <td>The maximum time that the connector should wait after trying to connect to the PostgreSQL database server before timing out.</td>
     </tr>
     <tr>
-          <td>connect.pool.size</td>
+          <td>connection.pool.size</td>
           <td>optional</td>
-          <td style="word-wrap: break-word;">30</td>
+          <td style="word-wrap: break-word;">20</td>
           <td>Integer</td>
           <td>The connection pool size.</td>
     </tr>
@@ -751,7 +749,7 @@ Since the order of processing these records cannot be guaranteed, the final valu
     <thead>
       <tr>
         <th class="text-left">PostgreSQL type<a href="https://www.postgresql.org/docs/12/datatype.html"></a></th>
-        <th class="text-left">Flink SQL type<a href="{% link dev/table/types.md %}"></a></th>
+        <th class="text-left">Flink SQL type</th>
       </tr>
     </thead>
     <tbody>
@@ -842,5 +840,3 @@ Since the order of processing these records cannot be guaranteed, the final valu
     </tbody>
 </table>
 </div>
-
-{{< top >}}

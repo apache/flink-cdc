@@ -127,7 +127,6 @@ public class FlussPipelineITCase {
     @BeforeEach
     void before(@InjectMiniCluster MiniCluster miniCluster) throws Exception {
         this.miniCluster = miniCluster;
-        waitForFlussClusterReady();
         String bootstrapServers = FLUSS_CLUSTER_EXTENSION.getBootstrapServers();
         StreamExecutionEnvironment execEnv = StreamExecutionEnvironment.getExecutionEnvironment();
         tBatchEnv = StreamTableEnvironment.create(execEnv, EnvironmentSettings.inBatchMode());
@@ -143,26 +142,6 @@ public class FlussPipelineITCase {
                         QUERY_PARALLELISM);
         tBatchEnv.executeSql("create database " + SOURCE_DB).await();
         tBatchEnv.executeSql("create database " + SINK_DB).await();
-    }
-
-    private void waitForFlussClusterReady() throws Exception {
-        int maxRetries = 30;
-        int retryIntervalMs = 1000;
-        Exception lastException = null;
-
-        for (int i = 0; i < maxRetries; i++) {
-            try (Connection connection =
-                    ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
-                return;
-            } catch (Exception e) {
-                lastException = e;
-                Thread.sleep(retryIntervalMs);
-            }
-        }
-
-        throw new IllegalStateException(
-                "Failed to connect to Fluss cluster after " + maxRetries + " attempts",
-                lastException);
     }
 
     @AfterEach
