@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.doris.sink;
 
+import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.cdc.common.configuration.Configuration;
 import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.common.types.DataTypes;
@@ -43,6 +44,39 @@ class DorisMetadataApplierTest {
                         .physicalColumn("payload", DataTypes.STRING())
                         .primaryKey("id")
                         .build();
+        assertThat(createTableDDL(schema, null))
+                .contains("`id` BIGINT NOT NULL")
+                .contains("`name` STRING NOT NULL")
+                .contains("`payload` STRING")
+                .doesNotContain("`payload` STRING NOT NULL")
+                .doesNotContain("NOT NULL NOT NULL");
+    }
+
+    @Test
+    void testNonNullStringKey() {
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.STRING().notNull())
+                        .physicalColumn("value", DataTypes.INT())
+                        .primaryKey("id")
+                        .build();
+        assertThat(createTableDDL(schema, null)).contains("`id` VARCHAR(65533) NOT NULL");
+    }
+
+    @Test
+    void testNonNullAutoPartitionColumn() {
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.BIGINT().notNull())
+                        .physicalColumn("ts", DataTypes.TIMESTAMP(3).notNull())
+                        .primaryKey("id")
+                        .build();
+        assertThat(createTableDDL(schema, Tuple2.of("ts", "day")))
+                .contains("`ts` DATETIMEV2(3) NOT NULL")
+                .doesNotContain("NOT NULL NOT NULL");
+    }
+
+    private String createTableDDL(Schema schema, Tuple2<String, String> partitionInfo) {
         DorisMetadataApplier applier =
                 new DorisMetadataApplier(
                         DorisOptions.builder()
@@ -55,15 +89,11 @@ class DorisMetadataApplierTest {
         tableSchema.setDatabase("test_db");
         tableSchema.setTable("test_table");
         tableSchema.setModel(DataModel.UNIQUE);
-        tableSchema.setFields(applier.buildFields(schema));
+        tableSchema.setFields(applier.buildFields(schema, partitionInfo));
+        tableSchema.setPartitionInfo(partitionInfo);
         tableSchema.setKeys(Collections.singletonList("id"));
         tableSchema.setDistributeKeys(Collections.singletonList("id"));
 
-        assertThat(DorisSchemaFactory.generateCreateTableDDL(tableSchema))
-                .contains("`id` BIGINT NOT NULL")
-                .contains("`name` STRING NOT NULL")
-                .contains("`payload` STRING")
-                .doesNotContain("`payload` STRING NOT NULL")
-                .doesNotContain("NOT NULL NOT NULL");
+        return DorisSchemaFactory.generateCreateTableDDL(tableSchema);
     }
 }
