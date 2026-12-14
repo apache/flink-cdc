@@ -24,6 +24,7 @@ import org.apache.flink.cdc.common.event.CreateTableEvent;
 import org.apache.flink.cdc.common.event.DataChangeEvent;
 import org.apache.flink.cdc.common.event.Event;
 import org.apache.flink.cdc.common.event.OperationType;
+import org.apache.flink.cdc.common.event.SchemaChangeEvent;
 import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.factories.FactoryHelper;
 import org.apache.flink.cdc.common.source.FlinkSourceProvider;
@@ -213,6 +214,89 @@ class PostgresChangelogITCase extends PostgresTestBase {
                     assertThat(delete.op()).isEqualTo(OperationType.DELETE);
                     assertThat(delete.before().getInt(0)).isEqualTo(1);
                     assertThat(delete.before().getInt(2)).isEqualTo(100);
+                });
+    }
+
+    @Test
+    void testIndexIdentityWithoutPrimaryKeyFails() throws Exception {
+        execute(
+                "CREATE UNIQUE INDEX "
+                        + tableName
+                        + "_identity ON public."
+                        + tableName
+                        + " (tenant, amount)");
+        execute(
+                "ALTER TABLE public."
+                        + tableName
+                        + " REPLICA IDENTITY USING INDEX "
+                        + tableName
+                        + "_identity");
+        assertThatThrownBy(() -> afterSnapshot(source("upsert"), events -> {}))
+                .hasStackTraceContaining(tableName)
+                .hasStackTraceContaining("does not cover all primary key columns");
+    }
+
+    @Test
+    void testIndexIdentityWithPrimaryKeyOnlyInIncludedColumnsFails() throws Exception {
+        execute(
+                "CREATE UNIQUE INDEX "
+                        + tableName
+                        + "_identity ON public."
+                        + tableName
+                        + " (tenant, amount) INCLUDE (id)");
+        execute(
+                "ALTER TABLE public."
+                        + tableName
+                        + " REPLICA IDENTITY USING INDEX "
+                        + tableName
+                        + "_identity");
+        assertThatThrownBy(() -> afterSnapshot(source("upsert"), events -> {}))
+                .hasStackTraceContaining(tableName)
+                .hasStackTraceContaining("does not cover all primary key columns");
+    }
+
+    @Test
+    void testSchemaChangeWhileRunningWithSchemaChangesDisabled() throws Exception {
+        afterSnapshot(
+                source("upsert", 20, true, false),
+                events -> {
+                    execute("ALTER TABLE public." + tableName + " ADD COLUMN extra INT");
+                    execute("DELETE FROM public." + tableName + " WHERE id = 1");
+                    Event event = events.next();
+                    while (!(event instanceof DataChangeEvent)) {
+                        assertThat(event).isNotInstanceOf(SchemaChangeEvent.class);
+                        event = events.next();
+                    }
+                    DataChangeEvent delete = (DataChangeEvent) event;
+                    assertThat(delete.op()).isEqualTo(OperationType.DELETE);
+                    assertThat(delete.before().getInt(0)).isEqualTo(1);
+                    assertThat(delete.before().getInt(1)).isEqualTo(10);
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testIndexIdentityWithoutPrimaryKeyFailsAfterChangeWhileRunning(boolean schemaChanges)
+            throws Exception {
+        afterSnapshot(
+                source("upsert", 20, false, schemaChanges),
+                events -> {
+                    execute(
+                            "CREATE UNIQUE INDEX "
+                                    + tableName
+                                    + "_identity ON public."
+                                    + tableName
+                                    + " (tenant, amount)");
+                    execute(
+                            "ALTER TABLE public."
+                                    + tableName
+                                    + " REPLICA IDENTITY USING INDEX "
+                                    + tableName
+                                    + "_identity");
+                    execute("UPDATE public." + tableName + " SET id = 2 WHERE id = 1");
+                    assertThatThrownBy(() -> nextData(events))
+                            .hasStackTraceContaining(tableName)
+                            .hasStackTraceContaining("does not cover all primary key columns");
                 });
     }
 

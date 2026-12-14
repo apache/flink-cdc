@@ -161,6 +161,11 @@ public class PostgresDataSource implements DataSource {
             this.dataSourceDialect = dataSourceDialect;
         }
 
+        @VisibleForTesting
+        public DebeziumDeserializationSchema<T> getDeserializationSchema() {
+            return deserializationSchema;
+        }
+
         @Override
         protected RecordEmitter<SourceRecords, T, SourceSplitState> createRecordEmitter(
                 SourceConfig sourceConfig, SourceReaderMetrics sourceReaderMetrics) {

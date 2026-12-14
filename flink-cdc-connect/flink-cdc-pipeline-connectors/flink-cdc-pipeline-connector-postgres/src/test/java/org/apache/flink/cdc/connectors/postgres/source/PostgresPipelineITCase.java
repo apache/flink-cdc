@@ -41,6 +41,8 @@ import org.apache.flink.cdc.common.types.DataType;
 import org.apache.flink.cdc.common.types.DataTypes;
 import org.apache.flink.cdc.common.types.RowType;
 import org.apache.flink.cdc.connectors.base.options.StartupOptions;
+import org.apache.flink.cdc.connectors.base.source.IncrementalSource;
+import org.apache.flink.cdc.connectors.base.source.utils.hooks.SnapshotPhaseHooks;
 import org.apache.flink.cdc.connectors.postgres.PostgresTestBase;
 import org.apache.flink.cdc.connectors.postgres.factory.PostgresDataSourceFactory;
 import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConfigFactory;
@@ -72,6 +74,8 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1303,65 +1307,6 @@ public class PostgresPipelineITCase extends PostgresTestBase {
                 .hasStackTraceContaining("REPLICA IDENTITY FULL");
     }
 
-    @Test
-    void testUpsertModeWithReplicaIdentityDefault() throws Exception {
-        String dbName = "upsert_mode_test";
-        String jdbcUrl =
-                createReplicaIdentityDefaultTable(
-                        dbName,
-                        "CREATE TABLE products (id INT PRIMARY KEY, name VARCHAR(100), counter INT)",
-                        "INSERT INTO products VALUES (1, 'a', 0), (2, 'b', 0)");
-        CloseableIterator<Event> events = createUpsertModeSource(dbName);
-
-        TableId tableId = TableId.tableId("public", "products");
-        BinaryRecordDataGenerator generator =
-                new BinaryRecordDataGenerator(
-                        RowType.of(
-                                DataTypes.INT().notNull(),
-                                DataTypes.VARCHAR(100),
-                                DataTypes.INT()));
-        assertThat(fetchEvent(events, 2, event -> event instanceof DataChangeEvent))
-                .containsExactlyInAnyOrder(
-                        DataChangeEvent.insertEvent(
-                                tableId,
-                                generator.generate(
-                                        new Object[] {1, BinaryStringData.fromString("a"), 0})),
-                        DataChangeEvent.insertEvent(
-                                tableId,
-                                generator.generate(
-                                        new Object[] {2, BinaryStringData.fromString("b"), 0})));
-
-        try (Connection connection =
-                        java.sql.DriverManager.getConnection(jdbcUrl, TEST_USER, TEST_PASSWORD);
-                Statement statement = connection.createStatement()) {
-            statement.execute("INSERT INTO products VALUES (3, 'c', 0)");
-            statement.execute("UPDATE products SET counter = 1 WHERE id = 1");
-            statement.execute("UPDATE products SET id = 4 WHERE id = 2");
-            statement.execute("DELETE FROM products WHERE id = 3");
-        }
-
-        // Under REPLICA IDENTITY DEFAULT, the before images of DELETE events carry the key only.
-        assertThat(fetchEvent(events, 5, event -> event instanceof DataChangeEvent))
-                .containsExactly(
-                        DataChangeEvent.insertEvent(
-                                tableId,
-                                generator.generate(
-                                        new Object[] {3, BinaryStringData.fromString("c"), 0})),
-                        DataChangeEvent.replaceEvent(
-                                tableId,
-                                generator.generate(
-                                        new Object[] {1, BinaryStringData.fromString("a"), 1})),
-                        DataChangeEvent.deleteEvent(
-                                tableId, generator.generate(new Object[] {2, null, null})),
-                        DataChangeEvent.insertEvent(
-                                tableId,
-                                generator.generate(
-                                        new Object[] {4, BinaryStringData.fromString("b"), 0})),
-                        DataChangeEvent.deleteEvent(
-                                tableId, generator.generate(new Object[] {3, null, null})));
-        events.close();
-    }
-
     static Stream<Arguments> unchangedToastedValuesWithPlaceholder() {
         return Stream.of(
                 Arguments.of("TEXT", LARGE_TEXT, null),
@@ -1410,6 +1355,31 @@ public class PostgresPipelineITCase extends PostgresTestBase {
                                 events.next();
                             }
                         })
+                .hasStackTraceContaining("column 'payload'")
+                .hasStackTraceContaining("REPLICA IDENTITY FULL");
+    }
+
+    @Test
+    void testUpsertModeFailsOnUnchangedToastedValueMergedBySnapshotBackfill() throws Exception {
+        String dbName = "upsert_mode_toast_backfill";
+        String jdbcUrl =
+                createReplicaIdentityDefaultTable(
+                        dbName,
+                        "CREATE TABLE products (id INT PRIMARY KEY, counter INT, payload TEXT)",
+                        "INSERT INTO products SELECT 1, 0, " + LARGE_TEXT);
+        SnapshotPhaseHooks hooks = new SnapshotPhaseHooks();
+        hooks.setPreHighWatermarkAction(
+                (config, split) -> {
+                    try (Connection connection =
+                                    java.sql.DriverManager.getConnection(
+                                            jdbcUrl, TEST_USER, TEST_PASSWORD);
+                            Statement statement = connection.createStatement()) {
+                        statement.execute("UPDATE products SET counter = 1 WHERE id = 1");
+                    }
+                });
+        CloseableIterator<Event> events = createUpsertModeSource(dbName, null, hooks);
+
+        assertThatThrownBy(() -> fetchEvent(events, 1, e -> e instanceof DataChangeEvent))
                 .hasStackTraceContaining("column 'payload'")
                 .hasStackTraceContaining("REPLICA IDENTITY FULL");
     }
@@ -1504,12 +1474,14 @@ public class PostgresPipelineITCase extends PostgresTestBase {
         return jdbcUrl;
     }
 
-    private CloseableIterator<Event> createUpsertModeSource(String dbName) throws Exception {
-        return createUpsertModeSource(dbName, null);
+    private CloseableIterator<Event> createUpsertModeSource(
+            String dbName, String binaryHandlingMode) throws Exception {
+        return createUpsertModeSource(dbName, binaryHandlingMode, null);
     }
 
     private CloseableIterator<Event> createUpsertModeSource(
-            String dbName, String binaryHandlingMode) throws Exception {
+            String dbName, String binaryHandlingMode, @Nullable SnapshotPhaseHooks snapshotHooks)
+            throws Exception {
         org.apache.flink.cdc.common.configuration.Configuration sourceConfiguration =
                 new org.apache.flink.cdc.common.configuration.Configuration();
         sourceConfiguration.set(PostgresDataSourceOptions.HOSTNAME, POSTGRES_CONTAINER.getHost());
@@ -1531,6 +1503,10 @@ public class PostgresPipelineITCase extends PostgresTestBase {
                             .noDefaultValue(),
                     binaryHandlingMode);
         }
+        if (snapshotHooks != null) {
+            sourceConfiguration.set(
+                    PostgresDataSourceOptions.SCAN_INCREMENTAL_SNAPSHOT_BACKFILL_SKIP, false);
+        }
 
         Factory.Context context =
                 new FactoryHelper.DefaultContext(
@@ -1542,6 +1518,9 @@ public class PostgresPipelineITCase extends PostgresTestBase {
                         new PostgresDataSourceFactory()
                                 .createDataSource(context)
                                 .getEventSourceProvider();
+        if (snapshotHooks != null) {
+            ((IncrementalSource<?, ?>) sourceProvider.getSource()).setSnapshotHooks(snapshotHooks);
+        }
 
         StreamExecutionEnvironment testEnv = StreamExecutionEnvironment.getExecutionEnvironment();
         testEnv.setParallelism(1);

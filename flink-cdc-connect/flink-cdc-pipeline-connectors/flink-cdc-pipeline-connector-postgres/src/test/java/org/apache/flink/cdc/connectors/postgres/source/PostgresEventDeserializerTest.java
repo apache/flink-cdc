@@ -35,6 +35,7 @@ import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 
 import io.debezium.data.Envelope;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
+import io.debezium.schema.FieldNameSelector;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
@@ -46,6 +47,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.sql.Types;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -332,7 +335,7 @@ class PostgresEventDeserializerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"u", "c"})
+    @ValueSource(strings = {"u", "c", "r"})
     void testUpsertRejectsUnavailableToastValue(String operation) {
         PostgresEventDeserializer deserializer = deserializer(DebeziumChangelogMode.UPSERT);
         assertThatThrownBy(
@@ -347,6 +350,25 @@ class PostgresEventDeserializerTest {
     }
 
     @Test
+    void testUpsertRejectsConfiguredUnavailableValuePlaceholder() {
+        PostgresEventDeserializer deserializer =
+                new PostgresEventDeserializer(
+                        DebeziumChangelogMode.UPSERT,
+                        Collections.emptyList(),
+                        false,
+                        null,
+                        "__toast_missing".getBytes(),
+                        false,
+                        false);
+        assertThatThrownBy(
+                        () ->
+                                deserializer.deserializeDataChangeRecord(
+                                        textRecord("u", "__toast_missing")))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("column 'note'");
+    }
+
+    @Test
     void testAllDoesNotCheckUnavailableToastValue() throws Exception {
         List<DataChangeEvent> events =
                 deserializer(DebeziumChangelogMode.ALL)
@@ -357,6 +379,162 @@ class PostgresEventDeserializerTest {
                                                 .DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER));
         assertThat(events).hasSize(1);
         assertThat(events.get(0).op()).isEqualTo(OperationType.INSERT);
+    }
+
+    static Stream<Arguments> sanitizedColumnNames() {
+        return Stream.of(
+                Arguments.of("order-id", "total-amount", true),
+                Arguments.of("order-id", "total-amount", false),
+                Arguments.of("1st", "2nd.value", true),
+                Arguments.of("order id", "$amount", true),
+                Arguments.of("plain_id", "plain_amount", true));
+    }
+
+    @ParameterizedTest
+    @MethodSource("sanitizedColumnNames")
+    void testUpsertDeleteReadsSanitizedFieldNames(
+            String keyColumn, String valueColumn, boolean fullIdentity) throws Exception {
+        FieldNameSelector.FieldNamer<io.debezium.relational.Column> debeziumNamer =
+                FieldNameSelector.defaultSelector(true);
+        String keyField = debeziumNamer.fieldNameFor(dbzColumn(keyColumn));
+        String valueField = debeziumNamer.fieldNameFor(dbzColumn(valueColumn));
+        Schema keySchema = SchemaBuilder.struct().field(keyField, Schema.INT32_SCHEMA).build();
+        Schema rowSchema =
+                SchemaBuilder.struct()
+                        .field(keyField, Schema.INT32_SCHEMA)
+                        .field(valueField, Schema.OPTIONAL_INT32_SCHEMA)
+                        .optional()
+                        .build();
+        Schema envelopeSchema =
+                SchemaBuilder.struct()
+                        .field(Envelope.FieldName.BEFORE, rowSchema)
+                        .field(Envelope.FieldName.AFTER, rowSchema)
+                        .field(Envelope.FieldName.OPERATION, Schema.STRING_SCHEMA)
+                        .build();
+        PostgresEventDeserializer deserializer =
+                new PostgresEventDeserializer(
+                        DebeziumChangelogMode.UPSERT,
+                        Collections.emptyList(),
+                        false,
+                        null,
+                        RelationalDatabaseConnectorConfig.DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER
+                                .getBytes(),
+                        true,
+                        true);
+        io.debezium.relational.TableId dbzTableId =
+                new io.debezium.relational.TableId(null, "public", "orders");
+        deserializer.setDeleteBeforeColumns(
+                dbzTableId,
+                fullIdentity
+                        ? new HashSet<>(Arrays.asList(keyColumn, valueColumn))
+                        : Collections.singleton(keyColumn));
+        deserializer
+                .getCreateTableEventCache()
+                .put(
+                        dbzTableId,
+                        new CreateTableEvent(
+                                TABLE_ID,
+                                org.apache.flink.cdc.common.schema.Schema.newBuilder()
+                                        .physicalColumn(keyColumn, DataTypes.INT().notNull())
+                                        .physicalColumn(valueColumn, DataTypes.INT().notNull())
+                                        .primaryKey(keyColumn)
+                                        .build()));
+        Struct before = new Struct(rowSchema).put(keyField, 1);
+        if (fullIdentity) {
+            before.put(valueField, 100);
+        }
+
+        DataChangeEvent event =
+                deserializer
+                        .deserializeDataChangeRecord(
+                                new SourceRecord(
+                                        Collections.emptyMap(),
+                                        Collections.emptyMap(),
+                                        "server.public.orders",
+                                        keySchema,
+                                        new Struct(keySchema).put(keyField, 1),
+                                        envelopeSchema,
+                                        new Struct(envelopeSchema)
+                                                .put(Envelope.FieldName.OPERATION, "d")
+                                                .put(Envelope.FieldName.BEFORE, before)))
+                        .get(0);
+
+        assertThat(event.op()).isEqualTo(OperationType.DELETE);
+        assertThat(event.before().getInt(0)).isEqualTo(1);
+        assertThat(event.before().getInt(1)).isEqualTo(fullIdentity ? 100 : 0);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testUpsertRejectsConfiguredBinaryPlaceholder(boolean byteBuffer) {
+        byte[] placeholder = "__toast_missing".getBytes();
+        PostgresEventDeserializer deserializer =
+                new PostgresEventDeserializer(
+                        DebeziumChangelogMode.UPSERT,
+                        Collections.emptyList(),
+                        false,
+                        null,
+                        placeholder,
+                        false,
+                        false);
+        Object value = byteBuffer ? ByteBuffer.wrap(placeholder.clone()) : placeholder.clone();
+        assertThatThrownBy(() -> deserializer.deserializeDataChangeRecord(bytesRecord("u", value)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("column 'note'");
+    }
+
+    @Test
+    void testUpsertAcceptsBinaryValueDifferentFromPlaceholder() throws Exception {
+        PostgresEventDeserializer deserializer =
+                new PostgresEventDeserializer(
+                        DebeziumChangelogMode.UPSERT,
+                        Collections.emptyList(),
+                        false,
+                        null,
+                        "__toast_missing".getBytes(),
+                        false,
+                        false);
+        List<DataChangeEvent> events =
+                deserializer.deserializeDataChangeRecord(
+                        bytesRecord("u", "__toast_missing_not".getBytes()));
+        assertThat(events).hasSize(1);
+        assertThat(events.get(0).op()).isEqualTo(OperationType.REPLACE);
+    }
+
+    private static io.debezium.relational.Column dbzColumn(String name) {
+        return io.debezium.relational.Column.editor()
+                .name(name)
+                .type("int4")
+                .jdbcType(Types.INTEGER)
+                .position(1)
+                .create();
+    }
+
+    private static SourceRecord bytesRecord(String op, Object note) {
+        Schema rowSchema =
+                SchemaBuilder.struct()
+                        .field("id", Schema.INT32_SCHEMA)
+                        .field("note", Schema.OPTIONAL_BYTES_SCHEMA)
+                        .optional()
+                        .build();
+        Schema envelopeSchema =
+                SchemaBuilder.struct()
+                        .field(Envelope.FieldName.BEFORE, rowSchema)
+                        .field(Envelope.FieldName.AFTER, rowSchema)
+                        .field(Envelope.FieldName.OPERATION, Schema.STRING_SCHEMA)
+                        .build();
+        return new SourceRecord(
+                Collections.emptyMap(),
+                Collections.emptyMap(),
+                "server.public.orders",
+                KEY_SCHEMA,
+                key(1),
+                envelopeSchema,
+                new Struct(envelopeSchema)
+                        .put(Envelope.FieldName.OPERATION, op)
+                        .put(
+                                Envelope.FieldName.AFTER,
+                                new Struct(rowSchema).put("id", 1).put("note", note)));
     }
 
     private static SourceRecord textRecord(String op, String note) {

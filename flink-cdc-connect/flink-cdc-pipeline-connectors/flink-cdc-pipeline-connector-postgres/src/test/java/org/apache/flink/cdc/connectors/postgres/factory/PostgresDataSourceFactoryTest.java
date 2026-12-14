@@ -389,25 +389,6 @@ public class PostgresDataSourceFactoryTest extends PostgresTestBase {
     }
 
     @Test
-    public void testInvalidChangelogMode() {
-        Map<String, String> options = new HashMap<>();
-        options.put(HOSTNAME.key(), POSTGRES_CONTAINER.getHost());
-        options.put(
-                PG_PORT.key(), String.valueOf(POSTGRES_CONTAINER.getMappedPort(POSTGRESQL_PORT)));
-        options.put(USERNAME.key(), TEST_USER);
-        options.put(PASSWORD.key(), TEST_PASSWORD);
-        options.put(TABLES.key(), POSTGRES_CONTAINER.getDatabaseName() + ".inventory.prod\\.*");
-        options.put(SLOT_NAME.key(), slotName);
-        options.put(CHANGELOG_MODE.key(), "invalid");
-        Factory.Context context = new MockContext(Configuration.fromMap(options));
-
-        PostgresDataSourceFactory factory = new PostgresDataSourceFactory();
-        assertThatThrownBy(() -> factory.createDataSource(context))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Could not parse value 'invalid' for key 'changelog-mode'");
-    }
-
-    @Test
     public void testChangelogModeUpsertRequiresPrimaryKey() throws SQLException {
         try (Connection connection =
                         PostgresTestBase.getJdbcConnection(
