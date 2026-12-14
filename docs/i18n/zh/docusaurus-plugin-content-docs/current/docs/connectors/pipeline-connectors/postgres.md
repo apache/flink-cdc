@@ -356,7 +356,7 @@ source:
   changelog-mode: upsert
 ```
 
-upsert 模式要求所有采集表都具有数据库主键，仅有 UNIQUE 索引不满足此要求。支持 `REPLICA IDENTITY DEFAULT` 和 `FULL`。当复制标识索引的键列包含所有主键列时，也支持 `USING INDEX`，不支持 `NOTHING`。连接器不会在启动 source 或分配 split 前校验这些条件。如果 DELETE 无法根据可用的键和旧值构造，运行时错误会指出具体表名和缺失的信息。
+upsert 模式要求所有采集表都具有数据库主键，仅有 UNIQUE 索引不满足此要求。支持 `REPLICA IDENTITY DEFAULT` 和 `FULL`。当复制标识索引的键列包含所有主键列时，也支持 `USING INDEX`，不支持 `NOTHING`。连接器在创建 source 时校验主键，并在首次读取某张表时校验复制标识索引，因为旧主键不在复制标识中时，Debezium 无法识别主键变更。如果 DELETE 无法根据可用的键和旧值构造，运行时错误会指出具体表名和缺失的信息。
 
 快照和插入事件包含新行；更新输出仅包含新行的 `REPLACE` 事件，主键值更新则先输出旧键的 DELETE，再输出新键的 INSERT。删除事件保留旧主键及实际可用的非主键旧值。使用 `DEFAULT` 时非主键旧值通常不可用；使用 `FULL` 时会保留可用的旧值。初始 CDC schema 和后续 schema 变更均保留源表列的 nullability。
 
@@ -389,7 +389,7 @@ upsert 模式只适用于支持仅新行更新和仅主键删除的 sink，trans
 
 开启 DELETE 占位值不能解除这些限制。例如，删除 `(id=1, amount=200)` 可能输出 `(id=1, amount=0)`，过滤条件 `amount > 100` 会丢弃此删除；软删除变换也可能将占位值作为真实数据写入下游。
 
-在 `REPLICA IDENTITY DEFAULT` 下，更新事件的新行也可能缺少未发生变化的 TOAST 值。Debezium 会提供不可用值占位符，连接器不会重建这些值，在 upsert 模式下，对于字符串、JSON 和二进制（bytes 模式）列，source 不会在插入或更新事件中输出该占位符，而是直接失败；数组等其他类型的列会被输出为 null。需要完整 TOAST 值时，请使用 `REPLICA IDENTITY FULL`。详情见 [Debezium TOAST 文档](https://debezium.io/documentation/reference/1.9/connectors/postgresql.html#postgresql-toasted-values)。
+在 `REPLICA IDENTITY DEFAULT` 下，更新事件的新行也可能缺少未发生变化的 TOAST 值。Debezium 会提供不可用值占位符，连接器不会重建这些值。在 upsert 模式下，对于字符串、JSON 和二进制（bytes 模式）列，source 不会在插入、更新或快照事件中输出该占位符，而是直接失败（包括 `scan.incremental.snapshot.backfill.skip` 为 false 时与并发更新合并的快照行）；数组等其他类型的列会被输出为 null。由于 WAL 记录本身缺少该值，从 checkpoint 恢复仍会在同一条记录上失败：请为该表配置 `REPLICA IDENTITY FULL`，并以新的快照启动新的 pipeline。如果表中存在不与其他列一起更新的大字段，建议一开始就使用 `REPLICA IDENTITY FULL`。详情见 [Debezium TOAST 文档](https://debezium.io/documentation/reference/1.9/connectors/postgresql.html#postgresql-toasted-values)。
 
 从 checkpoint 或 savepoint 恢复时应保持 changelog 模式不变。切换模式会改变事件语义，切换时请启动新的 pipeline。运行期间不要修改 replica identity 或主键定义。upsert 模式会读取 replica identity 元数据，以区分 DELETE 中可用的旧值和 SQL 默认值，`schema-change.enabled` 为 false 时也会读取。这些查询得到的是数据库当前元数据，可能与积压 WAL 生成时的元数据不同。
 

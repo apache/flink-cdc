@@ -46,6 +46,7 @@ import io.debezium.data.geometry.Geography;
 import io.debezium.data.geometry.Geometry;
 import io.debezium.data.geometry.Point;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
+import io.debezium.schema.FieldNameSelector;
 import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
@@ -73,11 +74,13 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
     private List<PostgreSQLReadableMetadata> readableMetadataList;
     private final boolean includeDatabaseInTableId;
     private final String databaseName;
-    private final String unavailableValuePlaceholder;
-    private final byte[] unavailableValuePlaceholderBytes;
+    private final byte[] unavailableValuePlaceholder;
+    private final String unavailableValuePlaceholderString;
+    private final boolean sanitizeFieldNames;
     private final boolean deleteNonKeyNullAsDefault;
     private final Map<io.debezium.relational.TableId, Set<String>> deleteBeforeColumns =
             new HashMap<>();
+    private transient FieldNameSelector.FieldNamer<String> fieldNamer;
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
@@ -117,7 +120,8 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
                 readableMetadataList,
                 includeDatabaseInTableId,
                 databaseName,
-                RelationalDatabaseConnectorConfig.DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER,
+                RelationalDatabaseConnectorConfig.DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER.getBytes(),
+                false,
                 deleteNonKeyNullAsDefault);
     }
 
@@ -126,15 +130,17 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
             List<PostgreSQLReadableMetadata> readableMetadataList,
             boolean includeDatabaseInTableId,
             String databaseName,
-            String unavailableValuePlaceholder,
+            byte[] unavailableValuePlaceholder,
+            boolean sanitizeFieldNames,
             boolean deleteNonKeyNullAsDefault) {
         super(new PostgresSchemaDataTypeInference(), changelogMode);
         this.readableMetadataList = readableMetadataList;
         this.includeDatabaseInTableId = includeDatabaseInTableId;
         this.databaseName = databaseName;
         this.unavailableValuePlaceholder = unavailableValuePlaceholder;
-        // Debezium encodes the placeholder of binary columns with the platform charset
-        this.unavailableValuePlaceholderBytes = unavailableValuePlaceholder.getBytes();
+        // Debezium emits the placeholder of string columns decoded with the platform charset
+        this.unavailableValuePlaceholderString = new String(unavailableValuePlaceholder);
+        this.sanitizeFieldNames = sanitizeFieldNames;
         this.deleteNonKeyNullAsDefault = deleteNonKeyNullAsDefault;
     }
 
@@ -159,10 +165,9 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
                                 extractDeleteRecord(record, tableId),
                                 getMetadata(record)));
             }
-            // A primary key change is emitted as a DELETE and a CREATE carrying the new row.
-            if (operation == Envelope.Operation.UPDATE || operation == Envelope.Operation.CREATE) {
-                checkAfterValuesAvailable(record);
-            }
+            // A snapshot READ is checked as well, since backfill may merge a concurrent UPDATE
+            // into it. A primary key change is emitted as a DELETE and a CREATE.
+            checkAfterValuesAvailable(record);
         }
         List<DataChangeEvent> events;
         try {
@@ -216,13 +221,13 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
 
     private boolean isUnavailableValue(Object value) {
         if (value instanceof String) {
-            return unavailableValuePlaceholder.equals(value);
+            return unavailableValuePlaceholderString.equals(value);
         }
         if (value instanceof byte[]) {
-            return Arrays.equals(unavailableValuePlaceholderBytes, (byte[]) value);
+            return Arrays.equals(unavailableValuePlaceholder, (byte[]) value);
         }
         if (value instanceof ByteBuffer) {
-            return ByteBuffer.wrap(unavailableValuePlaceholderBytes).equals(value);
+            return ByteBuffer.wrap(unavailableValuePlaceholder).equals(value);
         }
         return false;
     }
@@ -267,15 +272,16 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
         Struct before = fieldStruct((Struct) record.value(), Envelope.FieldName.BEFORE);
         Object[] fields = new Object[schema.getColumnCount()];
         for (String primaryKey : schema.primaryKeys()) {
+            String fieldName = structFieldName(primaryKey);
             Struct keySource = key;
             if (keySource == null
-                    || keySource.schema().field(primaryKey) == null
-                    || keySource.getWithoutDefault(primaryKey) == null) {
+                    || keySource.schema().field(fieldName) == null
+                    || keySource.getWithoutDefault(fieldName) == null) {
                 keySource = before;
             }
             if (keySource == null
-                    || keySource.schema().field(primaryKey) == null
-                    || keySource.getWithoutDefault(primaryKey) == null) {
+                    || keySource.schema().field(fieldName) == null
+                    || keySource.getWithoutDefault(fieldName) == null) {
                 throw new IllegalStateException(
                         "Cannot deserialize DELETE event for PostgreSQL table '"
                                 + tableId
@@ -289,26 +295,26 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
             fields[index] =
                     createNotNullConverter(column.getType())
                             .convert(
-                                    keySource.getWithoutDefault(primaryKey),
-                                    keySource.schema().field(primaryKey).schema());
+                                    keySource.getWithoutDefault(fieldName),
+                                    keySource.schema().field(fieldName).schema());
         }
         for (int index = 0; index < schema.getColumnCount(); index++) {
             Column column = schema.getColumns().get(index);
             if (schema.primaryKeys().contains(column.getName())) {
                 continue;
             }
+            String fieldName = structFieldName(column.getName());
             Object oldValue =
                     // Debezium may already have filled unavailable fields with SQL defaults.
                     !beforeColumns.contains(column.getName())
                                     || before == null
-                                    || before.schema().field(column.getName()) == null
+                                    || before.schema().field(fieldName) == null
                             ? null
-                            : before.getWithoutDefault(column.getName());
+                            : before.getWithoutDefault(fieldName);
             if (oldValue != null) {
                 fields[index] =
                         createNotNullConverter(column.getType())
-                                .convert(
-                                        oldValue, before.schema().field(column.getName()).schema());
+                                .convert(oldValue, before.schema().field(fieldName).schema());
             } else if (!column.getType().isNullable()) {
                 if (!deleteNonKeyNullAsDefault) {
                     throw new IllegalStateException(
@@ -320,6 +326,14 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
             }
         }
         return new BinaryRecordDataGenerator((RowType) schema.toRowDataType()).generate(fields);
+    }
+
+    /** Maps a column name to its field name in Debezium structs, which may be sanitized. */
+    private String structFieldName(String columnName) {
+        if (fieldNamer == null) {
+            fieldNamer = FieldNameSelector.defaultNonRelationalSelector(sanitizeFieldNames);
+        }
+        return fieldNamer.fieldNameFor(columnName);
     }
 
     private Object deletePlaceholder(TableId tableId, Column column) {

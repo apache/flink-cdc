@@ -49,6 +49,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.sql.SQLException;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -206,15 +207,14 @@ public class PostgresPipelineRecordEmitter<T> extends PostgresSourceRecordEmitte
         }
         try (PostgresConnection jdbc = postgresDialect.openJdbcConnection()) {
             ReplicaIdentity identity = jdbc.readReplicaIdentityInfo(tableId);
-            Set<String> beforeColumns = new HashSet<>();
-            if (identity == ReplicaIdentity.FULL) {
-                beforeColumns.addAll(columns);
-            } else if (identity == ReplicaIdentity.DEFAULT) {
-                beforeColumns.addAll(primaryKeys);
-            } else if (identity == ReplicaIdentity.INDEX) {
-                beforeColumns.addAll(PostgresSchemaUtils.replicaIdentityColumns(jdbc, tableId));
-            }
-            postgresDeserializer.setDeleteBeforeColumns(tableId, beforeColumns);
+            Set<String> identityIndexColumns =
+                    identity == ReplicaIdentity.INDEX
+                            ? PostgresSchemaUtils.replicaIdentityColumns(jdbc, tableId)
+                            : Collections.emptySet();
+            postgresDeserializer.setDeleteBeforeColumns(
+                    tableId,
+                    PostgresSchemaUtils.deleteBeforeColumns(
+                            tableId, identity, primaryKeys, columns, identityIndexColumns));
         } catch (SQLException e) {
             throw new IllegalStateException(
                     "Failed to read replica identity columns for PostgreSQL table '"

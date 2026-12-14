@@ -93,10 +93,10 @@ public class PostgresDataSource implements DataSource {
                         readableMetadataList,
                         includeDatabaseInTableId,
                         databaseName,
-                        new String(
-                                postgresSourceConfig
-                                        .getDbzConnectorConfig()
-                                        .getUnavailableValuePlaceholder()),
+                        postgresSourceConfig
+                                .getDbzConnectorConfig()
+                                .getUnavailableValuePlaceholder(),
+                        postgresSourceConfig.getDbzConnectorConfig().getSanitizeFieldNames(),
                         deleteNonKeyNullAsDefault);
 
         PostgresOffsetFactory postgresOffsetFactory = new PostgresOffsetFactory();

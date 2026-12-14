@@ -29,6 +29,7 @@ import io.debezium.connector.postgresql.PostgresSchema;
 import io.debezium.connector.postgresql.PostgresTopicSelector;
 import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
+import io.debezium.connector.postgresql.connection.ServerInfo.ReplicaIdentity;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.Table;
 import io.debezium.schema.TopicSelector;
@@ -219,6 +220,35 @@ public class PostgresSchemaUtils {
                 + qualifiedTable
                 + " REPLICA IDENTITY FULL; "
                 + "Alternatively, use changelog-mode='upsert' if the table has a primary key and the downstream pipeline supports upsert semantics.";
+    }
+
+    /**
+     * Returns the columns whose old values a DELETE event carries under the given replica identity,
+     * and fails when an identity index does not cover the primary key. Debezium detects a primary
+     * key change by comparing the old and new key, so the old key must be part of the replica
+     * identity.
+     */
+    public static Set<String> deleteBeforeColumns(
+            io.debezium.relational.TableId tableId,
+            ReplicaIdentity identity,
+            List<String> primaryKeys,
+            List<String> columns,
+            Set<String> identityIndexColumns) {
+        Set<String> beforeColumns = new HashSet<>();
+        if (identity == ReplicaIdentity.FULL) {
+            beforeColumns.addAll(columns);
+        } else if (identity == ReplicaIdentity.DEFAULT) {
+            beforeColumns.addAll(primaryKeys);
+        } else if (identity == ReplicaIdentity.INDEX) {
+            if (!identityIndexColumns.containsAll(primaryKeys)) {
+                throw new IllegalStateException(
+                        String.format(
+                                "PostgreSQL table '%s' uses a replica identity index on %s that does not cover all primary key columns %s. changelog-mode='upsert' cannot detect primary key changes of this table. Use REPLICA IDENTITY DEFAULT or FULL, or a replica identity index that covers the primary key.",
+                                tableId, identityIndexColumns, primaryKeys));
+            }
+            beforeColumns.addAll(identityIndexColumns);
+        }
+        return beforeColumns;
     }
 
     public static Set<String> replicaIdentityColumns(
