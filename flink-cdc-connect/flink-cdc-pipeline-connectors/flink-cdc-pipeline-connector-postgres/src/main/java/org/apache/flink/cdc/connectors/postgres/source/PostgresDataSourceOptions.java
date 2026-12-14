@@ -315,4 +315,15 @@ public class PostgresDataSourceOptions {
                                     + "Without REPLICA IDENTITY FULL, PostgreSQL does not send the values of unchanged TOASTed columns. "
                                     + "The source fails on such an UPDATE event for string, JSON and binary (bytes mode) columns, "
                                     + "while other types such as arrays are emitted as null.");
+
+    @Experimental
+    public static final ConfigOption<Boolean> SCAN_DELETE_NON_KEY_NULL_AS_DEFAULT_ENABLED =
+            ConfigOptions.key("scan.delete.non-key-null-as-default.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to fill null NOT NULL non-primary-key fields in upsert DELETE "
+                                    + "events with type-specific placeholders. Only supported with "
+                                    + "changelog-mode='upsert'. These placeholders are not historical values; "
+                                    + "the downstream pipeline must only depend on the primary key for deletes.");
 }

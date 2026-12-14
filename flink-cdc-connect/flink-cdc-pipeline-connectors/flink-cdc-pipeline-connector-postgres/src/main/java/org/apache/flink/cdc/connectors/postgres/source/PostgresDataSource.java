@@ -49,9 +49,10 @@ public class PostgresDataSource implements DataSource {
 
     private final PostgresSourceConfigFactory configFactory;
     private final PostgresSourceConfig postgresSourceConfig;
+    private final DebeziumChangelogMode changelogMode;
+    private final boolean deleteNonKeyNullAsDefault;
 
     private final List<PostgreSQLReadableMetadata> readableMetadataList;
-    private final DebeziumChangelogMode changelogMode;
 
     public PostgresDataSource(PostgresSourceConfigFactory configFactory) {
         this(configFactory, new ArrayList<>(), DebeziumChangelogMode.ALL);
@@ -67,10 +68,19 @@ public class PostgresDataSource implements DataSource {
             PostgresSourceConfigFactory configFactory,
             List<PostgreSQLReadableMetadata> readableMetadataList,
             DebeziumChangelogMode changelogMode) {
+        this(configFactory, readableMetadataList, changelogMode, false);
+    }
+
+    public PostgresDataSource(
+            PostgresSourceConfigFactory configFactory,
+            List<PostgreSQLReadableMetadata> readableMetadataList,
+            DebeziumChangelogMode changelogMode,
+            boolean deleteNonKeyNullAsDefault) {
         this.configFactory = configFactory;
         this.postgresSourceConfig = configFactory.create(0);
         this.readableMetadataList = readableMetadataList;
         this.changelogMode = changelogMode;
+        this.deleteNonKeyNullAsDefault = deleteNonKeyNullAsDefault;
     }
 
     @Override
@@ -86,11 +96,11 @@ public class PostgresDataSource implements DataSource {
                         new String(
                                 postgresSourceConfig
                                         .getDbzConnectorConfig()
-                                        .getUnavailableValuePlaceholder()));
+                                        .getUnavailableValuePlaceholder()),
+                        deleteNonKeyNullAsDefault);
 
         PostgresOffsetFactory postgresOffsetFactory = new PostgresOffsetFactory();
         PostgresDialect postgresDialect = new PostgresDialect(postgresSourceConfig);
-
         PostgresSourceBuilder.PostgresIncrementalSource<Event> source =
                 new PostgresPipelineSource<>(
                         configFactory,
