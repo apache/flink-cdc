@@ -97,7 +97,7 @@ class SchemaCoordinatorRecoveryE2eITCase extends PipelineTestEnvironment {
 
         JobID jobId = submitPipelineJob(pipelineJob, fixtureJar);
         Assertions.assertThat(jobId).as("pipeline job ID").isNotNull();
-        waitUntilJobFinished(JOB_TIMEOUT);
+        waitUntilJobFinished(jobId, JOB_TIMEOUT);
         Assertions.assertThat(getRestClusterClient().getJobStatus(jobId).get(10, TimeUnit.SECONDS))
                 .as("pipeline job completion")
                 .isEqualTo(JobStatus.FINISHED);

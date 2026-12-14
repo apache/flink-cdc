@@ -48,8 +48,8 @@ import java.util.stream.Collectors;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.HOSTNAME;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.PASSWORD;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.PG_PORT;
+import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.SCAN_INCREMENTAL_SNAPSHOT_CHUNK_KEY_COLUMN;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.SCAN_NEWLY_ADDED_TABLE_ENABLED;
-import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.SCAN_PRE_EPOCH_TIMESTAMP_WALL_CLOCK_CONVERSION_ENABLED;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.SLOT_NAME;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.TABLES;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.TABLES_EXCLUDE;
@@ -264,7 +264,7 @@ public class PostgresDataSourceFactoryTest extends PostgresTestBase {
     }
 
     @Test
-    public void testWallClockConversionOption() {
+    public void testChunkKeyColumnOption() {
         Map<String, String> options = new HashMap<>();
         options.put(HOSTNAME.key(), POSTGRES_CONTAINER.getHost());
         options.put(
@@ -273,26 +273,14 @@ public class PostgresDataSourceFactoryTest extends PostgresTestBase {
         options.put(PASSWORD.key(), TEST_PASSWORD);
         options.put(TABLES.key(), POSTGRES_CONTAINER.getDatabaseName() + ".inventory.prod\\.*");
         options.put(SLOT_NAME.key(), slotName);
-        options.put(SCAN_PRE_EPOCH_TIMESTAMP_WALL_CLOCK_CONVERSION_ENABLED.key(), "true");
+        options.put(SCAN_INCREMENTAL_SNAPSHOT_CHUNK_KEY_COLUMN.key(), "id");
 
         Factory.Context context = new MockContext(Configuration.fromMap(options));
         PostgresDataSourceFactory factory = new PostgresDataSourceFactory();
-        assertThat(factory.optionalOptions())
-                .contains(SCAN_PRE_EPOCH_TIMESTAMP_WALL_CLOCK_CONVERSION_ENABLED);
+        assertThat(factory.optionalOptions()).contains(SCAN_INCREMENTAL_SNAPSHOT_CHUNK_KEY_COLUMN);
 
         PostgresDataSource dataSource = (PostgresDataSource) factory.createDataSource(context);
-        // the option is forwarded to the Debezium configuration which reads it by the value
-        // converter
-        assertThat(
-                        dataSource
-                                .getPostgresSourceConfig()
-                                .getDbzConnectorConfig()
-                                .getConfig()
-                                .getBoolean(
-                                        SCAN_PRE_EPOCH_TIMESTAMP_WALL_CLOCK_CONVERSION_ENABLED
-                                                .key(),
-                                        false))
-                .isTrue();
+        assertThat(dataSource.getPostgresSourceConfig().getChunkKeyColumn()).isEqualTo("id");
     }
 
     @Test

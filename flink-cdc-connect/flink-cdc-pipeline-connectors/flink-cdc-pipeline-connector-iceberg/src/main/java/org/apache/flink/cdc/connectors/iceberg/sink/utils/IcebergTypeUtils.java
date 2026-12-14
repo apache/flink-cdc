@@ -17,11 +17,15 @@
 
 package org.apache.flink.cdc.connectors.iceberg.sink.utils;
 
+import org.apache.flink.cdc.common.data.ArrayData;
 import org.apache.flink.cdc.common.data.DecimalData;
+import org.apache.flink.cdc.common.data.LocalZonedTimestampData;
 import org.apache.flink.cdc.common.data.RecordData;
+import org.apache.flink.cdc.common.data.ZonedTimestampData;
 import org.apache.flink.cdc.common.schema.Column;
 import org.apache.flink.cdc.common.schema.PhysicalColumn;
 import org.apache.flink.cdc.common.schema.Schema;
+import org.apache.flink.cdc.common.types.ArrayType;
 import org.apache.flink.cdc.common.types.DataType;
 import org.apache.flink.cdc.common.types.DataTypeChecks;
 import org.apache.flink.cdc.common.types.DataTypes;
@@ -36,9 +40,11 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.Serializable;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntSupplier;
 
 import static org.apache.flink.cdc.common.types.DataTypeChecks.getFieldCount;
 import static org.apache.flink.cdc.common.types.DataTypeChecks.getPrecision;
@@ -48,15 +54,31 @@ public class IcebergTypeUtils {
 
     private static final Logger LOG = LoggerFactory.getLogger(IcebergTypeUtils.class);
 
-    /** Convert column from Flink CDC to Iceberg format. */
+    /** Rejects nested types when no supplier of nested field ids is available. */
+    private static final IntSupplier NO_NESTED_FIELD_IDS =
+            () -> {
+                throw new IllegalArgumentException(
+                        "Nested types require a supplier of nested field ids");
+            };
+
     public static Types.NestedField convertCdcColumnToIcebergField(
             int index, PhysicalColumn column) {
+        return convertCdcColumnToIcebergField(index, column, NO_NESTED_FIELD_IDS);
+    }
+
+    /**
+     * Convert column from Flink CDC to Iceberg format. Nested types (e.g. ARRAY) take the field ids
+     * of their nested fields from {@code nestedFieldIdSupplier}, which must not return ids that are
+     * used by any other field of the same schema.
+     */
+    public static Types.NestedField convertCdcColumnToIcebergField(
+            int index, PhysicalColumn column, IntSupplier nestedFieldIdSupplier) {
         DataType dataType = column.getType();
         return Types.NestedField.of(
                 index,
                 dataType.isNullable(),
                 column.getName(),
-                convertCDCTypeToIcebergType(dataType),
+                convertCDCTypeToIcebergType(dataType, nestedFieldIdSupplier),
                 column.getComment());
     }
 
@@ -125,6 +147,15 @@ public class IcebergTypeUtils {
      * href="https://iceberg.apache.org/docs/nightly/flink/#flink-to-iceberg">...</a>.
      */
     public static Type convertCDCTypeToIcebergType(DataType type) {
+        return convertCDCTypeToIcebergType(type, NO_NESTED_FIELD_IDS);
+    }
+
+    /**
+     * Convert data type from Flink CDC to Iceberg format. Nested types take the field ids of their
+     * nested fields from {@code nestedFieldIdSupplier}.
+     */
+    public static Type convertCDCTypeToIcebergType(
+            DataType type, IntSupplier nestedFieldIdSupplier) {
         // ordered by type root definition
         List<DataType> children = type.getChildren();
         int length = DataTypes.getLength(type).orElse(0);
@@ -160,8 +191,61 @@ public class IcebergTypeUtils {
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
             case TIMESTAMP_WITH_TIME_ZONE:
                 return Types.TimestampType.withZone();
+            case ARRAY:
+                DataType elementType = ((ArrayType) type).getElementType();
+                int elementId = nestedFieldIdSupplier.getAsInt();
+                Type icebergElementType =
+                        convertCDCTypeToIcebergType(elementType, nestedFieldIdSupplier);
+                return elementType.isNullable()
+                        ? Types.ListType.ofOptional(elementId, icebergElementType)
+                        : Types.ListType.ofRequired(elementId, icebergElementType);
             default:
                 throw new IllegalArgumentException("Unsupported cdc type in iceberg: " + type);
+        }
+    }
+
+    /**
+     * Returns whether two Iceberg types are the same when the ids of their nested fields are
+     * ignored. Nested field names, optionality and order are compared; docs are not.
+     */
+    public static boolean sameTypeIgnoringFieldIds(Type left, Type right) {
+        if (left.isPrimitiveType() || right.isPrimitiveType()) {
+            return left.equals(right);
+        }
+        if (left.typeId() != right.typeId()) {
+            return false;
+        }
+        switch (left.typeId()) {
+            case LIST:
+                Types.ListType leftList = left.asListType();
+                Types.ListType rightList = right.asListType();
+                return leftList.isElementOptional() == rightList.isElementOptional()
+                        && sameTypeIgnoringFieldIds(
+                                leftList.elementType(), rightList.elementType());
+            case MAP:
+                Types.MapType leftMap = left.asMapType();
+                Types.MapType rightMap = right.asMapType();
+                return leftMap.isValueOptional() == rightMap.isValueOptional()
+                        && sameTypeIgnoringFieldIds(leftMap.keyType(), rightMap.keyType())
+                        && sameTypeIgnoringFieldIds(leftMap.valueType(), rightMap.valueType());
+            case STRUCT:
+                List<Types.NestedField> leftFields = left.asStructType().fields();
+                List<Types.NestedField> rightFields = right.asStructType().fields();
+                if (leftFields.size() != rightFields.size()) {
+                    return false;
+                }
+                for (int i = 0; i < leftFields.size(); i++) {
+                    Types.NestedField leftField = leftFields.get(i);
+                    Types.NestedField rightField = rightFields.get(i);
+                    if (!leftField.name().equals(rightField.name())
+                            || leftField.isOptional() != rightField.isOptional()
+                            || !sameTypeIgnoringFieldIds(leftField.type(), rightField.type())) {
+                        return false;
+                    }
+                }
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -257,6 +341,16 @@ public class IcebergTypeUtils {
                 final int rowFieldCount = getFieldCount(fieldType);
                 fieldGetter = row -> row.getRow(fieldPos, rowFieldCount);
                 break;
+            case ARRAY:
+                final DataType arrayElementType = ((ArrayType) fieldType).getElementType();
+                final ArrayData.ElementGetter elementGetter =
+                        ArrayData.createElementGetter(arrayElementType);
+                final ElementConverter elementConverter = createElementConverter(arrayElementType);
+                fieldGetter =
+                        row ->
+                                convertArray(
+                                        row.getArray(fieldPos), elementGetter, elementConverter);
+                break;
             default:
                 throw new IllegalArgumentException(
                         "don't support type of " + fieldType.getTypeRoot());
@@ -270,5 +364,69 @@ public class IcebergTypeUtils {
             }
             return fieldGetter.getFieldOrNull(row);
         };
+    }
+
+    /** Converts a non-null array element from Flink CDC internal data to Flink internal data. */
+    private interface ElementConverter extends Serializable {
+        Object convert(Object element);
+    }
+
+    private static org.apache.flink.table.data.ArrayData convertArray(
+            ArrayData array, ArrayData.ElementGetter elementGetter, ElementConverter converter) {
+        Object[] elements = new Object[array.size()];
+        for (int i = 0; i < elements.length; i++) {
+            Object element = elementGetter.getElementOrNull(array, i);
+            elements[i] = element == null ? null : converter.convert(element);
+        }
+        return new org.apache.flink.table.data.GenericArrayData(elements);
+    }
+
+    private static ElementConverter createElementConverter(DataType elementType) {
+        switch (elementType.getTypeRoot()) {
+            case CHAR:
+            case VARCHAR:
+                return element ->
+                        org.apache.flink.table.data.StringData.fromString(element.toString());
+            case BOOLEAN:
+            case BINARY:
+            case VARBINARY:
+            case INTEGER:
+            case BIGINT:
+            case FLOAT:
+            case DOUBLE:
+            case DATE:
+            case TIME_WITHOUT_TIME_ZONE:
+                return element -> element;
+            case TINYINT:
+                return element -> (int) (Byte) element;
+            case SMALLINT:
+                return element -> (int) (Short) element;
+            case DECIMAL:
+                final int precision = getPrecision(elementType);
+                final int scale = DataTypeChecks.getScale(elementType);
+                return element ->
+                        org.apache.flink.table.data.DecimalData.fromBigDecimal(
+                                ((DecimalData) element).toBigDecimal(), precision, scale);
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+                return element ->
+                        TimestampData.fromTimestamp(
+                                ((org.apache.flink.cdc.common.data.TimestampData) element)
+                                        .toTimestamp());
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                return element ->
+                        TimestampData.fromInstant(((LocalZonedTimestampData) element).toInstant());
+            case TIMESTAMP_WITH_TIME_ZONE:
+                return element ->
+                        TimestampData.fromInstant(((ZonedTimestampData) element).toInstant());
+            case ARRAY:
+                final DataType nestedElementType = ((ArrayType) elementType).getElementType();
+                final ArrayData.ElementGetter nestedGetter =
+                        ArrayData.createElementGetter(nestedElementType);
+                final ElementConverter nestedConverter = createElementConverter(nestedElementType);
+                return element -> convertArray((ArrayData) element, nestedGetter, nestedConverter);
+            default:
+                throw new IllegalArgumentException(
+                        "don't support array element type of " + elementType.getTypeRoot());
+        }
     }
 }

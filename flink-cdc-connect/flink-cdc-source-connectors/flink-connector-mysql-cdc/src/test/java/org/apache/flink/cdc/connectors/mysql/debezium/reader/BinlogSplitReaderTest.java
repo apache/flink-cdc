@@ -1357,24 +1357,14 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
                 new SnapshotSplitReader(statefulTaskContext, 0, snapshotHooks);
 
         // step-1: read snapshot splits firstly
-        List<SourceRecord> snapshotRecords = new ArrayList<>();
-        for (int i = 0; i < scanSplitsNum; i++) {
-            MySqlSplit sqlSplit = sqlSplits.get(i);
-            if (snapshotSplitReader.isFinished()) {
-                snapshotSplitReader.submitSplit(sqlSplit);
-            }
-            Iterator<SourceRecords> res;
-            while ((res = snapshotSplitReader.pollSplitRecords()) != null) {
-                while (res.hasNext()) {
-                    Iterator<SourceRecord> iterator = res.next().iterator();
-                    while (iterator.hasNext()) {
-                        SourceRecord sourceRecord = iterator.next();
-                        snapshotRecords.add(sourceRecord);
-                    }
-                }
-            }
+        List<SourceRecord> snapshotRecords;
+        try {
+            snapshotRecords =
+                    SnapshotSplitReaderTestUtils.readSnapshotSplits(
+                            snapshotSplitReader, sqlSplits, scanSplitsNum);
+        } finally {
+            snapshotSplitReader.close();
         }
-        snapshotSplitReader.close();
 
         Assertions.assertThat(snapshotSplitReader.getExecutorService()).isNotNull();
         Assertions.assertThat(snapshotSplitReader.getExecutorService().isTerminated()).isTrue();
