@@ -26,27 +26,14 @@ import io.debezium.connector.mysql.MySqlConnector;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlTaskContext;
 import io.debezium.pipeline.ErrorHandler;
-import io.debezium.relational.TableId;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.kafka.connect.errors.ConnectException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
-import java.util.Optional;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * A subclass implementation of {@link ErrorHandler} which filter some {@link DebeziumException}, we
  * use this class instead of {@link io.debezium.connector.mysql.MySqlErrorHandler}.
  */
 public class MySqlErrorHandler extends ErrorHandler {
-    private static final Logger LOG = LoggerFactory.getLogger(MySqlErrorHandler.class);
-    private static final Pattern NOT_FOUND_TABLE_MSG_PATTERN =
-            Pattern.compile(
-                    "Encountered change event for table (.+)\\.(.+) whose schema isn't known to this connector");
-
-    private final MySqlTaskContext context;
     private final MySqlSourceConfig sourceConfig;
 
     public MySqlErrorHandler(
@@ -55,21 +42,11 @@ public class MySqlErrorHandler extends ErrorHandler {
             MySqlTaskContext context,
             MySqlSourceConfig sourceConfig) {
         super(MySqlConnector.class, mySqlConnectorConfig, queue);
-        this.context = context;
         this.sourceConfig = sourceConfig;
     }
 
     @Override
     public void setProducerThrowable(Throwable producerThrowable) {
-        Optional<TableId> notFoundTable = extractNotFoundTableId(producerThrowable);
-        if (notFoundTable.isPresent()) {
-            TableId tableId = notFoundTable.get();
-            if (context.getSchema().schemaFor(tableId) == null) {
-                LOG.warn("Schema for table " + tableId + " is null");
-                return;
-            }
-        }
-
         if (isSchemaOutOfSyncException(producerThrowable)) {
             super.setProducerThrowable(
                     new SchemaOutOfSyncException(
@@ -82,22 +59,6 @@ public class MySqlErrorHandler extends ErrorHandler {
         }
 
         super.setProducerThrowable(producerThrowable);
-    }
-
-    private Optional<TableId> extractNotFoundTableId(Throwable t) {
-        if (!(t.getCause() instanceof DebeziumException)) {
-            return Optional.empty();
-        }
-        DebeziumException e = (DebeziumException) t.getCause();
-        String detailMessage = e.getMessage();
-        Matcher matcher = NOT_FOUND_TABLE_MSG_PATTERN.matcher(detailMessage);
-        if (matcher.find()) {
-            String databaseName = matcher.group(1);
-            String tableName = matcher.group(2);
-            return Optional.of(new TableId(databaseName, null, tableName));
-        } else {
-            return Optional.empty();
-        }
     }
 
     private boolean isSchemaOutOfSyncException(Throwable t) {

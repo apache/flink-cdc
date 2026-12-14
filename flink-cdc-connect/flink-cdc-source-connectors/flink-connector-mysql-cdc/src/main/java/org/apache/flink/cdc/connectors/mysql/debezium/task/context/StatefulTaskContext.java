@@ -54,6 +54,7 @@ import io.debezium.util.Clock;
 import io.debezium.util.Collect;
 import io.debezium.util.SchemaNameAdjuster;
 import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.errors.ConnectException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -305,7 +306,12 @@ public class StatefulTaskContext implements AutoCloseable {
         // BinaryLogClient still tries to enqueue records, if this queue is full, it will
         // lead to deadlock.
         if (queue != null) {
-            queue.poll();
+            try {
+                queue.poll();
+            } catch (ConnectException e) {
+                // A failed producer can report the same error again while we drain the queue.
+                LOG.debug("Producer failure while draining the queue on close", e);
+            }
         }
         if (connection != null) {
             connection.close();
