@@ -118,7 +118,9 @@ class StatefulTaskContextITCase extends MySqlSourceTestBase {
                     unblockProducer(queue, closeFuture);
                 }
             }
-            assertThat(closeFuture.isDone()).isTrue();
+            assertThat(reader.getExecutorService().awaitTermination(10L, TimeUnit.SECONDS))
+                    .isTrue();
+            assertThat(reader.getExecutorService().isTerminated()).isTrue();
         } finally {
             closeExecutor.shutdownNow();
         }

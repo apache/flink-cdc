@@ -18,13 +18,16 @@
 
 package org.apache.flink.cdc.connectors.mysql.debezium.task.context;
 
+import org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.EventDispatcherImpl;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.mysql.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
+import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.pipeline.DataChangeEvent;
+import io.debezium.relational.TableId;
 import io.debezium.util.LoggingContext;
 import org.junit.jupiter.api.Test;
 
@@ -36,7 +39,9 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class StatefulTaskContextTest {
@@ -105,5 +110,45 @@ class StatefulTaskContextTest {
             closer.shutdownNow();
         }
         assertThat(producer.isAlive()).isFalse();
+    }
+
+    @Test
+    void testClosePropagatesDisconnectFailureAndCleansUpResources() throws Exception {
+        ChangeEventQueue<DataChangeEvent> queue =
+                new ChangeEventQueue.Builder<DataChangeEvent>()
+                        .pollInterval(Duration.ofMillis(10))
+                        .maxQueueSize(4)
+                        .maxBatchSize(1)
+                        .loggingContextSupplier(
+                                () -> LoggingContext.forConnector("mysql", "test", "test"))
+                        .build();
+        BinaryLogClient binaryLogClient =
+                new BinaryLogClient("localhost", 3306, "user", "password") {
+                    @Override
+                    public void disconnect() throws IOException {
+                        throw new IOException("disconnect failed");
+                    }
+                };
+
+        MySqlSourceConfig sourceConfig = mock(MySqlSourceConfig.class);
+        when(sourceConfig.getMySqlConnectorConfig()).thenReturn(mock(MySqlConnectorConfig.class));
+        MySqlConnection connection = mock(MySqlConnection.class);
+        MySqlDatabaseSchema databaseSchema = mock(MySqlDatabaseSchema.class);
+        EventDispatcherImpl<TableId> dispatcher = mock(EventDispatcherImpl.class);
+        StatefulTaskContext taskContext =
+                new StatefulTaskContext(
+                        sourceConfig,
+                        binaryLogClient,
+                        connection,
+                        queue,
+                        databaseSchema,
+                        dispatcher);
+
+        assertThatThrownBy(taskContext::close)
+                .isInstanceOf(IOException.class)
+                .hasMessage("disconnect failed");
+        verify(connection).close();
+        verify(databaseSchema).close();
+        verify(dispatcher).close();
     }
 }

@@ -64,7 +64,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
 import static org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset.BINLOG_FILENAME_OFFSET_KEY;
@@ -80,9 +79,7 @@ public class StatefulTaskContext implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(StatefulTaskContext.class);
     private static final int DEFAULT_BINLOG_QUEUE_SIZE_IN_SNAPSHOT_SCAN = 1024;
-    private static final long CLOSE_DISCONNECT_TIMEOUT_MS = 30_000L;
     private static final long QUEUE_DRAINER_JOIN_TIMEOUT_MS = 5_000L;
-    private static final long DISCONNECT_THREAD_INTERRUPT_JOIN_TIMEOUT_MS = 1_000L;
     private static final long PRODUCER_FAILURE_BACKOFF_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
     private static final Clock clock = Clock.SYSTEM;
 
@@ -126,6 +123,19 @@ public class StatefulTaskContext implements AutoCloseable {
             ChangeEventQueue<DataChangeEvent> queue) {
         this(sourceConfig, binaryLogClient, connection);
         this.queue = queue;
+    }
+
+    @VisibleForTesting
+    StatefulTaskContext(
+            MySqlSourceConfig sourceConfig,
+            BinaryLogClient binaryLogClient,
+            MySqlConnection connection,
+            ChangeEventQueue<DataChangeEvent> queue,
+            MySqlDatabaseSchema databaseSchema,
+            EventDispatcherImpl<TableId> dispatcher) {
+        this(sourceConfig, binaryLogClient, connection, queue);
+        this.databaseSchema = databaseSchema;
+        this.dispatcher = dispatcher;
     }
 
     public void configure(MySqlSplit mySqlSplit) {
@@ -331,7 +341,9 @@ public class StatefulTaskContext implements AutoCloseable {
                     connection.close();
                 }
             } finally {
-                disconnectBinaryLogClient();
+                if (binaryLogClient != null) {
+                    binaryLogClient.disconnect();
+                }
             }
         } finally {
             try {
@@ -344,38 +356,6 @@ public class StatefulTaskContext implements AutoCloseable {
                     dispatcher.close();
                 }
             }
-        }
-    }
-
-    private void disconnectBinaryLogClient() throws Exception {
-        if (binaryLogClient == null) {
-            return;
-        }
-        AtomicReference<Exception> disconnectError = new AtomicReference<>();
-        Thread disconnectThread =
-                new Thread(
-                        () -> {
-                            try {
-                                binaryLogClient.disconnect();
-                            } catch (Exception e) {
-                                disconnectError.set(e);
-                            }
-                        },
-                        "mysql-cdc-close-disconnect");
-        disconnectThread.setDaemon(true);
-        disconnectThread.start();
-        disconnectThread.join(CLOSE_DISCONNECT_TIMEOUT_MS);
-        if (disconnectThread.isAlive()) {
-            disconnectThread.interrupt();
-            disconnectThread.join(DISCONNECT_THREAD_INTERRUPT_JOIN_TIMEOUT_MS);
-            LOG.warn(
-                    "Timed out waiting for binary log client to disconnect after {} ms{}",
-                    CLOSE_DISCONNECT_TIMEOUT_MS,
-                    disconnectThread.isAlive() ? ", abandoning the daemon disconnect thread" : "");
-        }
-        Exception error = disconnectError.get();
-        if (error != null) {
-            throw error;
         }
     }
 
