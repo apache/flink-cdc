@@ -159,8 +159,7 @@ public class DorisMetadataApplier implements MetadataApplier {
     }
 
     @VisibleForTesting
-    Map<String, FieldSchema> buildFields(
-            Schema schema, Tuple2<String, String> partitionInfo) {
+    Map<String, FieldSchema> buildFields(Schema schema, Tuple2<String, String> partitionInfo) {
         List<String> keys = buildKeys(schema);
         // Guaranteed the order of column
         Map<String, FieldSchema> fieldSchemaMap = new LinkedHashMap<>();
