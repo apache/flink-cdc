@@ -28,7 +28,7 @@ limitations under the License.
     <artifactId>flink-cdc-flink2-common</artifactId>
 
     <properties>
-        <flink.version>${flink.2.x.version}</flink.version>
+        <flink.version>${flink.2.2.version}</flink.version>
         <shaded.guava.version>${flink.2.x.shaded.guava.version}</shaded.guava.version>
     </properties>
 

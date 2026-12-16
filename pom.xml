@@ -69,13 +69,14 @@ limitations under the License.
         <flink.reuseForks>true</flink.reuseForks>
 
         <!-- dependencies versions -->
-        <flink.1.x.version>1.20.6</flink.1.x.version>
-        <flink.2.x.version>2.2.2</flink.2.x.version>
+        <flink.1.x.version>${flink.1.20.version}</flink.1.x.version>
+        <flink.2.x.version>${flink.2.2.version}</flink.2.x.version>
         <!-- Line-scoped Flink versions: each version thin module pins its Flink line
-             here so the generation baseline above can move to a newer minor (e.g.
-             flink.2.x.version -> 2.3) without dragging the older line's thin module
-             along. Nothing else references these: flink-cdc-flink{1,2}-common track
-             the generation baseline, thin modules track their line. -->
+             here. The generation baselines above alias the generation's lowest
+             supported line, so a patch bump touches one place and moving a baseline
+             (e.g. adding a 2.3 line) is a deliberate one-line change. The common
+             modules pin the lowest line directly: their classes must keep running on
+             every supported line of the generation. -->
         <flink.1.20.version>1.20.6</flink.1.20.version>
         <flink.2.2.version>2.2.2</flink.2.2.version>
         <flink.version>${flink.1.x.version}</flink.version>
