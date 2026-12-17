@@ -29,6 +29,7 @@ import io.debezium.connector.postgresql.PostgresSchema;
 import io.debezium.connector.postgresql.PostgresTopicSelector;
 import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
+import io.debezium.connector.postgresql.connection.ServerInfo.ReplicaIdentity;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.Table;
 import io.debezium.schema.TopicSelector;
@@ -40,8 +41,11 @@ import javax.annotation.Nullable;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -141,7 +145,7 @@ public class PostgresSchemaUtils {
     }
 
     public static String quote(String dbOrTableName) {
-        return "\"" + dbOrTableName + "\"";
+        return "\"" + dbOrTableName.replace("\"", "\"\"") + "\"";
     }
 
     public static Schema getTableSchema(
@@ -153,22 +157,41 @@ public class PostgresSchemaUtils {
             io.debezium.relational.TableId tableId,
             PostgresSourceConfig sourceConfig,
             PostgresConnection jdbc) {
+        Table tableSchema = newPostgresSchema(sourceConfig, jdbc).tableFor(tableId);
+        return toSchema(tableSchema, sourceConfig.getDbzConnectorConfig(), jdbc.getTypeRegistry());
+    }
+
+    /** Fetches the schemas of the given tables with a single schema refresh. */
+    public static Map<TableId, Schema> getTableSchemas(
+            List<TableId> tableIds, PostgresSourceConfig sourceConfig, PostgresConnection jdbc) {
+        PostgresSchema postgresSchema = newPostgresSchema(sourceConfig, jdbc);
+        Map<TableId, Schema> schemas = new HashMap<>();
+        for (TableId tableId : tableIds) {
+            Table tableSchema = postgresSchema.tableFor(toDbzTableId(tableId));
+            schemas.put(
+                    tableId,
+                    toSchema(
+                            tableSchema,
+                            sourceConfig.getDbzConnectorConfig(),
+                            jdbc.getTypeRegistry()));
+        }
+        return schemas;
+    }
+
+    private static PostgresSchema newPostgresSchema(
+            PostgresSourceConfig sourceConfig, PostgresConnection jdbc) {
         try {
-            // fetch table schemas
+            // refreshes the schemas of all captured tables
             TopicSelector<io.debezium.relational.TableId> topicSelector =
                     PostgresTopicSelector.create(sourceConfig.getDbzConnectorConfig());
             PostgresConnection.PostgresValueConverterBuilder valueConverterBuilder =
                     newPostgresValueConverterBuilder(sourceConfig.getDbzConnectorConfig());
-            PostgresSchema postgresSchema =
-                    PostgresObjectUtils.newSchema(
-                            jdbc,
-                            sourceConfig.getDbzConnectorConfig(),
-                            jdbc.getTypeRegistry(),
-                            topicSelector,
-                            valueConverterBuilder.build(jdbc.getTypeRegistry()));
-            Table tableSchema = postgresSchema.tableFor(tableId);
-            return toSchema(
-                    tableSchema, sourceConfig.getDbzConnectorConfig(), jdbc.getTypeRegistry());
+            return PostgresObjectUtils.newSchema(
+                    jdbc,
+                    sourceConfig.getDbzConnectorConfig(),
+                    jdbc.getTypeRegistry(),
+                    topicSelector,
+                    valueConverterBuilder.build(jdbc.getTypeRegistry()));
         } catch (SQLException e) {
             throw new RuntimeException("Failed to initialize PostgresReplicationConnection", e);
         }
@@ -186,6 +209,69 @@ public class PostgresSchemaUtils {
                 .primaryKey(table.primaryKeyColumnNames())
                 .comment(table.comment())
                 .build();
+    }
+
+    public static String replicaIdentityHint(io.debezium.relational.TableId tableId) {
+        String qualifiedTable =
+                quote(tableId.schema() == null ? "public" : tableId.schema())
+                        + "."
+                        + quote(tableId.table());
+        return "Please check the replica identity and, if complete old values are needed, run ALTER TABLE "
+                + qualifiedTable
+                + " REPLICA IDENTITY FULL; "
+                + "Alternatively, use changelog-mode='upsert' if the table has a primary key and the downstream pipeline supports upsert semantics.";
+    }
+
+    /**
+     * Returns the columns whose old values a DELETE event carries under the given replica identity,
+     * and fails when an identity index does not cover the primary key. Debezium detects a primary
+     * key change by comparing the old and new key, so the old key must be part of the replica
+     * identity.
+     */
+    public static Set<String> deleteBeforeColumns(
+            io.debezium.relational.TableId tableId,
+            ReplicaIdentity identity,
+            List<String> primaryKeys,
+            List<String> columns,
+            Set<String> identityIndexColumns) {
+        Set<String> beforeColumns = new HashSet<>();
+        if (identity == ReplicaIdentity.FULL) {
+            beforeColumns.addAll(columns);
+        } else if (identity == ReplicaIdentity.DEFAULT) {
+            beforeColumns.addAll(primaryKeys);
+        } else if (identity == ReplicaIdentity.INDEX) {
+            if (!identityIndexColumns.containsAll(primaryKeys)) {
+                throw new IllegalStateException(
+                        String.format(
+                                "PostgreSQL table '%s' uses a replica identity index on %s that does not cover all primary key columns %s. changelog-mode='upsert' cannot detect primary key changes of this table. Use REPLICA IDENTITY DEFAULT or FULL, or a replica identity index that covers the primary key.",
+                                tableId, identityIndexColumns, primaryKeys));
+            }
+            beforeColumns.addAll(identityIndexColumns);
+        }
+        return beforeColumns;
+    }
+
+    public static Set<String> replicaIdentityColumns(
+            PostgresConnection jdbc, io.debezium.relational.TableId tableId) throws SQLException {
+        Set<String> columns = new HashSet<>();
+        jdbc.prepareQuery(
+                "SELECT a.attname FROM pg_catalog.pg_index i "
+                        + "JOIN pg_catalog.pg_class c ON c.oid = i.indrelid "
+                        + "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                        + "CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position) "
+                        + "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum "
+                        + "WHERE i.indisreplident AND n.nspname = ? AND c.relname = ? "
+                        + "AND k.position <= COALESCE((to_jsonb(i)->>'indnkeyatts')::integer, i.indnatts)",
+                statement -> {
+                    statement.setString(1, tableId.schema() == null ? "public" : tableId.schema());
+                    statement.setString(2, tableId.table());
+                },
+                result -> {
+                    while (result.next()) {
+                        columns.add(result.getString(1));
+                    }
+                });
+        return columns;
     }
 
     public static Column toColumn(

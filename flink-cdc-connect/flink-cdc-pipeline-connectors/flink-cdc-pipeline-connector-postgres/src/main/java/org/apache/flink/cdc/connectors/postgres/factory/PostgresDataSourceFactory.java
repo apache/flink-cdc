@@ -24,6 +24,7 @@ import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.factories.DataSourceFactory;
 import org.apache.flink.cdc.common.factories.Factory;
 import org.apache.flink.cdc.common.factories.FactoryHelper;
+import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.common.schema.Selectors;
 import org.apache.flink.cdc.common.source.DataSource;
 import org.apache.flink.cdc.common.utils.StringUtils;
@@ -31,12 +32,15 @@ import org.apache.flink.cdc.connectors.base.options.SourceOptions;
 import org.apache.flink.cdc.connectors.base.options.StartupOptions;
 import org.apache.flink.cdc.connectors.postgres.source.PostgresDataSource;
 import org.apache.flink.cdc.connectors.postgres.source.PostgresSourceBuilder;
+import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConfig;
 import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConfigFactory;
 import org.apache.flink.cdc.connectors.postgres.table.PostgreSQLReadableMetadata;
 import org.apache.flink.cdc.connectors.postgres.utils.PostgresSchemaUtils;
+import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.data.RowData;
 
+import io.debezium.connector.postgresql.connection.PostgresConnection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,6 +58,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.flink.cdc.connectors.base.utils.ObjectUtils.doubleCompare;
+import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.CHANGELOG_MODE;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.CHUNK_KEY_EVEN_DISTRIBUTION_FACTOR_LOWER_BOUND;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.CHUNK_KEY_EVEN_DISTRIBUTION_FACTOR_UPPER_BOUND;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.CHUNK_META_GROUP_SIZE;
@@ -66,6 +71,7 @@ import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSource
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.METADATA_LIST;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.PASSWORD;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.PG_PORT;
+import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.SCAN_DELETE_NON_KEY_NULL_AS_DEFAULT_ENABLED;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.SCAN_INCREMENTAL_CLOSE_IDLE_READER_ENABLED;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.SCAN_INCREMENTAL_SNAPSHOT_BACKFILL_SKIP;
 import static org.apache.flink.cdc.connectors.postgres.source.PostgresDataSourceOptions.SCAN_INCREMENTAL_SNAPSHOT_CHUNK_KEY_COLUMN;
@@ -104,6 +110,12 @@ public class PostgresDataSourceFactory implements DataSourceFactory {
                 .validateExcept(PROPERTIES_PREFIX, DEBEZIUM_OPTIONS_PREFIX);
 
         final Configuration config = context.getFactoryConfiguration();
+        DebeziumChangelogMode changelogMode = config.get(CHANGELOG_MODE);
+        boolean deleteNonKeyNullAsDefault = config.get(SCAN_DELETE_NON_KEY_NULL_AS_DEFAULT_ENABLED);
+        if (deleteNonKeyNullAsDefault && changelogMode != DebeziumChangelogMode.UPSERT) {
+            throw new IllegalArgumentException(
+                    "scan.delete.non-key-null-as-default.enabled=true requires changelog-mode='upsert'.");
+        }
         String hostname = config.get(HOSTNAME);
         int port = config.get(PG_PORT);
         String pluginName = config.get(DECODING_PLUGIN_NAME);
@@ -209,8 +221,43 @@ public class PostgresDataSourceFactory implements DataSourceFactory {
         String metadataList = config.get(METADATA_LIST);
         List<PostgreSQLReadableMetadata> readableMetadataList = listReadableMetadata(metadataList);
 
-        // Create a custom PostgresDataSource that passes the includeDatabaseInTableId flag
-        return new PostgresDataSource(configFactory, readableMetadataList);
+        if (changelogMode == DebeziumChangelogMode.UPSERT) {
+            Set<String> capturedTableSet = new HashSet<>(capturedTables);
+            List<TableId> capturedTableIds =
+                    tableIds.stream()
+                            .filter(tableId -> capturedTableSet.contains(tableId.toString()))
+                            .collect(Collectors.toList());
+            validateUpsertModePrimaryKeys(configFactory.create(0), capturedTableIds);
+        }
+
+        return new PostgresDataSource(
+                configFactory, readableMetadataList, changelogMode, deleteNonKeyNullAsDefault);
+    }
+
+    /**
+     * Validates that all captured tables have a primary key, which upsert changelog mode relies on
+     * to describe idempotent updates on a key. Mirrors the validation the SQL connector performs in
+     * PostgreSQLTableFactory.
+     */
+    private static void validateUpsertModePrimaryKeys(
+            PostgresSourceConfig sourceConfig, List<TableId> capturedTableIds) {
+        List<String> tablesWithoutPrimaryKey = new ArrayList<>();
+        try (PostgresConnection jdbc =
+                PostgresSchemaUtils.getPostgresDialect(sourceConfig).openJdbcConnection()) {
+            Map<TableId, Schema> schemas =
+                    PostgresSchemaUtils.getTableSchemas(capturedTableIds, sourceConfig, jdbc);
+            for (TableId tableId : capturedTableIds) {
+                if (schemas.get(tableId).primaryKeys().isEmpty()) {
+                    tablesWithoutPrimaryKey.add(tableId.toString());
+                }
+            }
+        }
+        if (!tablesWithoutPrimaryKey.isEmpty()) {
+            throw new ValidationException(
+                    String.format(
+                            "Primary key must be present when '%s' is 'upsert', but these tables have no primary key: %s.",
+                            CHANGELOG_MODE.key(), tablesWithoutPrimaryKey));
+        }
     }
 
     private List<PostgreSQLReadableMetadata> listReadableMetadata(String metadataList) {
@@ -251,6 +298,8 @@ public class PostgresDataSourceFactory implements DataSourceFactory {
     @Override
     public Set<ConfigOption<?>> optionalOptions() {
         Set<ConfigOption<?>> options = new HashSet<>();
+        options.add(CHANGELOG_MODE);
+        options.add(SCAN_DELETE_NON_KEY_NULL_AS_DEFAULT_ENABLED);
         options.add(PG_PORT);
         options.add(TABLES_EXCLUDE);
         options.add(DECODING_PLUGIN_NAME);
