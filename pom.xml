@@ -33,6 +33,7 @@ limitations under the License.
     <packaging>pom</packaging>
 
     <modules>
+        <module>flink-cdc-shaded</module>
         <module>flink-cdc-compat</module>
         <module>flink-cdc-cli</module>
         <module>flink-cdc-common</module>
@@ -84,9 +85,7 @@ limitations under the License.
              root pom flink1/flink2 profiles. -->
         <flink.compat.artifactId>flink-cdc-flink1-common</flink.compat.artifactId>
         <flink.major.version>1.20</flink.major.version>
-        <flink.1.x.shaded.guava.version>31.1-jre-17.0</flink.1.x.shaded.guava.version>
-        <flink.2.x.shaded.guava.version>33.4.0-jre-20.0</flink.2.x.shaded.guava.version>
-        <shaded.guava.version>${flink.1.x.shaded.guava.version}</shaded.guava.version>
+        <guava.version>33.8.0-jre</guava.version>
         <flink.shaded.version>17.0</flink.shaded.version>
         <debezium.version>1.9.8.Final</debezium.version>
         <tikv.version>3.2.0</tikv.version>
@@ -133,6 +132,12 @@ limitations under the License.
 
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>org.apache.flink</groupId>
+                <artifactId>flink-cdc-shaded</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+
             <dependency>
                 <groupId>com.fasterxml.jackson</groupId>
                 <artifactId>jackson-bom</artifactId>
@@ -307,12 +312,6 @@ limitations under the License.
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
             <version>${slf4j.version}</version>
-        </dependency>
-
-        <dependency>
-            <groupId>org.apache.flink</groupId>
-            <artifactId>flink-shaded-guava</artifactId>
-            <version>${shaded.guava.version}</version>
         </dependency>
 
         <dependency>
@@ -885,38 +884,11 @@ limitations under the License.
                     <plugins>
                         <plugin>
                             <groupId>org.apache.maven.plugins</groupId>
-                            <artifactId>maven-dependency-plugin</artifactId>
-                            <executions>
-                                <execution>
-                                    <id>copy-flink2-guava</id>
-                                    <phase>process-test-resources</phase>
-                                    <goals>
-                                        <goal>copy</goal>
-                                    </goals>
-                                    <configuration>
-                                        <artifactItems>
-                                            <artifactItem>
-                                                <groupId>org.apache.flink</groupId>
-                                                <artifactId>flink-shaded-guava</artifactId>
-                                                <version>${flink.2.x.shaded.guava.version}</version>
-                                                <destFileName>flink-shaded-guava.jar</destFileName>
-                                                <outputDirectory>${project.build.directory}/flink2-extra-libs</outputDirectory>
-                                            </artifactItem>
-                                        </artifactItems>
-                                    </configuration>
-                                </execution>
-                            </executions>
-                        </plugin>
-                        <plugin>
-                            <groupId>org.apache.maven.plugins</groupId>
                             <artifactId>maven-surefire-plugin</artifactId>
                             <configuration>
                                 <systemPropertyVariables>
                                     <flink.profile>flink2</flink.profile>
                                 </systemPropertyVariables>
-                                <additionalClasspathElements>
-                                    <additionalClasspathElement>${project.build.directory}/flink2-extra-libs/flink-shaded-guava.jar</additionalClasspathElement>
-                                </additionalClasspathElements>
                             </configuration>
                         </plugin>
                     </plugins>

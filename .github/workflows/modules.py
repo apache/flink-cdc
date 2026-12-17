@@ -13,6 +13,7 @@ MODULES_CORE = [
     "flink-cdc-common",
     "flink-cdc-composer",
     "flink-cdc-runtime",
+    "flink-cdc-shaded",
     "flink-cdc-pipeline-model/flink-cdc-pipeline-model-openai-compatible",
     "flink-cdc-e2e-tests/flink-cdc-e2e-utils",
     "flink-cdc-python",

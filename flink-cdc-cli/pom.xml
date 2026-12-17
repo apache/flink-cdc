@@ -35,6 +35,10 @@ limitations under the License.
     <dependencies>
         <dependency>
             <groupId>org.apache.flink</groupId>
+            <artifactId>flink-cdc-shaded</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
             <artifactId>flink-cdc-common</artifactId>
             <version>${project.version}</version>
         </dependency>
@@ -90,26 +94,5 @@ limitations under the License.
         </dependency>
 
     </dependencies>
-
-    <profiles>
-        <!-- Only activates the root pom's flink2 test classpath machinery for this
-             module (copy-flink2-guava and the surefire additional classpath elements
-             come from the root pom's pluginManagement). -->
-        <profile>
-            <id>flink2</id>
-            <build>
-                <plugins>
-                    <plugin>
-                        <groupId>org.apache.maven.plugins</groupId>
-                        <artifactId>maven-dependency-plugin</artifactId>
-                    </plugin>
-                    <plugin>
-                        <groupId>org.apache.maven.plugins</groupId>
-                        <artifactId>maven-surefire-plugin</artifactId>
-                    </plugin>
-                </plugins>
-            </build>
-        </profile>
-    </profiles>
 
 </project>
