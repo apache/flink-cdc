@@ -67,17 +67,20 @@ See bundled license files for details.
 - Debezium
 - Dropwizard Metrics
 - Elasticsearch Java clients
+- Error Prone annotations
 - Esri Geometry API for Java
 - FlatBuffers
 - gRPC
 - Gson
-- Guava
+- Guava and failureaccess
 - HikariCP
+- J2ObjC annotations
 - Jackson
 - JCommander
 - Javalin
 - Javassist
 - Joda-Time
+- JSpecify annotations
 - JSqlParser
 - Kotlin standard library and reflection
 - LMAX Disruptor
