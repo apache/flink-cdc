@@ -61,6 +61,8 @@ import org.apache.kafka.connect.source.SourceRecord;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.sql.Connection;
+import java.sql.Statement;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -260,6 +262,35 @@ public class OracleSourceReaderTest extends OracleSourceTestBase {
                     }
                 },
                 dialect);
+    }
+
+    @Test
+    public void testDiscoverTableLocatedInSystemTablespace() throws Exception {
+        createAndInitialize("customer.sql");
+        String tableName = "CUSTOMERS_IN_SYSTEM_TABLESPACE";
+        try (Connection connection = getJdbcConnectionAsDBA();
+                Statement statement = connection.createStatement()) {
+            // Tables located in the SYSTEM tablespace must be discovered as well, otherwise a
+            // pure-stream startup finds no table and fails with a missing schema history.
+            statement.execute(
+                    String.format("ALTER USER %s QUOTA UNLIMITED ON SYSTEM", ORACLE_SCHEMA));
+            statement.execute(
+                    String.format(
+                            "CREATE TABLE %s.%s (ID NUMBER(38) NOT NULL, NAME VARCHAR2(255), PRIMARY KEY (ID)) TABLESPACE SYSTEM",
+                            ORACLE_SCHEMA, tableName));
+        }
+        try {
+            OracleSourceConfig sourceConfig = getConfig(new String[] {tableName});
+            Map<TableId, TableChange> tableSchemas =
+                    new OracleDialect().discoverDataCollectionSchemas(sourceConfig);
+            Assertions.assertThat(tableSchemas)
+                    .containsKey(new TableId(ORACLE_DATABASE, ORACLE_SCHEMA, tableName));
+        } finally {
+            try (Connection connection = getJdbcConnectionAsDBA();
+                    Statement statement = connection.createStatement()) {
+                statement.execute(String.format("DROP TABLE %s.%s", ORACLE_SCHEMA, tableName));
+            }
+        }
     }
 
     private OracleSourceConfig getConfig(String[] captureTables) {
