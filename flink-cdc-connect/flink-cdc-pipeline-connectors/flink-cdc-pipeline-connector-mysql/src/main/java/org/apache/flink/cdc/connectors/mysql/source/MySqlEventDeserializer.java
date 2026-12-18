@@ -18,6 +18,7 @@
 package org.apache.flink.cdc.connectors.mysql.source;
 
 import org.apache.flink.cdc.common.annotation.Internal;
+import org.apache.flink.cdc.common.data.GenericArrayData;
 import org.apache.flink.cdc.common.data.binary.BinaryStringData;
 import org.apache.flink.cdc.common.event.SchemaChangeEvent;
 import org.apache.flink.cdc.common.event.TableId;
@@ -30,6 +31,7 @@ import org.apache.flink.table.data.TimestampData;
 import com.esri.core.geometry.ogc.OGCGeometry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.debezium.data.EnumSet;
 import io.debezium.data.Envelope;
 import io.debezium.data.geometry.Geometry;
 import io.debezium.data.geometry.Point;
@@ -169,6 +171,24 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
                     }
                 }));
         return metadataMap;
+    }
+
+    @Override
+    protected Object convertToArray(Object dbzObj, Schema schema) throws Exception {
+        if (EnumSet.LOGICAL_NAME.equals(schema.name()) && dbzObj instanceof String) {
+            // Debezium represents a MySQL SET value as a comma separated string like "a,b,c".
+            String value = (String) dbzObj;
+            if (value.isEmpty()) {
+                return new GenericArrayData(new Object[0]);
+            }
+            String[] elements = value.split(",");
+            Object[] array = new Object[elements.length];
+            for (int i = 0; i < elements.length; i++) {
+                array[i] = BinaryStringData.fromString(elements[i]);
+            }
+            return new GenericArrayData(array);
+        }
+        return super.convertToArray(dbzObj, schema);
     }
 
     @Override
