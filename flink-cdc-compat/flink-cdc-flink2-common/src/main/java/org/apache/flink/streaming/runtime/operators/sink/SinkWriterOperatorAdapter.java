@@ -25,16 +25,26 @@ import org.apache.flink.streaming.api.connector.sink2.CommittableMessage;
 import org.apache.flink.streaming.api.graph.StreamConfig;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
 import org.apache.flink.streaming.api.operators.Output;
+import org.apache.flink.streaming.api.operators.StreamOperatorParameters;
 import org.apache.flink.streaming.runtime.tasks.ProcessingTimeService;
 import org.apache.flink.streaming.runtime.tasks.StreamTask;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 
 /**
- * Compatibility adapter for the Flink 2.x line: gives flink-cdc main code explicit access to the
- * package-private {@code SinkWriterOperator} without reflection. This class must stay in the same
- * package as {@code SinkWriterOperator}; each Flink generation carries its own copy in its common
- * module, compiled against that generation.
+ * Compatibility adapter for the Flink 2.x line: gives flink-cdc main code access to the
+ * package-private {@code SinkWriterOperator}, keeping the reflection inside the compatibility
+ * layer. This class must stay in the same package as {@code SinkWriterOperator} so the type is
+ * visible at compile time; each Flink generation carries its own copy in its common module,
+ * compiled against that generation.
+ *
+ * <p>The package-private surface is accessed reflectively on purpose: in a cluster this adapter is
+ * loaded by the user-code classloader while {@code SinkWriterOperator} comes from Flink's system
+ * classloader, so the two classes live in different runtime packages and direct bytecode access
+ * would fail with an {@code IllegalAccessError}. Reflective {@code setAccessible} bridges the
+ * classloader boundary; flink-cdc main code itself holds no reflection.
  */
 @Internal
 public class SinkWriterOperatorAdapter {
@@ -46,20 +56,31 @@ public class SinkWriterOperatorAdapter {
      * StreamOperatorParameters} argument may be null, matching the legacy reflective fallback path
      * this adapter replaces.
      */
+    @SuppressWarnings("unchecked")
     public static <InputT, CommT>
             AbstractStreamOperator<CommittableMessage<CommT>> createWriterOperator(
                     Sink<InputT> sink,
                     ProcessingTimeService processingTimeService,
                     MailboxExecutor mailboxExecutor) {
-        return new SinkWriterOperator<>(null, sink, processingTimeService, mailboxExecutor);
+        try {
+            Constructor<?> constructor =
+                    SinkWriterOperator.class.getDeclaredConstructor(
+                            StreamOperatorParameters.class,
+                            Sink.class,
+                            ProcessingTimeService.class,
+                            MailboxExecutor.class);
+            constructor.setAccessible(true);
+            return (AbstractStreamOperator<CommittableMessage<CommT>>)
+                    constructor.newInstance(null, sink, processingTimeService, mailboxExecutor);
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException("Failed to create SinkWriterOperator", e);
+        }
     }
 
     /**
-     * Sets up the wrapped writer operator. On Flink 2.x {@code setup} is protected on {@code
-     * SinkWriterOperator}; being in the same package allows a direct call after the cast. The raw
-     * casts bridge the operator's own type parameter, which the adapter hides from callers.
+     * Sets up the wrapped writer operator. The raw casts bridge the operator's own type parameter,
+     * which the adapter hides from callers.
      */
-    @SuppressWarnings({"unchecked", "rawtypes"})
     public static void setupWriterOperator(
             AbstractStreamOperator<?> operator,
             StreamTask<?, ?> containingTask,
@@ -69,13 +90,21 @@ public class SinkWriterOperatorAdapter {
             throw new IllegalStateException(
                     "Expected a SinkWriterOperator but got: " + operator.getClass().getName());
         }
-        ((SinkWriterOperator) operator).setup(containingTask, config, output);
+        try {
+            Method setupMethod =
+                    AbstractStreamOperator.class.getDeclaredMethod(
+                            "setup", StreamTask.class, StreamConfig.class, Output.class);
+            setupMethod.setAccessible(true);
+            setupMethod.invoke(operator, containingTask, config, output);
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException("Failed to invoke setup on SinkWriterOperator", e);
+        }
     }
 
     /**
      * Returns the writer operator's inner {@link SinkWriter}. The field is private in {@code
-     * SinkWriterOperator} with no accessor, so one localized reflection read remains inside the
-     * compatibility layer; flink-cdc main code itself holds no reflection.
+     * SinkWriterOperator} with no accessor, so this remains a localized reflection read inside the
+     * compatibility layer.
      */
     public static <InputT> SinkWriter<InputT> getSinkWriter(AbstractStreamOperator<?> operator) {
         try {
