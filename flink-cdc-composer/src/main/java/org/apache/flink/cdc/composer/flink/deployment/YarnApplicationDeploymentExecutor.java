@@ -1,6 +1,6 @@
 /*
- * Licensed to the Apache Software Foundation (ASF) under one or more
- * contributor license agreements.  See the NOTICE file distributed with
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file distributed with
  * this work for additional information regarding copyright ownership.
  * The ASF licenses this file to You under the Apache License, Version 2.0
  * (the "License"); you may not use this file except in compliance with
@@ -48,6 +48,7 @@ import org.slf4j.LoggerFactory;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.security.CodeSource;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -133,12 +134,29 @@ public class YarnApplicationDeploymentExecutor implements PipelineDeploymentExec
     }
 
     /**
-     * Finds the Flink CDC dist jar under the given lib directory. The jar is matched by name prefix
-     * instead of a version pattern, because binaries released since 3.6.0 are built once per Flink
-     * minor version and carry an extra suffix, e.g. {@code flink-cdc-dist-3.6.0-1.20.jar}.
+     * Finds the Flink CDC dist jar under the given lib directory, matching the Flink line this
+     * flink-cdc build targets. The line is derived at runtime from the identity of the jar the
+     * executor itself is running from, so a build-time stamped value cannot go stale across the
+     * per-line releases: a jar that answers for itself is correct on every line by construction.
+     */
+    static String getFlinkCDCDistJar(Path flinkCDCLibPath) throws IOException {
+        return getFlinkCDCDistJar(flinkCDCLibPath, resolveRuntimeFlinkLine());
+    }
+
+    /**
+     * Finds the Flink CDC dist jar under the given lib directory for the given Flink line. A null
+     * line means the running jar carries no line information (unsuffixed development builds, or
+     * dist jars predating the per-line version-suffix releases, e.g. {@code
+     * flink-cdc-dist-3.5.0.jar}); the lookup then falls back to plain name matching, as before.
+     *
+     * <p>With a line present, jars whose version suffix names the line ({@code
+     * flink-cdc-dist-<revision>-<line>.jar}, the shape released since 3.6.0) are matched exactly,
+     * so a lib directory holding dist jars of several Flink lines resolves to the right one, and a
+     * lib holding only dist jars of other Flink lines fails loudly instead of silently picking the
+     * wrong jar.
      */
     @VisibleForTesting
-    static String getFlinkCDCDistJar(Path flinkCDCLibPath) throws IOException {
+    static String getFlinkCDCDistJar(Path flinkCDCLibPath, String flinkLine) throws IOException {
         if (!flinkCDCLibPath.getFileSystem().exists(flinkCDCLibPath)
                 || !flinkCDCLibPath.getFileSystem().getFileStatus(flinkCDCLibPath).isDir()) {
             throw new RuntimeException(
@@ -147,7 +165,7 @@ public class YarnApplicationDeploymentExecutor implements PipelineDeploymentExec
         }
 
         FileStatus[] fileStatuses = flinkCDCLibPath.getFileSystem().listStatus(flinkCDCLibPath);
-        Optional<Path> distJars =
+        List<Path> distJars =
                 Arrays.stream(fileStatuses)
                         .filter(status -> !status.isDir())
                         .map(FileStatus::getPath)
@@ -155,14 +173,127 @@ public class YarnApplicationDeploymentExecutor implements PipelineDeploymentExec
                                 path ->
                                         path.getName().startsWith(FLINK_CDC_DIST_JAR_PREFIX)
                                                 && path.getName().endsWith(JAR_SUFFIX))
-                        .findFirst();
+                        .collect(Collectors.toList());
+        if (flinkLine == null) {
+            return legacyLookup(flinkCDCLibPath, distJars);
+        }
+        List<Path> matchingLine =
+                distJars.stream()
+                        .filter(
+                                path ->
+                                        lineSuffixOf(path.getName())
+                                                .map(flinkLine::equals)
+                                                .orElse(false))
+                        .collect(Collectors.toList());
+        if (matchingLine.size() > 1) {
+            throw new RuntimeException(
+                    "Multiple Flink CDC dist jars for Flink "
+                            + flinkLine
+                            + " found in path: "
+                            + flinkCDCLibPath
+                            + ", found: "
+                            + jarNames(matchingLine));
+        }
+        if (matchingLine.size() == 1) {
+            return qualified(matchingLine.get(0));
+        }
+        List<Path> otherLineJars =
+                distJars.stream()
+                        .filter(path -> lineSuffixOf(path.getName()).isPresent())
+                        .collect(Collectors.toList());
+        if (!otherLineJars.isEmpty()) {
+            throw new RuntimeException(
+                    "Flink CDC dist jars found in path "
+                            + flinkCDCLibPath
+                            + " are built for other Flink lines, found: "
+                            + jarNames(otherLineJars)
+                            + ", but this flink-cdc build targets Flink "
+                            + flinkLine);
+        }
+        return legacyLookup(flinkCDCLibPath, distJars);
+    }
 
-        if (distJars.isPresent()) {
-            Path path = distJars.get().makeQualified(distJars.get().getFileSystem());
-            return path.toString();
-        } else {
-            throw new FileNotFoundException(
-                    "Failed to fetch Flink CDC dist jar from path: " + flinkCDCLibPath);
+    private static String legacyLookup(Path flinkCDCLibPath, List<Path> distJars)
+            throws IOException {
+        Optional<Path> legacyJar = distJars.stream().findFirst();
+        if (legacyJar.isPresent()) {
+            return qualified(legacyJar.get());
+        }
+        throw new FileNotFoundException(
+                "Failed to fetch Flink CDC dist jar from path: " + flinkCDCLibPath);
+    }
+
+    private static String qualified(Path path) throws IOException {
+        return path.makeQualified(path.getFileSystem()).toString();
+    }
+
+    private static String jarNames(List<Path> paths) {
+        return paths.stream().map(Path::getName).collect(Collectors.joining(", "));
+    }
+
+    /**
+     * Resolves the Flink line this build targets, derived from the identity of the jar the executor
+     * itself is running from: the dist jar carries the line in its version suffix ({@code
+     * flink-cdc-dist-<revision>-<line>.jar}), so a dist jar can always answer for itself. Classpath
+     * shapes without a dist-jar identity (thin jars, class directories, third-party fat jars) carry
+     * no line information and fail loudly with an actionable message.
+     */
+    private static String resolveRuntimeFlinkLine() {
+        CodeSource codeSource =
+                YarnApplicationDeploymentExecutor.class.getProtectionDomain().getCodeSource();
+        Preconditions.checkNotNull(
+                codeSource, "Cannot determine the running jar: code source is unavailable");
+        String location = codeSource.getLocation().getPath();
+        int lastSlash = location.lastIndexOf('/');
+        String jarName = lastSlash >= 0 ? location.substring(lastSlash + 1) : location;
+        return parseFlinkLineFromJarName(jarName);
+    }
+
+    /**
+     * Extracts the Flink line from a dist jar file name. Understands the per-line version-suffix
+     * naming ({@code flink-cdc-dist-<revision>-<line>.jar}, e.g. {@code
+     * flink-cdc-dist-3.8.0-1.20.jar}); names carrying no line suffix (unsuffixed development builds
+     * like {@code flink-cdc-dist-3.8-SNAPSHOT.jar}, or pre-3.6.0 unsuffixed releases like {@code
+     * flink-cdc-dist-3.5.0.jar}) yield null and fall back to legacy name matching. Non-dist jar
+     * names fail loudly.
+     */
+    @VisibleForTesting
+    static String parseFlinkLineFromJarName(String jarName) {
+        String name = jarName;
+        if (name.endsWith(JAR_SUFFIX)) {
+            name = name.substring(0, name.length() - JAR_SUFFIX.length());
+        }
+        if (!name.startsWith(FLINK_CDC_DIST_JAR_PREFIX)) {
+            throw new RuntimeException(
+                    "Cannot determine the Flink line of the running flink-cdc build from jar name '"
+                            + jarName
+                            + "': Yarn application deployment requires the dist jar "
+                            + "(flink-cdc-dist-<revision>-<line>.jar) on the classpath");
+        }
+        String remainder = name.substring(FLINK_CDC_DIST_JAR_PREFIX.length());
+        if (!remainder.contains("-")) {
+            // A bare version segment, e.g. flink-cdc-dist-3.8-SNAPSHOT or flink-cdc-dist-3.5.0:
+            // no line information in the name.
+            return null;
+        }
+        String lastSegment = remainder.substring(remainder.lastIndexOf('-') + 1);
+        return lastSegment.matches("\\d+\\.\\d+\\w*") ? lastSegment : null;
+    }
+
+    /**
+     * Returns the line segment of a dist jar name, when the name ends in a line suffix (a single
+     * dash-separated token like {@code 1.20} or {@code 2.2}).
+     */
+    private static Optional<String> lineSuffixOf(String jarName) {
+        String line = parseFlinkLineQuietly(jarName);
+        return Optional.ofNullable(line);
+    }
+
+    private static String parseFlinkLineQuietly(String jarName) {
+        try {
+            return parseFlinkLineFromJarName(jarName);
+        } catch (RuntimeException ignored) {
+            return null;
         }
     }
 }
