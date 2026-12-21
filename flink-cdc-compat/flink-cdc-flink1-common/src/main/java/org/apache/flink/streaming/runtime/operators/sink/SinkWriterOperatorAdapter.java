@@ -35,18 +35,34 @@ import java.lang.reflect.Method;
 /**
  * Compatibility adapter for the Flink 1.20 line: gives flink-cdc main code access to the
  * package-private {@code SinkWriterOperator}, keeping the reflection inside the compatibility
- * layer. This class must stay in the same package as {@code SinkWriterOperator} so the type is
- * visible at compile time; each Flink generation carries its own copy in its common module,
- * compiled against that generation.
+ * layer. Each Flink generation carries its own copy in its common module, compiled against that
+ * generation.
  *
- * <p>The package-private surface is accessed reflectively on purpose: in a cluster this adapter is
- * loaded by the user-code classloader while {@code SinkWriterOperator} comes from Flink's system
- * classloader, so the two classes live in different runtime packages and direct bytecode access
- * would fail with an {@code IllegalAccessError}. Reflective {@code setAccessible} bridges the
- * classloader boundary; flink-cdc main code itself holds no reflection.
+ * <p>The {@code SinkWriterOperator} class object is resolved by name, and every member access goes
+ * through reflective {@code setAccessible}: in a cluster this adapter is loaded by the user-code
+ * classloader while {@code SinkWriterOperator} comes from Flink's system classloader, so the
+ * same-named package splits into two runtime packages, and any symbolic reference to the
+ * package-private type - a direct call, a cast, an {@code instanceof}, even a class literal - is
+ * access-checked and rejected with an {@code IllegalAccessError} across that boundary. Name-based
+ * resolution plus reflective {@code setAccessible} is the bridge; flink-cdc main code itself holds
+ * no reflection.
  */
 @Internal
 public class SinkWriterOperatorAdapter {
+
+    private static final Class<?> SINK_WRITER_OPERATOR_CLASS;
+
+    static {
+        try {
+            SINK_WRITER_OPERATOR_CLASS =
+                    Class.forName(
+                            "org.apache.flink.streaming.runtime.operators.sink.SinkWriterOperator",
+                            false,
+                            SinkWriterOperatorAdapter.class.getClassLoader());
+        } catch (ClassNotFoundException e) {
+            throw new RuntimeException("SinkWriterOperator not found on the classpath", e);
+        }
+    }
 
     private SinkWriterOperatorAdapter() {}
 
@@ -59,7 +75,7 @@ public class SinkWriterOperatorAdapter {
                     MailboxExecutor mailboxExecutor) {
         try {
             Constructor<?> constructor =
-                    SinkWriterOperator.class.getDeclaredConstructor(
+                    SINK_WRITER_OPERATOR_CLASS.getDeclaredConstructor(
                             Sink.class, ProcessingTimeService.class, MailboxExecutor.class);
             constructor.setAccessible(true);
             return (AbstractStreamOperator<CommittableMessage<CommT>>)
@@ -69,10 +85,7 @@ public class SinkWriterOperatorAdapter {
         }
     }
 
-    /**
-     * Sets up the wrapped writer operator. The raw casts bridge the operator's own type parameter,
-     * which the adapter hides from callers.
-     */
+    /** Sets up the wrapped writer operator. */
     public static void setupWriterOperator(
             AbstractStreamOperator<?> operator,
             StreamTask<?, ?> containingTask,
@@ -96,7 +109,7 @@ public class SinkWriterOperatorAdapter {
      */
     public static <InputT> SinkWriter<InputT> getSinkWriter(AbstractStreamOperator<?> operator) {
         try {
-            Field sinkWriterField = SinkWriterOperator.class.getDeclaredField("sinkWriter");
+            Field sinkWriterField = SINK_WRITER_OPERATOR_CLASS.getDeclaredField("sinkWriter");
             sinkWriterField.setAccessible(true);
             return (SinkWriter<InputT>) sinkWriterField.get(operator);
         } catch (IllegalAccessException | NoSuchFieldException e) {
