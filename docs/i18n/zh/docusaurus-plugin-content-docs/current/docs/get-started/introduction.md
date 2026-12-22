@@ -42,7 +42,7 @@ Flink CDC 深度集成并由 Apache Flink 驱动，提供以下核心功能：
 Flink CDC 有以下环境要求：
 
 * **JDK**：JDK 11 或更高版本（Flink CDC 从 3.6.0 版本开始基于 JDK 11 构建）
-* **Apache Flink**：Flink 1.20.x 或 Flink 2.2.x
+* **Apache Flink**：Flink 1.20.x、2.2.x、2.3.x 或 2.4.x
 
 :::info
 
