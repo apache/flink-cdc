@@ -20,9 +20,8 @@ package org.apache.flink.cdc.cli.utils;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.ConfigOptions;
 import org.apache.flink.cdc.common.configuration.Configuration;
+import org.apache.flink.cdc.shaded.guava33.com.google.common.io.Resources;
 import org.apache.flink.core.fs.Path;
-
-import org.apache.flink.shaded.curator5.com.google.common.io.Resources;
 
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;

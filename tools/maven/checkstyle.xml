@@ -223,8 +223,9 @@ This file is based on the checkstyle file of Apache Beam.
             <message key="import.illegal" value="{0}; Use flink-shaded-netty instead."/>
         </module>
         <module name="IllegalImport">
-            <property name="illegalPkgs" value="com.google.common"/>
-            <message key="import.illegal" value="{0}; Use flink-shaded-guava instead."/>
+            <property name="regexp" value="true"/>
+            <property name="illegalClasses" value="^(com\.google\.common|org\.apache\.flink\.shaded\.guava\d+)\..+"/>
+            <message key="import.illegal" value="{0}; Use flink-cdc-shaded instead."/>
         </module>
         <module name="IllegalImport">
             <property name="regexp" value="true"/>
