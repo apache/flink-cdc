@@ -165,8 +165,8 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                 databaseName,
                 "products",
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
-                        "name | VARCHAR(765) | Yes | false | flink",
+                        "id | INT | No | true | null",
+                        "name | VARCHAR(765) | No | false | flink",
                         "description | VARCHAR(1536) | Yes | false | null",
                         "weight | FLOAT | Yes | false | null",
                         "enum_c | TEXT | Yes | false | red",
@@ -191,8 +191,8 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                 databaseName,
                 "customers",
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
-                        "name | VARCHAR(765) | Yes | false | flink",
+                        "id | INT | No | true | null",
+                        "name | VARCHAR(765) | No | false | flink",
                         "address | VARCHAR(3072) | Yes | false | null",
                         "phone_number | VARCHAR(1536) | Yes | false | null"));
         validateSinkResult(
@@ -259,8 +259,8 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                     databaseName,
                     "products",
                     Arrays.asList(
-                            "id | INT | Yes | true | null",
-                            "name | VARCHAR(765) | Yes | false | flink",
+                            "id | INT | No | true | null",
+                            "name | VARCHAR(765) | No | false | flink",
                             "description | VARCHAR(1536) | Yes | false | null",
                             "weight | FLOAT | Yes | false | null",
                             "enum_c | TEXT | Yes | false | red",
@@ -368,8 +368,8 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                 databaseName,
                 "products",
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
-                        "name | VARCHAR(765) | Yes | false | flink",
+                        "id | INT | No | true | null",
+                        "name | VARCHAR(765) | No | false | flink",
                         "description | VARCHAR(1536) | Yes | false | null",
                         "weight | FLOAT | Yes | false | null",
                         "enum_c | TEXT | Yes | false | red",
@@ -380,8 +380,8 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                 databaseName,
                 "customers",
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
-                        "name | VARCHAR(765) | Yes | false | flink",
+                        "id | INT | No | true | null",
+                        "name | VARCHAR(765) | No | false | flink",
                         "address | VARCHAR(3072) | Yes | false | null",
                         "phone_number | VARCHAR(1536) | Yes | false | null"));
 
@@ -458,7 +458,7 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                 databaseName,
                 "DATA_TYPES_TABLE",
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
+                        "id | INT | No | true | null",
                         "tiny_c | TINYINT | Yes | false | null",
                         "tiny_un_c | SMALLINT | Yes | false | null",
                         "tiny_un_z_c | SMALLINT | Yes | false | null",
@@ -616,7 +616,7 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                 databaseName,
                 "DATA_TYPES_TABLE",
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
+                        "id | INT | No | true | null",
                         "tiny_c | TINYINT | Yes | false | null",
                         "tiny_un_c | SMALLINT | Yes | false | null",
                         "tiny_un_z_c | SMALLINT | Yes | false | null",
@@ -721,8 +721,8 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                 databaseName,
                 "products",
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
-                        "name | VARCHAR(765) | Yes | false | flink",
+                        "id | INT | No | true | null",
+                        "name | VARCHAR(765) | No | false | flink",
                         "description | VARCHAR(1536) | Yes | false | null",
                         "weight | FLOAT | Yes | false | null",
                         "enum_c | TEXT | Yes | false | red",
@@ -748,8 +748,8 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                 databaseName,
                 "customers",
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
-                        "name | VARCHAR(765) | Yes | false | flink",
+                        "id | INT | No | true | null",
+                        "name | VARCHAR(765) | No | false | flink",
                         "address | VARCHAR(3072) | Yes | false | null",
                         "phone_number | VARCHAR(1536) | Yes | false | null"));
         validateSinkResult(
@@ -800,8 +800,8 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                     databaseName,
                     "products",
                     Arrays.asList(
-                            "id | INT | Yes | true | null",
-                            "name | VARCHAR(765) | Yes | false | flink",
+                            "id | INT | No | true | null",
+                            "name | VARCHAR(765) | No | false | flink",
                             "description | VARCHAR(1536) | Yes | false | null",
                             "weight | FLOAT | Yes | false | null",
                             "enum_c | TEXT | Yes | false | red",
@@ -834,8 +834,8 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                     databaseName,
                     "products",
                     Arrays.asList(
-                            "id | INT | Yes | true | null",
-                            "name | VARCHAR(765) | Yes | false | flink",
+                            "id | INT | No | true | null",
+                            "name | VARCHAR(765) | No | false | flink",
                             "description | VARCHAR(1536) | Yes | false | null",
                             "weight | FLOAT | Yes | false | null",
                             "enum_c | TEXT | Yes | false | red",
@@ -869,8 +869,8 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                     databaseName,
                     "products",
                     Arrays.asList(
-                            "id | INT | Yes | true | null",
-                            "name | VARCHAR(765) | Yes | false | flink",
+                            "id | INT | No | true | null",
+                            "name | VARCHAR(765) | No | false | flink",
                             "description | VARCHAR(1536) | Yes | false | null",
                             "weight | FLOAT | Yes | false | null",
                             "enum_c | TEXT | Yes | false | red",
@@ -905,8 +905,8 @@ class MySqlToDorisE2eITCase extends PipelineTestEnvironment {
                     databaseName,
                     "products",
                     Arrays.asList(
-                            "id | INT | Yes | true | null",
-                            "name | VARCHAR(765) | Yes | false | flink",
+                            "id | INT | No | true | null",
+                            "name | VARCHAR(765) | No | false | flink",
                             "description | VARCHAR(1536) | Yes | false | null",
                             "weight | FLOAT | Yes | false | null",
                             "enum_c | TEXT | Yes | false | red",

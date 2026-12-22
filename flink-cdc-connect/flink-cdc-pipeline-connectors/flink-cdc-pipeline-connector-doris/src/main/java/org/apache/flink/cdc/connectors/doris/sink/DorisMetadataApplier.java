@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.doris.sink;
 
+import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.cdc.common.configuration.Configuration;
 import org.apache.flink.cdc.common.event.AddColumnEvent;
@@ -135,7 +136,6 @@ public class DorisMetadataApplier implements MetadataApplier {
                     CollectionUtils.isEmpty(schema.primaryKeys())
                             ? DataModel.DUPLICATE
                             : DataModel.UNIQUE);
-            tableSchema.setFields(buildFields(schema));
             tableSchema.setKeys(buildKeys(schema));
             tableSchema.setDistributeKeys(buildDistributeKeys(schema));
             tableSchema.setTableComment(schema.comment());
@@ -147,6 +147,7 @@ public class DorisMetadataApplier implements MetadataApplier {
 
             Tuple2<String, String> partitionInfo =
                     DorisSchemaUtils.getPartitionInfo(config, schema, tableId);
+            tableSchema.setFields(buildFields(schema, partitionInfo));
             if (partitionInfo != null) {
                 LOG.info("Partition info of {} is: {}.", tableId.identifier(), partitionInfo);
                 tableSchema.setPartitionInfo(partitionInfo);
@@ -157,7 +158,9 @@ public class DorisMetadataApplier implements MetadataApplier {
         }
     }
 
-    private Map<String, FieldSchema> buildFields(Schema schema) {
+    @VisibleForTesting
+    Map<String, FieldSchema> buildFields(Schema schema, Tuple2<String, String> partitionInfo) {
+        List<String> keys = buildKeys(schema);
         // Guaranteed the order of column
         Map<String, FieldSchema> fieldSchemaMap = new LinkedHashMap<>();
         List<String> columnNameList = schema.getColumnNames();
@@ -174,6 +177,15 @@ public class DorisMetadataApplier implements MetadataApplier {
                 typeString =
                         DorisTypeMapper.toDorisType(
                                 DataTypeUtils.toFlinkDataType(column.getType()));
+            }
+            // DorisSchemaFactory adds NOT NULL itself for auto-partition columns.
+            if (!column.getType().isNullable()
+                    && (partitionInfo == null || !columnName.equals(partitionInfo.f0))) {
+                // The connector only converts keys whose type is exactly STRING.
+                if ("STRING".equals(typeString) && keys.contains(columnName)) {
+                    typeString = "VARCHAR(65533)";
+                }
+                typeString += " NOT NULL";
             }
             fieldSchemaMap.put(
                     column.getName(),
