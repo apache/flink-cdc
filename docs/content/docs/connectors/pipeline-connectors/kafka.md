@@ -176,6 +176,9 @@ Usage Notes
 ### Output Format
 For different built-in `value.format` options, the output format is different:
 #### debezium-json
+
+> Flink 2.2 and earlier format the `TIME(6)` value `00:00:00.300` as `"00:00:00"`, while Flink 2.3 and later format it as `"00:00:00.3"`.
+
 Refer to [Debezium docs](https://debezium.io/documentation/reference/1.9/connectors/mysql.html), debezium-json format will contain `before`,`after`,`op`,`source` elements, but `ts_ms` is not included in `source`.\
 An output example is:
 ```json

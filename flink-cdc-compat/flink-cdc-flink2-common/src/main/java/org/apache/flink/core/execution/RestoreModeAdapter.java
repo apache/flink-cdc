@@ -80,14 +80,11 @@ public final class RestoreModeAdapter {
 
     public static SavepointRestoreSettings createSavepointRestoreSettings(
             Configuration configuration) {
-        Optional<String> savepointPath = getSavepointPath(configuration);
-        if (savepointPath.isEmpty()) {
+        if (getSavepointPath(configuration).isEmpty()) {
             return SavepointRestoreSettings.none();
         }
-        return SavepointRestoreSettings.forPath(
-                savepointPath.get(),
-                getSavepointIgnoreUnclaimedState(configuration),
-                (RecoveryClaimMode) getRestoreMode(configuration));
+        // Flink 2.4 changed the boolean parameter of forPath to a nullable Boolean.
+        return SavepointRestoreSettings.fromConfiguration(configuration);
     }
 
     private static RecoveryClaimMode convert(RecoveryClaimMode recoveryClaimMode) {

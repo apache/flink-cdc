@@ -68,7 +68,7 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: "['2.2.2']"
+      flink-versions: "['2.2.2', '2.3.1', '2.4.0']"
       custom-maven-parameter: "-Pflink2"
       modules: "['core']"
   pipeline-ut:
@@ -82,7 +82,7 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: "['2.2.2']"
+      flink-versions: "['2.4.0']"
       custom-maven-parameter: "-Pflink2"
       modules: "['doris, elasticsearch, fluss, iceberg, kafka, maxcompute, mysql-pipeline, oceanbase-pipeline, paimon, postgres-pipeline, starrocks, oracle-pipeline']"
   source-ut:
@@ -96,7 +96,7 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: "['2.2.2']"
+      flink-versions: "['2.4.0']"
       custom-maven-parameter: "-Pflink2"
       modules: "['mysql-source', 'postgres-source, oceanbase-source, tidb, vitess', 'oracle, sqlserver', 'db2, mongodb']"
   pipeline_e2e:
@@ -112,7 +112,7 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: "['2.2.2']"
+      flink-versions: "['2.2.2', '2.3.1', '2.4.0']"
       custom-maven-parameter: "-Pflink2"
       modules: "['pipeline_e2e']"
       e2e-stages: "['stage1', 'stage2', 'stage3']"

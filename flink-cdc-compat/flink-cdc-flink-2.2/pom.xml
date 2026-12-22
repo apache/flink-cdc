@@ -28,15 +28,8 @@ limitations under the License.
     <artifactId>flink-cdc-flink-2.2</artifactId>
 
     <properties>
-        <!-- Pinned to the 2.2 line (flink.2.2.version in the root pom): the
-             generation baseline flink.2.x.version may move to a newer minor
-             (e.g. 2.3), this thin module stays on its own line. Intra-generation
-             minor differences live here. -->
         <flink.version>${flink.2.2.version}</flink.version>
-        <!-- Guava flavor of the 2.x generation, so the flink-shaded-guava
-             dependency inherited from the root pom resolves to the Guava 33
-             flavor on every profile instead of the 1.x default. -->
-        <shaded.guava.version>${flink.2.x.shaded.guava.version}</shaded.guava.version>
+        <shaded.guava.version>${flink.2.2.shaded.guava.version}</shaded.guava.version>
     </properties>
 
     <dependencies>

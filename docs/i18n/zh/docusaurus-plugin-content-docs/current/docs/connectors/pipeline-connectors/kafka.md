@@ -178,6 +178,9 @@ Pipeline 连接器配置项
 ### 输出格式
 对于不同的内置 `value.format` 选项，输出的格式也是不同的：
 #### debezium-json
+
+> 对于高精度时间类型 `TIME(6)`，Flink 2.2 及以下版本将 `00:00:00.300` 格式化为 `"00:00:00"`，Flink 2.3 及以上版本将其格式化为 `"00:00:00.3"`。
+
 参考 [Debezium docs](https://debezium.io/documentation/reference/1.9/connectors/mysql.html)，debezium-json 格式会包含 `before`,`after`,`op`,`source` 几个元素，但是 `ts_ms` 字段并不会包含在 `source` 元素中。\
 一个输出的示例是：
 ```json

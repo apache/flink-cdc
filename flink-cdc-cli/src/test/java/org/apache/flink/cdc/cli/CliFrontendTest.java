@@ -119,6 +119,18 @@ class CliFrontendTest {
     }
 
     @Test
+    void testSavepointPathWithoutRestoreOptions() throws Exception {
+        String path = flinkHome() + "/savepoints/savepoint-1";
+        CliExecutor executor =
+                createExecutor(pipelineDef(), "--flink-home", flinkHome(), "-s", path);
+
+        assertThat(executor.getFlinkConfig().get(SAVEPOINT_PATH)).isEqualTo(path);
+        assertThat(executor.getFlinkConfig().get(SAVEPOINT_IGNORE_UNCLAIMED_STATE)).isFalse();
+        assertThat(RestoreModeAdapter.getRestoreMode(executor.getFlinkConfig()).toString())
+                .isEqualTo("NO_CLAIM");
+    }
+
+    @Test
     void testFlinkConfigurationWithPriority() throws Exception {
         // 1. Command-line options have higher priority than pipeline definition options
         CliExecutor executorWithCliOverride =

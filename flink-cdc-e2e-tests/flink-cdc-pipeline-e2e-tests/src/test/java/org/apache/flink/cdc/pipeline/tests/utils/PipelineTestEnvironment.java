@@ -479,10 +479,11 @@ public abstract class PipelineTestEnvironment extends TestLogger {
     }
 
     protected String getFlinkDockerImageTag() {
-        if (System.getProperty("java.specification.version").equals("17")) {
-            return String.format("flink:%s-scala_2.12-java17", flinkVersion);
-        }
-        return String.format("flink:%s-scala_2.12-java11", flinkVersion);
+        String javaVersion =
+                "17".equals(System.getProperty("java.specification.version")) ? "17" : "11";
+        // Apache publishes new Flink releases before the Docker Official Image is updated.
+        String image = flinkVersion.startsWith("2.") ? "apache/flink" : "flink";
+        return String.format("%s:%s-scala_2.12-java%s", image, flinkVersion, javaVersion);
     }
 
     private ExecResult executeAndCheck(GenericContainer<?> container, String... command) {
