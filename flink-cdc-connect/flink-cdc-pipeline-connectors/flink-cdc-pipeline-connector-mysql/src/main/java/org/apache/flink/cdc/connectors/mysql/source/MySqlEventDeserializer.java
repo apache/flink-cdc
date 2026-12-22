@@ -19,6 +19,8 @@ package org.apache.flink.cdc.connectors.mysql.source;
 
 import org.apache.flink.cdc.common.annotation.Internal;
 import org.apache.flink.cdc.common.data.binary.BinaryStringData;
+import org.apache.flink.cdc.common.event.CreateTableEvent;
+import org.apache.flink.cdc.common.event.DropTableEvent;
 import org.apache.flink.cdc.common.event.SchemaChangeEvent;
 import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.connectors.mysql.source.parser.CustomMySqlAntlrDdlParser;
@@ -51,6 +53,7 @@ import java.util.Optional;
 import static io.debezium.connector.AbstractSourceInfo.DATABASE_NAME_KEY;
 import static io.debezium.connector.AbstractSourceInfo.TABLE_NAME_KEY;
 import static org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils.getHistoryRecord;
+import static org.apache.flink.cdc.connectors.mysql.utils.MySqlSchemaUtils.toDbzTableId;
 
 /** Event deserializer for {@link MySqlDataSource}. */
 @Internal
@@ -121,7 +124,18 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
                         historyRecord.document().getString(HistoryRecord.Fields.DDL_STATEMENTS);
                 customParser.setCurrentDatabase(databaseName);
                 customParser.parse(ddl, tables);
-                return customParser.getAndClearParsedEvents();
+                List<SchemaChangeEvent> changes = customParser.getAndClearParsedEvents();
+                // The emitter only needs its JDBC fallback if no CREATE was emitted before the
+                // first row.
+                for (SchemaChangeEvent change : changes) {
+                    if (change instanceof CreateTableEvent) {
+                        getCreateTableEventCache()
+                                .put(toDbzTableId(change.tableId()), (CreateTableEvent) change);
+                    } else if (change instanceof DropTableEvent) {
+                        getCreateTableEventCache().remove(toDbzTableId(change.tableId()));
+                    }
+                }
+                return changes;
             } catch (IOException e) {
                 throw new IllegalStateException("Failed to parse the schema change : " + record, e);
             }
