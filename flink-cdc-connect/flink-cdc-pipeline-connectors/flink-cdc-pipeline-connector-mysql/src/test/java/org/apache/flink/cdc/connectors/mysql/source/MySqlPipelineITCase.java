@@ -62,6 +62,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.lifecycle.Startables;
@@ -127,6 +128,80 @@ class MySqlPipelineITCase extends MySqlSourceTestBase {
         env.setParallelism(4);
         env.enableCheckpointing(2000);
         RestartStrategyUtils.configureNoRestartStrategy(env);
+    }
+
+    @ParameterizedTest(name = "createLike = {0}")
+    @ValueSource(booleans = {false, true})
+    @Timeout(120)
+    void testEmitCreateTableOnceBeforeFirstInsert(boolean createLike) throws Exception {
+        env.setParallelism(1);
+        inventoryDatabase.createAndInitialize();
+        String database = inventoryDatabase.getDatabaseName();
+        executeSql(inventoryDatabase, "CREATE TABLE orders_0 (id INT PRIMARY KEY)");
+        executeSql(inventoryDatabase, "INSERT INTO orders_0 VALUES (1)");
+
+        Map<String, String> options = new HashMap<>();
+        options.put(HOSTNAME.key(), MYSQL8_CONTAINER.getHost());
+        options.put(PORT.key(), String.valueOf(MYSQL8_CONTAINER.getDatabasePort()));
+        options.put(USERNAME.key(), TEST_USER);
+        options.put(PASSWORD.key(), TEST_PASSWORD);
+        options.put(SERVER_TIME_ZONE.key(), "UTC");
+        options.put(TABLES.key(), database + ".orders_[0-9]+");
+        options.put(SCAN_BINLOG_NEWLY_ADDED_TABLE_ENABLED.key(), "true");
+        Factory.Context context =
+                new FactoryHelper.DefaultContext(
+                        Configuration.fromMap(options), null, getClass().getClassLoader());
+        MySqlDataSource source =
+                (MySqlDataSource) new MySqlDataSourceFactory().createDataSource(context);
+        FlinkSourceProvider provider = (FlinkSourceProvider) source.getEventSourceProvider();
+        TableId existing = TableId.tableId(database, "orders_0");
+        TableId target = TableId.tableId(database, "orders_2");
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.INT().notNull())
+                        .primaryKey("id")
+                        .build();
+        BinaryRecordDataGenerator rows =
+                new BinaryRecordDataGenerator(new DataType[] {DataTypes.INT()});
+        try (CloseableIterator<Event> events =
+                env.fromSource(
+                                provider.getSource(),
+                                WatermarkStrategy.noWatermarks(),
+                                MySqlDataSourceFactory.IDENTIFIER,
+                                new EventTypeInfo())
+                        .executeAndCollect()) {
+            assertThat(events.next()).isEqualTo(new CreateTableEvent(existing, schema));
+            assertThat(events.next())
+                    .isEqualTo(
+                            DataChangeEvent.insertEvent(existing, rows.generate(new Object[] {1})));
+            // Wait for a binlog row before creating any new tables.
+            executeSql(inventoryDatabase, "INSERT INTO orders_0 VALUES (2)");
+            assertThat(events.next())
+                    .isEqualTo(
+                            DataChangeEvent.insertEvent(existing, rows.generate(new Object[] {2})));
+
+            if (createLike) {
+                // Both parsers see the template DDL before the LIKE statement.
+                executeSql(inventoryDatabase, "CREATE TABLE orders_1 (id INT PRIMARY KEY)");
+                assertThat(events.next())
+                        .isEqualTo(
+                                new CreateTableEvent(
+                                        TableId.tableId(database, "orders_1"), schema));
+            }
+            executeSql(
+                    inventoryDatabase,
+                    createLike
+                            ? "CREATE TABLE orders_2 LIKE orders_1"
+                            : "CREATE TABLE orders_2 (id INT PRIMARY KEY)");
+            assertThat(events.next()).isEqualTo(new CreateTableEvent(target, schema));
+
+            executeSql(inventoryDatabase, "INSERT INTO orders_2 VALUES (3)");
+            executeSql(inventoryDatabase, "INSERT INTO orders_0 VALUES (4)");
+            assertThat(fetchResults(events, 2))
+                    .containsExactly(
+                            DataChangeEvent.insertEvent(target, rows.generate(new Object[] {3})),
+                            DataChangeEvent.insertEvent(existing, rows.generate(new Object[] {4})));
+        }
     }
 
     @Test
