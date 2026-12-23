@@ -278,6 +278,8 @@ public abstract class AbstractLogMinerEventProcessor<T extends AbstractTransacti
         if (!row.getEventType().equals(EventType.MISSING_SCN)) {
             lastProcessedScn = row.getScn();
         }
+        // Snapshot filtering and all event handlers must use the same transaction id.
+        resolveTransactionId(row);
         // filter out all events that are captured as part of the initial snapshot
         if (row.getScn().compareTo(offsetContext.getSnapshotScn()) < 0) {
             Map<String, Scn> snapshotPendingTransactions =
@@ -838,11 +840,20 @@ public abstract class AbstractLogMinerEventProcessor<T extends AbstractTransacti
         }
 
         if (row.isRollbackFlag()) {
-            // There is a use case where a constraint violation will result in a DML event being
-            // written to the redo log subsequently followed by another DML event that is marked
-            // with a rollback flag to indicate that the prior event should be omitted. In this
-            // use case, the transaction can still be committed, so we need to manually rollback
-            // the previous DML event when this use case occurs.
+            // The legacy buffers retry unresolved undo rows by prefix without checking the SCN.
+            // Only allow an exact short-key match if it can contain the change being undone.
+            final String xid = row.getTransactionId();
+            if (xid != null && isTransactionIdWithNoSequence(xid)) {
+                final T transaction = getTransactionCache().get(xid);
+                if (transaction == null
+                        || transaction.getStartScn().compareTo(row.getScn()) > 0
+                        || getTransactionEventCount(transaction) == 0) {
+                    LOGGER.debug(
+                            "No matching transaction for undo of {} at SCN {}", xid, row.getScn());
+                    return;
+                }
+            }
+            // A statement rollback can be followed by further DML and a commit.
             removeEventWithRowId(row);
             return;
         }
@@ -1178,6 +1189,49 @@ public abstract class AbstractLogMinerEventProcessor<T extends AbstractTransacti
 
     protected String getTransactionIdPrefix(String transactionId) {
         return transactionId.substring(0, 8);
+    }
+
+    /**
+     * LogMiner may omit the sequence when the transaction began in a previous mining session.
+     * Oracle reuses undo slots, so choose the latest full XID that started no later than this row.
+     * A cached no-sequence XID is not proof of identity and must not mask a full XID.
+     */
+    private void resolveTransactionId(LogMinerEventRow row) {
+        final String transactionId = row.getTransactionId();
+        if (transactionId == null || !isTransactionIdWithNoSequence(transactionId)) {
+            return;
+        }
+
+        final String prefix = getTransactionIdPrefix(transactionId);
+        T latest = null;
+        int matches = 0;
+        for (T transaction : getTransactionCache().values()) {
+            final String candidate = transaction.getTransactionId();
+            if (candidate == null
+                    || !candidate.startsWith(prefix)
+                    || isTransactionIdWithNoSequence(candidate)) {
+                continue;
+            }
+            final Scn startScn = transaction.getStartScn();
+            if (startScn == null || startScn.isNull() || startScn.compareTo(row.getScn()) > 0) {
+                continue;
+            }
+            matches++;
+            if (latest == null || startScn.compareTo(latest.getStartScn()) > 0) {
+                latest = transaction;
+            }
+        }
+        if (latest != null) {
+            if (matches > 1) {
+                LOGGER.warn(
+                        "Shortened XID {} at SCN {} matches {} transactions, using {}",
+                        transactionId,
+                        row.getScn(),
+                        matches,
+                        latest.getTransactionId());
+            }
+            row.setTransactionId(latest.getTransactionId());
+        }
     }
 
     /** Wrapper for all counter variables. */
