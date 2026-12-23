@@ -26,15 +26,58 @@ module.exports = function remarkVariables({
     '@@BASE_URL@@': baseUrl,
     '@@LOCALE_PREFIX@@': locale === 'zh' ? 'zh/' : '',
   };
-  function visit(node) {
+  const FLINK_LINE_TOKEN = '@@FLINK_LINE@@';
+  // The first full Flink version on the page (e.g. "Flink 2.4.0" in the
+  // download step of a quickstart) is the worked example; the line suffix
+  // used in URLs and paths derives from it.
+  const FLINK_LINE_PATTERN = /[Ff]link[ :](\d+\.\d+)\.\d+/;
+  function findFlinkLine(node) {
     for (const key of ['value', 'url']) {
       if (typeof node[key] === 'string') {
-        for (const [token, value] of Object.entries(replacements)) {
-          node[key] = node[key].split(token).join(value);
+        const match = node[key].match(FLINK_LINE_PATTERN);
+        if (match) {
+          return match[1];
         }
       }
     }
-    node.children?.forEach(visit);
+    for (const child of node.children ?? []) {
+      const line = findFlinkLine(child);
+      if (line !== null) {
+        return line;
+      }
+    }
+    return null;
   }
-  return visit;
+  function contains(node, needle) {
+    for (const key of ['value', 'url']) {
+      if (typeof node[key] === 'string' && node[key].includes(needle)) {
+        return true;
+      }
+    }
+    return (node.children ?? []).some((child) => contains(child, needle));
+  }
+  return (tree, file) => {
+    const pageReplacements = { ...replacements };
+    const flinkLine = findFlinkLine(tree);
+    if (flinkLine !== null) {
+      pageReplacements[FLINK_LINE_TOKEN] = flinkLine;
+    } else if (contains(tree, FLINK_LINE_TOKEN)) {
+      throw new Error(
+        `${FLINK_LINE_TOKEN} is used but no Flink version to derive it from was found in ${
+          file?.path ?? 'this page'
+        }`,
+      );
+    }
+    function visit(node) {
+      for (const key of ['value', 'url']) {
+        if (typeof node[key] === 'string') {
+          for (const [token, value] of Object.entries(pageReplacements)) {
+            node[key] = node[key].split(token).join(value);
+          }
+        }
+      }
+      node.children?.forEach(visit);
+    }
+    visit(tree);
+  };
 };

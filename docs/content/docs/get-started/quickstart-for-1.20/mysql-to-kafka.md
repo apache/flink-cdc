@@ -174,9 +174,9 @@ Run `docker ps` to check whether these containers are running properly.
 **Please note that the following download links are available only for stable releases.
 You need to build your own SNAPSHOT versions based on master or release branches by yourself.**
 
-1. Download the binary compressed packages listed below and extract them to the directory `flink-cdc-@@VERSION@@-1.20`:
-   [flink-cdc-@@VERSION@@-1.20-bin.tar.gz](https://www.apache.org/dyn/closer.lua/flink/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-1.20-bin.tar.gz)
-   flink-cdc-@@VERSION@@ directory will contain four directory: `bin`, `lib`, `log`, and `conf`.
+1. Download the binary compressed packages listed below and extract them to the directory `flink-cdc-@@VERSION@@-@@FLINK_LINE@@`:
+   [flink-cdc-@@VERSION@@-@@FLINK_LINE@@-bin.tar.gz](https://www.apache.org/dyn/closer.lua/flink/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-@@FLINK_LINE@@-bin.tar.gz)
+   flink-cdc-@@VERSION@@-@@FLINK_LINE@@ directory will contain four directory: `bin`, `lib`, `log`, and `conf`.
 
 2. Download the connector package listed below and move it to the `lib` directory:
    **Please note that you need to move the jar to the lib directory of Flink CDC Home, not to the lib directory of Flink Home.**

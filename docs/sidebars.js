@@ -38,7 +38,7 @@ module.exports = {
         },
         {
           type: 'category',
-          label: 'Quickstart for Flink 2.x',
+          label: 'Quickstart for Flink 2.2+',
           collapsed: true,
           items: [
             'docs/get-started/quickstart-for-2.x/mysql-to-doris',

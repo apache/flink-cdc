@@ -96,7 +96,7 @@ rest.address: {{NODE_IP}}
 
 ### Set up Flink CDC
 Download the tar file of Flink CDC from [release page](https://github.com/apache/flink-cdc/releases), then extract the archive:
-**Since 3.6.0, release artifacts carry the Flink line as a version suffix (e.g. `1.20`, `2.2`); pick the artifacts matching your Flink line.**
+**Release artifacts carry the Flink line as a version suffix (e.g. `1.20`, `2.2`); pick the artifacts matching your Flink line.**
 
 ```bash
 tar -xzf flink-cdc-*.tar.gz
@@ -162,7 +162,7 @@ The doc assumes a [Flink Kubernetes Operator](https://nightlies.apache.org/flink
 
 ### Build a custom Docker image
 1. Download the tar file of Flink CDC and needed connectors from [release page](https://github.com/apache/flink-cdc/releases), then move them to the docker image build directory.  
-**Since 3.6.0, release artifacts carry the Flink line as a version suffix (e.g. `1.20`, `2.2`); pick the artifacts matching your Flink line.**
+**Release artifacts carry the Flink line as a version suffix (e.g. `1.20`, `2.2`); pick the artifacts matching your Flink line.**
    Assume that your docker image build directory is `/opt/docker/flink-cdc`, The structure of this directory is as follow:
     ```text
     /opt/docker/flink-cdc
@@ -174,7 +174,7 @@ The doc assumes a [Flink Kubernetes Operator](https://nightlies.apache.org/flink
     ```
 2. Create a Dockerfile to build a custom image from the `flink` official image and add Flink CDC dependencies.
     ```shell script
-    FROM flink:1.18.0-java8
+    FROM flink:1.20.6-scala_2.12-java11
     ADD *.jar $FLINK_HOME/lib/
     ADD flink-cdc*.tar.gz $FLINK_HOME/
     RUN mv $FLINK_HOME/flink-cdc-@@VERSION@@-<line>/lib/flink-cdc-dist-@@VERSION@@-<line>.jar $FLINK_HOME/lib/
@@ -243,15 +243,15 @@ spec:
     classloader.resolve-order: parent-first
     state.checkpoints.dir: 'file:///tmp/checkpoints'
     state.savepoints.dir: 'file:///tmp/savepoints'
-  flinkVersion: v1_18
+  flinkVersion: v1_20
   image: 'flink-cdc-pipeline:@@VERSION@@'
   imagePullPolicy: Always
   job:
     args:
       - '--use-mini-cluster'
-      - /opt/flink/flink-cdc-@@VERSION@@/conf/mysql-to-doris.yaml
+      - /opt/flink/flink-cdc-@@VERSION@@-<line>/conf/mysql-to-doris.yaml
     entryClass: org.apache.flink.cdc.cli.CliFrontend
-    jarURI: 'local:///opt/flink/lib/flink-cdc-dist-@@VERSION@@.jar'
+    jarURI: 'local:///opt/flink/lib/flink-cdc-dist-@@VERSION@@-<line>.jar'
     parallelism: 1
     state: running
     upgradeMode: savepoint

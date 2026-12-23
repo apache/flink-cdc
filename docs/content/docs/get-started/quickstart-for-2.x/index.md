@@ -1,5 +1,5 @@
 ---
-title: "Quickstart for Flink 2.x"
+title: "Quickstart for Flink 2.2+"
 slug: "/docs/get-started/quickstart-for-2.x"
 sidebar_position: 2
 hide_title: true

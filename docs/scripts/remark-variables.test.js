@@ -94,3 +94,34 @@ test('the locale is read when the compiler runs, after the site config was loade
     else process.env.DOCUSAURUS_CURRENT_LOCALE = previous;
   }
 });
+
+test('@@FLINK_LINE@@ derives from the first full Flink version on the page', async () => {
+  const page = [
+    'Download [Flink 2.4.0](https://example.com/flink-2.4.0.tgz)',
+    '',
+    'extract `flink-cdc-@@VERSION@@-@@FLINK_LINE@@`',
+    'from https://example.com/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-@@FLINK_LINE@@-bin.tar.gz',
+  ].join('\n');
+  const output = await compile(page);
+  assert.ok(output.includes('flink-cdc-3.8-SNAPSHOT-2.4'));
+  assert.ok(
+    output.includes(
+      'flink-cdc-3.8-SNAPSHOT/flink-cdc-3.8-SNAPSHOT-2.4-bin.tar.gz',
+    ),
+  );
+  assert.ok(!output.includes('@@FLINK_LINE@@'));
+});
+
+test('@@FLINK_LINE@@ derives the Flink 1.20 line the same way', async () => {
+  const output = await compile(
+    'Download [Flink 1.20.5](https://example.com/flink-1.20.5.tgz) and `flink-cdc-@@VERSION@@-@@FLINK_LINE@@-bin.tar.gz`',
+  );
+  assert.ok(output.includes('flink-cdc-3.8-SNAPSHOT-1.20-bin.tar.gz'));
+});
+
+test('@@FLINK_LINE@@ without a Flink version to derive from fails the build', async () => {
+  await assert.rejects(
+    () => compile('`flink-cdc-@@VERSION@@-@@FLINK_LINE@@-bin.tar.gz`'),
+    /@@FLINK_LINE@@ is used but no Flink version/,
+  );
+});

@@ -119,10 +119,10 @@ pipeline:
 
 | 示例 | 版本 |
 |---------|---------|
-| MySQL to Apache Doris | [1.20.x](quickstart-for-1.20/mysql-to-doris.md) / [2.x](quickstart-for-2.x/mysql-to-doris.md) |
-| MySQL to StarRocks | [1.20.x](quickstart-for-1.20/mysql-to-starrocks.md) / [2.x](quickstart-for-2.x/mysql-to-starrocks.md) |
-| MySQL to Kafka | [1.20.x](quickstart-for-1.20/mysql-to-kafka.md) / [2.x](quickstart-for-2.x/mysql-to-kafka.md) |
-| PostgreSQL to Fluss | [1.20.x](quickstart-for-1.20/postgres-to-fluss.md) / [2.x](quickstart-for-2.x/postgres-to-fluss.md) |
+| MySQL to Apache Doris | [1.20.x](quickstart-for-1.20/mysql-to-doris.md) / [2.2+](quickstart-for-2.x/mysql-to-doris.md) |
+| MySQL to StarRocks | [1.20.x](quickstart-for-1.20/mysql-to-starrocks.md) / [2.2+](quickstart-for-2.x/mysql-to-starrocks.md) |
+| MySQL to Kafka | [1.20.x](quickstart-for-1.20/mysql-to-kafka.md) / [2.2+](quickstart-for-2.x/mysql-to-kafka.md) |
+| PostgreSQL to Fluss | [1.20.x](quickstart-for-1.20/postgres-to-fluss.md) / [2.2+](quickstart-for-2.x/postgres-to-fluss.md) |
 
 ### 理解核心概念
 
