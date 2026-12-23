@@ -148,6 +148,8 @@ All artifacts use group ID `org.apache.flink`. See the [DataStream API packaging
 | 1.1       | 1.11                         |                                                                 |
 | 1.0       | 1.11                         |                                                                 |
 
+Since 3.6.0, each Flink line gets its own release: pick the artifact whose version suffix matches your Flink version (e.g. `3.7.0-1.20` for Flink 1.20, `3.7.0-2.2` for Flink 2.2). The version ahead of the suffix is the Flink CDC version; the artifactIds stay the same across lines. See the connector overviews below for per-connector line support.
+
 See the [Pipeline connector overview](https://nightlies.apache.org/flink/flink-cdc-docs-stable/docs/connectors/pipeline-connectors/overview/) and [source connector overview](https://nightlies.apache.org/flink/flink-cdc-docs-stable/docs/connectors/flink-sources/overview/) for details.
 
 ## Join the Community

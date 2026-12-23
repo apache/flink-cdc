@@ -38,13 +38,13 @@ module.exports = {
         },
         {
           type: 'category',
-          label: 'Quickstart for Flink 2.2',
+          label: 'Quickstart for Flink 2.x',
           collapsed: true,
           items: [
-            'docs/get-started/quickstart-for-2.2/mysql-to-doris',
-            'docs/get-started/quickstart-for-2.2/mysql-to-starrocks',
-            'docs/get-started/quickstart-for-2.2/mysql-to-kafka',
-            'docs/get-started/quickstart-for-2.2/postgres-to-fluss',
+            'docs/get-started/quickstart-for-2.x/mysql-to-doris',
+            'docs/get-started/quickstart-for-2.x/mysql-to-starrocks',
+            'docs/get-started/quickstart-for-2.x/mysql-to-kafka',
+            'docs/get-started/quickstart-for-2.x/postgres-to-fluss',
           ],
         },
       ],

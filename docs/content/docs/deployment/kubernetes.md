@@ -96,6 +96,7 @@ rest.address: {{NODE_IP}}
 
 ### Set up Flink CDC
 Download the tar file of Flink CDC from [release page](https://github.com/apache/flink-cdc/releases), then extract the archive:
+**Since 3.6.0, release artifacts carry the Flink line as a version suffix (e.g. `1.20`, `2.2`); pick the artifacts matching your Flink line.**
 
 ```bash
 tar -xzf flink-cdc-*.tar.gz
@@ -161,12 +162,13 @@ The doc assumes a [Flink Kubernetes Operator](https://nightlies.apache.org/flink
 
 ### Build a custom Docker image
 1. Download the tar file of Flink CDC and needed connectors from [release page](https://github.com/apache/flink-cdc/releases), then move them to the docker image build directory.  
+**Since 3.6.0, release artifacts carry the Flink line as a version suffix (e.g. `1.20`, `2.2`); pick the artifacts matching your Flink line.**
    Assume that your docker image build directory is `/opt/docker/flink-cdc`, The structure of this directory is as follow:
     ```text
     /opt/docker/flink-cdc
-        ├── flink-cdc-@@VERSION@@-bin.tar.gz
-        ├── flink-cdc-pipeline-connector-doris-@@VERSION@@.jar
-        ├── flink-cdc-pipeline-connector-mysql-@@VERSION@@.jar
+        ├── flink-cdc-@@VERSION@@-<line>-bin.tar.gz
+        ├── flink-cdc-pipeline-connector-doris-@@VERSION@@-<line>.jar
+        ├── flink-cdc-pipeline-connector-mysql-@@VERSION@@-<line>.jar
         ├── mysql-connector-java-8.0.27.jar
         └── ...
     ```
@@ -175,15 +177,15 @@ The doc assumes a [Flink Kubernetes Operator](https://nightlies.apache.org/flink
     FROM flink:1.18.0-java8
     ADD *.jar $FLINK_HOME/lib/
     ADD flink-cdc*.tar.gz $FLINK_HOME/
-    RUN mv $FLINK_HOME/flink-cdc-@@VERSION@@/lib/flink-cdc-dist-@@VERSION@@.jar $FLINK_HOME/lib/
+    RUN mv $FLINK_HOME/flink-cdc-@@VERSION@@-<line>/lib/flink-cdc-dist-@@VERSION@@-<line>.jar $FLINK_HOME/lib/
     ```
    Finally, The structure is as follow:
     ```text
     /opt/docker/flink-cdc
         ├── Dockerfile
-        ├── flink-cdc-@@VERSION@@-bin.tar.gz
-        ├── flink-cdc-pipeline-connector-doris-@@VERSION@@.jar
-        ├── flink-cdc-pipeline-connector-mysql-@@VERSION@@.jar
+        ├── flink-cdc-@@VERSION@@-<line>-bin.tar.gz
+        ├── flink-cdc-pipeline-connector-doris-@@VERSION@@-<line>.jar
+        ├── flink-cdc-pipeline-connector-mysql-@@VERSION@@-<line>.jar
         ├── mysql-connector-java-8.0.27.jar
         └── ...
     ```

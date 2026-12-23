@@ -1,6 +1,6 @@
 ---
-title: "Postgres 同步到 Fluss"
-slug: "/docs/get-started/quickstart-for-2.2/postgres-to-fluss"
+title: "Postgres to Fluss"
+slug: "/docs/get-started/quickstart-for-2.x/postgres-to-fluss"
 sidebar_position: 5
 hide_title: true
 displayed_sidebar: docs
@@ -24,23 +24,26 @@ specific language governing permissions and limitations
 under the License.
 -->
 
-# Streaming ELT 同步 Postgres 到 Fluss
+# Streaming ELT from Postgres to Fluss
 
-这篇教程将展示如何基于 Flink CDC 快速构建 PostgreSQL 到 Fluss 的 Streaming ELT 作业，包含整库同步和表结构变更同步的功能。
-本教程的演示都将在 Flink CDC CLI 中进行，无需一行 Java/Scala 代码，也无需安装 IDE。
+This tutorial shows how to quickly build a Streaming ELT job from PostgreSQL to Fluss using Flink CDC, including
+full-database synchronization and schema change evolution.
+All exercises in this tutorial are performed in the Flink CDC CLI, and the entire process uses standard SQL syntax,
+without a single line of Java/Scala code or IDE installation.
 
-## 准备阶段
-准备一台已经安装了 Docker 的 Linux 或者 macOS 电脑。
+## Preparation
+Prepare a Linux or macOS computer with Docker installed.
 
-### 准备 Flink Standalone 集群
-1. 下载 [Flink 2.2.1](https://archive.apache.org/dist/flink/flink-2.2.1/flink-2.2.1-bin-scala_2.12.tgz)，解压后得到 flink-2.2.1 目录。
-   使用下面的命令跳转至 Flink 目录下，并且设置 FLINK_HOME 为 flink-2.2.1 所在目录。
+### Prepare Flink Standalone cluster
+1. Download [Flink 2.2.1](https://archive.apache.org/dist/flink/flink-2.2.1/flink-2.2.1-bin-scala_2.12.tgz), unzip and get flink-2.2.1 directory.
+**This guide applies to Flink 2.2, 2.3 and 2.4; the examples below use 2.2.1.**
+   Use the following command to navigate to the Flink directory and set FLINK_HOME to the directory where flink-2.2.1 is located.
 
    ```shell
    cd flink-2.2.1
    ```
 
-2. 通过在 conf/config.yaml 配置文件追加下列参数开启 checkpoint，每隔 3 秒做一次 checkpoint。
+2. Enable checkpointing by appending the following parameters to the conf/config.yaml configuration file to perform a checkpoint every 3 seconds.
 
    ```yaml
    execution:
@@ -48,24 +51,24 @@ under the License.
        interval: 3s
    ```
 
-3. 使用下面的命令启动 Flink 集群。
+3. Start the Flink cluster using the following command.
 
    ```shell
    ./bin/start-cluster.sh
    ```  
 
-启动成功的话，可以在 [http://localhost:8081/](http://localhost:8081/) 访问到 Flink Web UI。
+If successfully started, you can access the Flink Web UI at [http://localhost:8081/](http://localhost:8081/).
 
-多次执行 `start-cluster.sh` 可以拉起多个 TaskManager。
+Executing `start-cluster.sh` multiple times can start multiple `TaskManager`s.
 
-### 准备 Docker 环境
-接下来的教程将以 `docker-compose` 的方式准备所需要的组件。
+### Prepare docker compose
+The following tutorial will prepare the required components using `docker-compose`.
 
-使用下面的内容创建一个 `docker-compose.yml` 文件：
+Create a `docker-compose.yml` file using the content provided below:
 
    ```yaml
    services:
-     # Fluss 集群
+     # Fluss cluster
      coordinator-server:
        image: apache/fluss:0.9.0-incubating
        command: coordinatorServer
@@ -135,41 +138,41 @@ under the License.
      postgres_data:
    ```
 
-该 Docker Compose 中包含的容器有：
-- **Fluss**（coordinator-server, tablet-server, zookeeper）：目标数据湖仓
-- **PostgreSQL**：源数据库，已开启逻辑复制（`wal_level=logical`）
+The Docker Compose includes the following services:
+- **Fluss** (coordinator-server, tablet-server, zookeeper): the target data lakehouse
+- **PostgreSQL**: the source database with logical replication enabled (`wal_level=logical`)
 
-在 `docker-compose.yml` 所在目录下执行下面的命令来启动本教程需要的组件：
+To start all containers, run the following command in the directory that contains the `docker-compose.yml` file.
 
    ```shell
    docker-compose up -d
    ```
 
-该命令将以 detached 模式自动启动 Docker Compose 配置中定义的所有容器。你可以通过 `docker ps` 来观察上述的容器是否正常启动了。
+This command automatically starts all the containers defined in the Docker Compose configuration in a detached mode. Run `docker ps` to check whether these containers are running properly.
 
-#### 在 PostgreSQL 数据库中准备数据
-1. 连接 PostgreSQL 数据库
+#### Prepare records for PostgreSQL
+1. Connect to the PostgreSQL database
 
    ```shell
    psql -h localhost -p 5432 -U root postgres
    ```
-   密码为：`password`
+   The password is: `password`
 
-2. 创建 `adb` 数据库并切换
+2. Create the `adb` database and switch to it
 
    ```sql
    CREATE DATABASE adb;
    \c adb
    ```
 
-3. 创建 Schema 和表，并插入数据
+3. Create schemas and tables, then insert data
 
     ```sql
-    -- 创建 Schema
+    -- Create schemas
     CREATE SCHEMA hr;
     CREATE SCHEMA sales;
    
-    -- 创建表
+    -- Create tables
     CREATE TABLE hr.employees(
        ID INT PRIMARY KEY NOT NULL,
        NAME TEXT NOT NULL,
@@ -186,7 +189,7 @@ under the License.
        AMOUNT REAL
     );
    
-    -- 插入数据
+    -- Insert data
     INSERT INTO hr.employees (ID, NAME, AGE, ADDRESS, SALARY)
     VALUES (1, 'Paul', 32, 'California', 20000.00);
    
@@ -194,19 +197,20 @@ under the License.
     VALUES (1, 'Laptop', 5, 'East', 49999.50);
     ```
 
-## 通过 Flink CDC CLI 提交任务
-1. 下载下面列出的二进制压缩包，并解压得到目录 `flink-cdc-@@VERSION@@`；
-   [flink-cdc-@@VERSION@@-bin.tar.gz](https://www.apache.org/dyn/closer.lua/flink/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-bin.tar.gz)
-   flink-cdc-@@VERSION@@ 下会包含 `bin`、`lib`、`log`、`conf` 四个目录。
+## Submit job with Flink CDC CLI
+1. Download the binary compressed packages listed below and extract them to the directory `flink-cdc-@@VERSION@@-2.2`:\
+   [flink-cdc-@@VERSION@@-2.2-bin.tar.gz](https://www.apache.org/dyn/closer.lua/flink/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-2.2-bin.tar.gz)
+**Pick the tarball and the connector versions whose line suffix (2.2, 2.3 or 2.4) matches your Flink release; the examples use the 2.2 flavor.**
+   flink-cdc-@@VERSION@@ directory will contain four directories: `bin`, `lib`, `log`, and `conf`.
 
-2. 下载下面列出的 connector 包，并且移动到 `lib` 目录下；
-   **下载链接只对已发布的版本有效，SNAPSHOT 版本需要本地基于 master 或 release- 分支编译。**
-   **请注意，您需要将 jar 移动到 Flink CDC Home 的 lib 目录，而非 Flink Home 的 lib 目录下。**
-   - [flink-cdc-pipeline-connector-postgres](https://mvnrepository.com/artifact/org.apache.flink/flink-cdc-pipeline-connector-postgres)
-   - [flink-cdc-pipeline-connector-fluss](https://mvnrepository.com/artifact/org.apache.flink/flink-cdc-pipeline-connector-fluss)
+2. Download the connector packages listed below and move them to the `lib` directory
+   **Download links are available only for stable releases, SNAPSHOT dependencies need to be built based on master or release branches by yourself.**
+   **Please note that you need to move the jar to the lib directory of Flink CDC Home, not to the lib directory of Flink Home.**
+    - [flink-cdc-pipeline-connector-postgres](https://mvnrepository.com/artifact/org.apache.flink/flink-cdc-pipeline-connector-postgres)
+    - [flink-cdc-pipeline-connector-fluss](https://mvnrepository.com/artifact/org.apache.flink/flink-cdc-pipeline-connector-fluss)
 
-3. 编写任务配置 yaml 文件。
-   下面给出了一个整库同步的示例文件 `postgres-to-fluss.yaml`：
+3. Write task configuration yaml file.
+   Here is an example file for synchronizing the entire database `postgres-to-fluss.yaml`:
 
    ```yaml
    ################################################################################
@@ -237,36 +241,36 @@ under the License.
      schema.change.behavior: LENIENT
    
    ```
+   
+   Notice that:
+   - `tables: adb.\.*.\.*` in source synchronizes all tables across all schemas in the `adb` database through regular expression matching. All tables must belong to the same database.
+   - `schema-change.enabled: true` enables schema change inference based on pgoutput Relation messages. Requires `decoding.plugin.name` to be set to `pgoutput`.
+   - `schema.change.behavior: LENIENT` must be explicitly set, otherwise it may be overridden by the default `conf.yaml` configuration.
 
-   其中：
-   - source 中的 `tables: adb.\.*.\.*` 通过正则匹配同步 `adb` 数据库下所有 Schema 的所有表。所有表必须属于同一个数据库。
-   - `schema-change.enabled: true` 开启基于 pgoutput Relation 消息的 Schema 变更推导。需要 `decoding.plugin.name` 设置为 `pgoutput`。
-   - `schema.change.behavior: LENIENT` 必须显式设置，否则可能会被默认的 `conf.yaml` 配置覆盖。
-
-4. 最后，通过命令行提交任务到 Flink Standalone cluster
+4. Finally, submit the job to the Flink Standalone cluster using CLI.
    ```shell
    bash bin/flink-cdc.sh postgres-to-fluss.yaml
    ```
-   提交成功后，返回信息如：
+   After successful submission, the return information is as follows:
    ```shell
    Pipeline has been submitted to cluster.
    Job ID: ae30f4580f1918bebf16752d4963dc54
    Job Description: Postgres to Fluss Pipeline
    ```
-   在 Flink Web UI，可以看到一个名为 `Postgres to Fluss Pipeline` 的任务正在运行。
+   You can find a job named `Postgres to Fluss Pipeline` running through the Flink Web UI.
 
-### 在 Fluss 中查询数据
-要查询已同步到 Fluss 的数据，需要配置 Flink SQL Client。
+### Query data in Fluss
+To query the synchronized data in Fluss, you need to set up the Flink SQL Client.
 
-1. 下载 [fluss-flink-2.2-0.9.0-incubating.jar](https://repo1.maven.org/maven2/org/apache/fluss/fluss-flink-2.2/0.9.0-incubating/fluss-flink-2.2-0.9.0-incubating.jar) 并放入 Flink 的 `lib` 目录。
+1. Download [fluss-flink-2.2-0.9.0-incubating.jar](https://repo1.maven.org/maven2/org/apache/fluss/fluss-flink-2.2/0.9.0-incubating/fluss-flink-2.2-0.9.0-incubating.jar) and place it in the Flink `lib` directory.
 
-2. 启动 Flink SQL Client：
+2. Start the Flink SQL Client:
    ```shell
    bin/sql-client.sh
    ```
 
-3. 创建 Fluss Catalog 并查询数据：
-   ```sql
+3. Create a Fluss catalog and query data:
+```sql
    SET 'execution.runtime-mode' = 'batch';
    SET 'sql-client.execution.result-mode' = 'tableau';
    
@@ -288,9 +292,9 @@ under the License.
    |            hr |
    |         sales |
    +---------------+
-   ```
+```
 
-4. 查询已同步的表：
+4. Query the synchronized table:
    ```sql
    SELECT * FROM `developer_catalog`.`hr`.`employees` LIMIT 20;
     +----+------+-----+--------------------------------+---------+
@@ -300,17 +304,17 @@ under the License.
     +----+------+-----+--------------------------------+---------+
    ```
 
-### 同步表结构变更
-PostgreSQL 的表结构变更是**数据驱动**的 — DDL 变更不会立即被捕获，只有当下一个 DML 消息触发 pgoutput 插件发送 Relation 消息时才会被识别。
+### Synchronize Schema Changes
+PostgreSQL schema changes are **data-driven** — a DDL change will not be captured until the next DML message triggers a Relation message from the pgoutput plugin.
 
-连接 PostgreSQL 数据库：
+Connect to the PostgreSQL database:
 
    ```shell
    psql -h localhost -p 5432 -U root adb
    ```
 
-#### 新增列
-在 PostgreSQL 侧新增列并插入数据：
+#### Add columns
+Add new columns and insert data on the PostgreSQL side:
 
    ```sql
    ALTER TABLE hr.employees
@@ -322,7 +326,7 @@ PostgreSQL 的表结构变更是**数据驱动**的 — DDL 变更不会立即�
    (5, 'Eva', 27, 'Hangzhou', 7100.0, 'eva@example.com', 'HR');
    ```
 
-查询 Fluss，可以发现新的列已经创建了，而且存量数据对应列为 NULL：
+Query Fluss — the new columns have been created, and existing rows show `NULL` for the new columns:
 
    ```sql
    SELECT * FROM `developer_catalog`.`hr`.`employees` LIMIT 20;
@@ -335,8 +339,8 @@ PostgreSQL 的表结构变更是**数据驱动**的 — DDL 变更不会立即�
     +----+-------+-----+--------------------------------+---------+-------------------+------------+
    ```
 
-#### 删除列
-在 PostgreSQL 侧删除列并插入数据：
+#### Drop column
+Drop a column and insert data on the PostgreSQL side:
 
    ```sql
    ALTER TABLE hr.employees
@@ -347,7 +351,7 @@ PostgreSQL 的表结构变更是**数据驱动**的 — DDL 变更不会立即�
    (7, 'Grace', 29, 7600.0, 'grace@example.com', 'Marketing');
    ```
 
-查询 Fluss：
+Query Fluss:
 
    ```sql
    SELECT * FROM `developer_catalog`.`hr`.`employees` LIMIT 20;
@@ -362,8 +366,8 @@ PostgreSQL 的表结构变更是**数据驱动**的 — DDL 变更不会立即�
     +----+-------+-----+--------------------------------+---------+-------------------+------------+
    ```
 
-#### 重命名列
-在 PostgreSQL 侧重命名列并插入数据：
+#### Rename column
+Rename a column and insert data on the PostgreSQL side:
 
    ```sql
    ALTER TABLE hr.employees
@@ -374,7 +378,7 @@ PostgreSQL 的表结构变更是**数据驱动**的 — DDL 变更不会立即�
    (9, 'Ivy', 26, 6900.0, 'ivy@example.com', 'Support');
    ```
 
-查询 Fluss 查看重命名后的列：
+Query Fluss to see the renamed column:
 
    ```sql
    SELECT * FROM `developer_catalog`.`hr`.`employees` LIMIT 20;
@@ -391,13 +395,13 @@ PostgreSQL 的表结构变更是**数据驱动**的 — DDL 变更不会立即�
     +----+-------+-----+--------------------------------+---------+-------------------+------------+-------------------+
    ```
 
-## 环境清理
-本教程结束后，在 `docker-compose.yml` 文件所在的目录下执行如下命令停止所有容器：
+## Clean up
+After finishing the tutorial, run the following command to stop all containers in the directory of `docker-compose.yml`:
 
    ```shell
    docker-compose down -v
    ```
-在 Flink 所在目录 `flink-2.2.1` 下执行如下命令停止 Flink 集群：
+Run the following command to stop the Flink cluster in the directory of Flink `flink-2.2.1`:
 
    ```shell
    ./bin/stop-cluster.sh

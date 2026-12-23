@@ -1,6 +1,6 @@
 ---
 title: "MySQL 同步到 Kafka"
-slug: "/docs/get-started/quickstart-for-2.2/mysql-to-kafka"
+slug: "/docs/get-started/quickstart-for-2.x/mysql-to-kafka"
 sidebar_position: 4
 hide_title: true
 displayed_sidebar: docs
@@ -35,6 +35,7 @@ under the License.
 
 ### 准备 Flink Standalone 集群
 1. 下载 [Flink 2.2.1](https://archive.apache.org/dist/flink/flink-2.2.1/flink-2.2.1-bin-scala_2.12.tgz)，解压后得到 flink-2.2.1 目录。
+**本指南适用于 Flink 2.2、2.3 和 2.4，示例使用 2.2.1。**
    使用下面的命令跳转至 Flink 目录下，并且设置 `FLINK_HOME` 为 flink-2.2.1 所在目录。
 
     ```shell
@@ -170,9 +171,10 @@ under the License.
 
 **下载链接只对已发布的版本有效，SNAPSHOT 版本需要本地基于 master 或 release- 分支编译。**
 
-1. 下载下面列出的二进制压缩包，并解压得到目录 `flink-cdc-@@VERSION@@`；\
-   [flink-cdc-@@VERSION@@-bin.tar.gz](https://www.apache.org/dyn/closer.lua/flink/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-bin.tar.gz)
-   flink-cdc-@@VERSION@@ 下会包含 `bin`、`lib`、`log`、`conf` 四个目录。
+1. 下载下面列出的二进制压缩包，并解压得到目录 `flink-cdc-@@VERSION@@-2.2`；\
+   [flink-cdc-@@VERSION@@-2.2-bin.tar.gz](https://www.apache.org/dyn/closer.lua/flink/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-2.2-bin.tar.gz)
+**请选择后缀（2.2、2.3 或 2.4）与你的 Flink 版本一致的发行包和 connector 版本，示例使用 2.2 版本。**
+   flink-cdc-@@VERSION@@-2.2 下会包含 `bin`、`lib`、`log`、`conf` 四个目录。
 
 2. 下载下面列出的 connector 包，并且移动到 lib 目录下；
    **请注意，您需要将 jar 移动到 Flink CDC Home 的 lib 目录，而非 Flink Home 的 lib 目录下。**
