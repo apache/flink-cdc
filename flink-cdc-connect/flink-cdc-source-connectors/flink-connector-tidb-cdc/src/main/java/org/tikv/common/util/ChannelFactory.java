@@ -105,7 +105,9 @@ public class ChannelFactory implements AutoCloseable {
         try {
             if (jksKeyPath != null && jksKeyPassword != null) {
                 KeyStore keyStore = KeyStore.getInstance("JKS");
-                keyStore.load(new FileInputStream(jksKeyPath), jksKeyPassword.toCharArray());
+                try (FileInputStream in = new FileInputStream(jksKeyPath)) {
+                    keyStore.load(in, jksKeyPassword.toCharArray());
+                }
                 KeyManagerFactory keyManagerFactory =
                         KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
                 keyManagerFactory.init(keyStore, jksKeyPassword.toCharArray());
@@ -113,7 +115,9 @@ public class ChannelFactory implements AutoCloseable {
             }
             if (jksTrustPath != null && jksTrustPassword != null) {
                 KeyStore trustStore = KeyStore.getInstance("JKS");
-                trustStore.load(new FileInputStream(jksTrustPath), jksTrustPassword.toCharArray());
+                try (FileInputStream in = new FileInputStream(jksTrustPath)) {
+                    trustStore.load(in, jksTrustPassword.toCharArray());
+                }
                 TrustManagerFactory trustManagerFactory =
                         TrustManagerFactory.getInstance(PUB_KEY_INFRA);
                 trustManagerFactory.init(trustStore);
