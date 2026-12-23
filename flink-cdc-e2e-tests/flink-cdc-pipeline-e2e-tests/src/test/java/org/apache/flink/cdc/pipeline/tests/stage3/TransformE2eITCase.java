@@ -54,6 +54,7 @@ import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
+import static org.apache.flink.runtime.jobgraph.tasks.CheckpointCoordinatorConfiguration.DISABLED_CHECKPOINT_INTERVAL;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** E2e tests for the {@link PreTransformOperator} and {@link PostTransformOperator}. */
@@ -133,6 +134,9 @@ class TransformE2eITCase extends PipelineTestEnvironment {
                                 + "  transform.async-execution.capacity: 16\n"
                                 + "  transform.async-execution.worker-threads: 4\n"
                                 + "  parallelism: %d\n"
+                                // A checkpoint between inserts would drain the slow record.
+                                + "  flink-conf:\n"
+                                + "    execution.checkpointing.interval: %dms\n"
                                 + "  user-defined-function:\n"
                                 + "    - name: throttle\n"
                                 + "      classpath: org.apache.flink.cdc.udf.examples.java.SkewedThrottlerFunctionClass\n",
@@ -143,7 +147,8 @@ class TransformE2eITCase extends PipelineTestEnvironment {
                         databaseName,
                         slowRecordId,
                         slowRecordDelaySeconds,
-                        parallelism);
+                        parallelism,
+                        DISABLED_CHECKPOINT_INTERVAL);
         Path udfJar = TestUtils.getResource("udf-examples.jar");
 
         JobID jobId = submitPipelineJob(pipelineJob, udfJar);
