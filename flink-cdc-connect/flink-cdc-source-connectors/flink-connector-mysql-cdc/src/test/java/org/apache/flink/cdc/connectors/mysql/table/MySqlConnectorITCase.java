@@ -1705,11 +1705,9 @@ class MySqlConnectorITCase extends MySqlSourceTestBase {
             statement.execute(
                     "alter table default_value_test add column `c_tiny_plain` TINYINT(4) DEFAULT _utf8mb4'0';");
             // 2) introducer + padding inside quotes -- the core case of this fix
-            //    (requires the second trim after stripCharacterSetIntroducer)
             statement.execute(
                     "alter table default_value_test add column `c_tiny_inner_pad` TINYINT(4) DEFAULT _utf8mb4' 0 ' COMMENT 'directive business';");
-            // 3) mixed-case introducer + padding inside quotes -- verifies the regex is
-            //    case-insensitive
+            // 3) mixed-case introducer + padding inside quotes
             statement.execute(
                     "alter table default_value_test add column `c_int_upper` INT DEFAULT _UTF8MB4' 1 ';");
             // 4) INT + introducer + padding inside quotes -- reproduces the 42 case from the

@@ -153,22 +153,9 @@ public class MySqlDefaultValueConverter implements DefaultValueConverter {
             return value;
         }
 
-        // trim non varchar data types before converting
         if (TRIM_DATA_TYPES.contains(column.jdbcType())) {
-            value = value.trim();
-        }
-
-        // strip character set introducer on default value expressions
-        value = stripCharacterSetIntroducer(value);
-
-        // A default value like `_utf8mb4' 0 '` will become ` 0 ` after stripping the character
-        // set introducer, i.e. paddings inside the quotes still remain. For numeric / date-like
-        // columns those inner paddings will crash the downstream parsers (NumberFormatException,
-        // DateTimeParseException, etc.). Trim once more here so every downstream `convertToXxx`
-        // gets a clean literal. VARCHAR-like columns keep their original value since they are
-        // filtered out by TRIM_DATA_TYPES.
-        if (TRIM_DATA_TYPES.contains(column.jdbcType())) {
-            value = value.trim();
+            // Older table schemas may contain raw introducers for numeric and temporal defaults.
+            value = stripCharacterSetIntroducer(value.trim()).trim();
         }
 
         // boolean is also INT(1) or TINYINT(1)
