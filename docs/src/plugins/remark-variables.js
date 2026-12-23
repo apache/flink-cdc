@@ -18,66 +18,25 @@
 
 module.exports = function remarkVariables({
   version,
+  flinkLine,
   baseUrl,
   locale = process.env.DOCUSAURUS_CURRENT_LOCALE || 'en',
 }) {
   const replacements = {
     '@@VERSION@@': version,
+    '@@FLINK_LINE@@': flinkLine,
     '@@BASE_URL@@': baseUrl,
     '@@LOCALE_PREFIX@@': locale === 'zh' ? 'zh/' : '',
   };
-  const FLINK_LINE_TOKEN = '@@FLINK_LINE@@';
-  // The first full Flink version on the page (e.g. "Flink 2.4.0" in the
-  // download step of a quickstart) is the worked example; the line suffix
-  // used in URLs and paths derives from it.
-  const FLINK_LINE_PATTERN = /[Ff]link[ :](\d+\.\d+)\.\d+/;
-  function findFlinkLine(node) {
+  function visit(node) {
     for (const key of ['value', 'url']) {
       if (typeof node[key] === 'string') {
-        const match = node[key].match(FLINK_LINE_PATTERN);
-        if (match) {
-          return match[1];
+        for (const [token, value] of Object.entries(replacements)) {
+          node[key] = node[key].split(token).join(value);
         }
       }
     }
-    for (const child of node.children ?? []) {
-      const line = findFlinkLine(child);
-      if (line !== null) {
-        return line;
-      }
-    }
-    return null;
+    node.children?.forEach(visit);
   }
-  function contains(node, needle) {
-    for (const key of ['value', 'url']) {
-      if (typeof node[key] === 'string' && node[key].includes(needle)) {
-        return true;
-      }
-    }
-    return (node.children ?? []).some((child) => contains(child, needle));
-  }
-  return (tree, file) => {
-    const pageReplacements = { ...replacements };
-    const flinkLine = findFlinkLine(tree);
-    if (flinkLine !== null) {
-      pageReplacements[FLINK_LINE_TOKEN] = flinkLine;
-    } else if (contains(tree, FLINK_LINE_TOKEN)) {
-      throw new Error(
-        `${FLINK_LINE_TOKEN} is used but no Flink version to derive it from was found in ${
-          file?.path ?? 'this page'
-        }`,
-      );
-    }
-    function visit(node) {
-      for (const key of ['value', 'url']) {
-        if (typeof node[key] === 'string') {
-          for (const [token, value] of Object.entries(pageReplacements)) {
-            node[key] = node[key].split(token).join(value);
-          }
-        }
-      }
-      node.children?.forEach(visit);
-    }
-    visit(tree);
-  };
+  return visit;
 };

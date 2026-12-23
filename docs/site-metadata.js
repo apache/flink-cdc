@@ -19,6 +19,10 @@
 module.exports = {
   version: '3.8-SNAPSHOT',
   versionTitle: '3.8-SNAPSHOT',
+  // Flink line of the quickstart-for-2.x worked example: the version
+  // suffix of the release artifacts that guide downloads. Update it
+  // together with the example Flink version on those pages.
+  flinkLine: '2.4',
   branch: 'master',
   isStable: false,
   showOutDatedWarning: false,
