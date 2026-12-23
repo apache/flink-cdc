@@ -19,7 +19,7 @@ package org.apache.flink.cdc.connectors.postgres.utils;
 
 import org.apache.flink.cdc.common.event.TableId;
 
-import io.debezium.connector.postgresql.connection.ServerInfo.ReplicaIdentity;
+import io.debezium.connector.postgresql.connection.ReplicaIdentityInfo.ReplicaIdentity;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;

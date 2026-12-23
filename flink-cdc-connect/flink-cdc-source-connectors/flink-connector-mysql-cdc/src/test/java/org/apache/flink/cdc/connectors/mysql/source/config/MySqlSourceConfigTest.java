@@ -17,10 +17,19 @@
 
 package org.apache.flink.cdc.connectors.mysql.source.config;
 
+import org.apache.flink.cdc.connectors.mysql.debezium.DebeziumUtils;
+
+import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.relational.CachedTableFilter;
+import io.debezium.relational.Column;
+import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
+import org.apache.kafka.connect.data.Field;
+import org.apache.kafka.connect.data.Schema;
 import org.junit.jupiter.api.Test;
 
+import java.sql.Types;
+import java.util.Properties;
 import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -50,5 +59,49 @@ class MySqlSourceConfigTest {
         assertThat(tableFilter.test(includedTable)).isTrue();
         assertThat(tableFilter.test(excludedTable)).isFalse();
         assertThat(tableFilter.test(unmatchedTable)).isFalse();
+    }
+
+    @Test
+    void testLegacyColumnBlacklistExcludesColumnFromValueSchema() {
+        Properties dbzProperties = new Properties();
+        dbzProperties.setProperty("column.blacklist", "inventory\\.orders\\.secret");
+        MySqlSourceConfig config =
+                new MySqlSourceConfigFactory()
+                        .hostname("localhost")
+                        .username("user")
+                        .password("password")
+                        .databaseList("inventory")
+                        .tableList("inventory.orders")
+                        .debeziumProperties(dbzProperties)
+                        .createConfig(0);
+
+        MySqlDatabaseSchema databaseSchema =
+                DebeziumUtils.createMySqlDatabaseSchema(config.getMySqlConnectorConfig(), true);
+        Table table =
+                Table.editor()
+                        .tableId(new TableId("inventory", null, "orders"))
+                        .addColumn(
+                                Column.editor()
+                                        .name("id")
+                                        .type("INT")
+                                        .jdbcType(Types.INTEGER)
+                                        .optional(false)
+                                        .position(1)
+                                        .create())
+                        .addColumn(
+                                Column.editor()
+                                        .name("secret")
+                                        .type("VARCHAR")
+                                        .jdbcType(Types.VARCHAR)
+                                        .optional(true)
+                                        .position(2)
+                                        .create())
+                        .setPrimaryKeyNames("id")
+                        .create();
+        databaseSchema.refresh(table);
+
+        Schema valueSchema = databaseSchema.schemaFor(table.id()).valueSchema();
+
+        assertThat(valueSchema.fields()).extracting(Field::name).containsExactly("id");
     }
 }

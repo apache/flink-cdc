@@ -89,7 +89,6 @@ public class JdbcConnectionPools implements ConnectionPools<HikariDataSource, Jd
         synchronized (pools) {
             pools.values().stream().forEach(HikariDataSource::close);
             pools.clear();
-            POOL_FACTORY_MAP.clear();
         }
     }
 }

@@ -31,8 +31,8 @@ import org.apache.flink.cdc.connectors.mysql.testutils.UniqueDatabase;
 
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import io.debezium.connector.base.ChangeEventQueue;
-import io.debezium.connector.mysql.MySqlConnection;
 import io.debezium.connector.mysql.MySqlPartition;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges;
@@ -133,7 +133,14 @@ class StatefulTaskContextITCase extends MySqlSourceTestBase {
             Map<TableId, TableChanges.TableChange> tableSchemas =
                     TableDiscoveryUtils.discoverSchemaForCapturedTables(
                             new MySqlPartition(
-                                    sourceConfig.getMySqlConnectorConfig().getLogicalName()),
+                                    sourceConfig.getMySqlConnectorConfig().getLogicalName(),
+                                    sourceConfig
+                                            .getMySqlConnectorConfig()
+                                            .getConfig()
+                                            .getString(
+                                                    io.debezium.relational
+                                                            .RelationalDatabaseConnectorConfig
+                                                            .DATABASE_NAME)),
                             sourceConfig,
                             jdbc);
             return MySqlBinlogSplit.fillTableSchemas(

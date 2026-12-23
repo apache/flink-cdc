@@ -27,14 +27,20 @@ import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConf
 import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 
 import io.debezium.data.Envelope;
+import io.debezium.relational.Column;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
+import java.sql.Types;
 import java.util.Collections;
 import java.util.Properties;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -48,7 +54,7 @@ class PostgresDataSourceTest {
     @Test
     void testPassesConfiguredUnavailableValuePlaceholderToDeserializer() {
         Properties properties = new Properties();
-        properties.setProperty("toasted.value.placeholder", "__toast_missing");
+        properties.setProperty("unavailable.value.placeholder", "__toast_missing");
         PostgresEventDeserializer deserializer = upsertDeserializer(properties);
 
         assertThatThrownBy(
@@ -63,7 +69,7 @@ class PostgresDataSourceTest {
     @Test
     void testPassesHexUnavailableValuePlaceholderToDeserializer() {
         Properties properties = new Properties();
-        properties.setProperty("toasted.value.placeholder", "hex:00ff00ff");
+        properties.setProperty("unavailable.value.placeholder", "hex:00ff00ff");
         PostgresEventDeserializer deserializer = upsertDeserializer(properties);
 
         assertThatThrownBy(
@@ -76,11 +82,42 @@ class PostgresDataSourceTest {
                 .hasMessageContaining("column 'note'");
     }
 
-    @Test
-    void testPassesSanitizeFieldNamesToDeserializer() throws Exception {
-        Properties properties = new Properties();
-        properties.setProperty("sanitize.field.names", "true");
-        PostgresEventDeserializer deserializer = upsertDeserializer(properties);
+    static Stream<Arguments> fieldNameAdjustmentConfigurations() {
+        return Stream.of(
+                Arguments.of(properties("sanitize.field.names", "true"), "order_id"),
+                Arguments.of(properties("field.name.adjustment.mode", "avro"), "order_id"),
+                Arguments.of(
+                        properties("field.name.adjustment.mode", "avro_unicode"), "order_u002did"),
+                Arguments.of(properties("field.name.adjustment.mode", "none"), "order-id"),
+                Arguments.of(
+                        properties(
+                                "sanitize.field.names",
+                                "true",
+                                "field.name.adjustment.mode",
+                                "avro_unicode"),
+                        "order_u002did"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("fieldNameAdjustmentConfigurations")
+    void testPassesFieldNameAdjustmentModeToDeserializer(
+            Properties properties, String expectedKeyFieldName) throws Exception {
+        PostgresDataSource dataSource = upsertDataSource(properties);
+        PostgresEventDeserializer deserializer = getDeserializer(dataSource);
+        String keyFieldName =
+                dataSource
+                        .getPostgresSourceConfig()
+                        .getDbzConnectorConfig()
+                        .getFieldNamer()
+                        .fieldNameFor(
+                                Column.editor()
+                                        .name("order-id")
+                                        .type("int4")
+                                        .jdbcType(Types.INTEGER)
+                                        .position(1)
+                                        .create());
+        assertThat(keyFieldName).isEqualTo(expectedKeyFieldName);
+
         deserializer.setDeleteBeforeColumns(DBZ_TABLE_ID, Collections.singleton("order-id"));
         deserializer
                 .getCreateTableEventCache()
@@ -92,7 +129,7 @@ class PostgresDataSourceTest {
                                         .physicalColumn("order-id", DataTypes.INT().notNull())
                                         .primaryKey("order-id")
                                         .build()));
-        Schema keySchema = SchemaBuilder.struct().field("order_id", Schema.INT32_SCHEMA).build();
+        Schema keySchema = SchemaBuilder.struct().field(keyFieldName, Schema.INT32_SCHEMA).build();
         Schema envelopeSchema =
                 SchemaBuilder.struct()
                         .field(Envelope.FieldName.BEFORE, keySchema)
@@ -107,7 +144,7 @@ class PostgresDataSourceTest {
                                         Collections.emptyMap(),
                                         "server.public.orders",
                                         keySchema,
-                                        new Struct(keySchema).put("order_id", 1),
+                                        new Struct(keySchema).put(keyFieldName, 1),
                                         envelopeSchema,
                                         new Struct(envelopeSchema)
                                                 .put(Envelope.FieldName.OPERATION, "d")))
@@ -117,7 +154,19 @@ class PostgresDataSourceTest {
         assertThat(event.before().getInt(0)).isEqualTo(1);
     }
 
+    private static Properties properties(String... keysAndValues) {
+        Properties properties = new Properties();
+        for (int i = 0; i < keysAndValues.length; i += 2) {
+            properties.setProperty(keysAndValues[i], keysAndValues[i + 1]);
+        }
+        return properties;
+    }
+
     private static PostgresEventDeserializer upsertDeserializer(Properties debeziumProperties) {
+        return getDeserializer(upsertDataSource(debeziumProperties));
+    }
+
+    private static PostgresDataSource upsertDataSource(Properties debeziumProperties) {
         PostgresSourceConfigFactory configFactory = new PostgresSourceConfigFactory();
         configFactory.hostname("localhost");
         configFactory.port(5432);
@@ -126,9 +175,11 @@ class PostgresDataSourceTest {
         configFactory.database("db0");
         configFactory.tableList("public.orders");
         configFactory.debeziumProperties(debeziumProperties);
-        PostgresDataSource dataSource =
-                new PostgresDataSource(
-                        configFactory, Collections.emptyList(), DebeziumChangelogMode.UPSERT);
+        return new PostgresDataSource(
+                configFactory, Collections.emptyList(), DebeziumChangelogMode.UPSERT);
+    }
+
+    private static PostgresEventDeserializer getDeserializer(PostgresDataSource dataSource) {
         FlinkSourceProvider provider = (FlinkSourceProvider) dataSource.getEventSourceProvider();
         return (PostgresEventDeserializer)
                 ((PostgresDataSource.PostgresPipelineSource<?>) provider.getSource())

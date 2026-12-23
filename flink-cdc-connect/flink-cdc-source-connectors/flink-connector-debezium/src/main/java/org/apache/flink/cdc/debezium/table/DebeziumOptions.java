@@ -24,6 +24,11 @@ import java.util.Properties;
 public class DebeziumOptions {
     public static final String DEBEZIUM_OPTIONS_PREFIX = "debezium.";
 
+    private static final String LEGACY_COLUMN_BLACKLIST = "column.blacklist";
+    private static final String COLUMN_EXCLUDE_LIST = "column.exclude.list";
+    private static final String LEGACY_SANITIZE_FIELD_NAMES = "sanitize.field.names";
+    private static final String FIELD_NAME_ADJUSTMENT_MODE = "field.name.adjustment.mode";
+
     public static Properties getDebeziumProperties(Map<String, String> properties) {
         final Properties debeziumProperties = new Properties();
 
@@ -43,7 +48,44 @@ public class DebeziumOptions {
             throw new IllegalArgumentException(
                     "table.include.list and table.exclude.list are not supported to set manually, please remove these options.");
         }
-        return debeziumProperties;
+        return translateLegacyProperties(debeziumProperties);
+    }
+
+    /**
+     * Translates Debezium 1.x options that were renamed or removed in Debezium 2.x, preserving the
+     * previous behavior for existing Flink CDC configurations. Explicit newer options take
+     * precedence over the translated legacy ones.
+     */
+    public static Properties translateLegacyProperties(Properties properties) {
+        Properties translated = new Properties();
+        if (properties != null) {
+            translated.putAll(properties);
+        }
+
+        translateLegacyColumnBlacklist(translated);
+        translateLegacySanitizeFieldNames(translated);
+        return translated;
+    }
+
+    private static void translateLegacyColumnBlacklist(Properties properties) {
+        String legacyValue = properties.getProperty(LEGACY_COLUMN_BLACKLIST);
+        if (legacyValue != null) {
+            if (!properties.containsKey(COLUMN_EXCLUDE_LIST)) {
+                properties.setProperty(COLUMN_EXCLUDE_LIST, legacyValue);
+            }
+            properties.remove(LEGACY_COLUMN_BLACKLIST);
+        }
+    }
+
+    private static void translateLegacySanitizeFieldNames(Properties properties) {
+        String legacyValue = properties.getProperty(LEGACY_SANITIZE_FIELD_NAMES);
+        if (legacyValue != null) {
+            if (Boolean.parseBoolean(legacyValue)
+                    && !properties.containsKey(FIELD_NAME_ADJUSTMENT_MODE)) {
+                properties.setProperty(FIELD_NAME_ADJUSTMENT_MODE, "avro");
+            }
+            properties.remove(LEGACY_SANITIZE_FIELD_NAMES);
+        }
     }
 
     /**

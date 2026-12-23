@@ -41,6 +41,7 @@ import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.util.Preconditions;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.debezium.config.CommonConnectorConfig.FieldNameAdjustmentMode;
 import io.debezium.data.Envelope;
 import io.debezium.data.geometry.Geography;
 import io.debezium.data.geometry.Geometry;
@@ -65,6 +66,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 /** Event deserializer for {@link PostgresDataSource}. */
 @Internal
@@ -76,7 +78,8 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
     private final String databaseName;
     private final byte[] unavailableValuePlaceholder;
     private final String unavailableValuePlaceholderString;
-    private final boolean sanitizeFieldNames;
+    private final String unavailableValueUuidPlaceholder;
+    private final FieldNameAdjustmentMode fieldNameAdjustmentMode;
     private final boolean deleteNonKeyNullAsDefault;
     private final Map<io.debezium.relational.TableId, Set<String>> deleteBeforeColumns =
             new HashMap<>();
@@ -121,7 +124,7 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
                 includeDatabaseInTableId,
                 databaseName,
                 RelationalDatabaseConnectorConfig.DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER.getBytes(),
-                false,
+                FieldNameAdjustmentMode.NONE,
                 deleteNonKeyNullAsDefault);
     }
 
@@ -131,7 +134,7 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
             boolean includeDatabaseInTableId,
             String databaseName,
             byte[] unavailableValuePlaceholder,
-            boolean sanitizeFieldNames,
+            FieldNameAdjustmentMode fieldNameAdjustmentMode,
             boolean deleteNonKeyNullAsDefault) {
         super(new PostgresSchemaDataTypeInference(), changelogMode);
         this.readableMetadataList = readableMetadataList;
@@ -140,7 +143,9 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
         this.unavailableValuePlaceholder = unavailableValuePlaceholder;
         // Debezium emits the placeholder of string columns decoded with the platform charset
         this.unavailableValuePlaceholderString = new String(unavailableValuePlaceholder);
-        this.sanitizeFieldNames = sanitizeFieldNames;
+        this.unavailableValueUuidPlaceholder =
+                UUID.nameUUIDFromBytes(unavailableValuePlaceholder).toString();
+        this.fieldNameAdjustmentMode = fieldNameAdjustmentMode;
         this.deleteNonKeyNullAsDefault = deleteNonKeyNullAsDefault;
     }
 
@@ -221,13 +226,67 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
 
     private boolean isUnavailableValue(Object value) {
         if (value instanceof String) {
-            return unavailableValuePlaceholderString.equals(value);
+            String stringValue = (String) value;
+            return unavailableValuePlaceholderString.equals(stringValue)
+                    || isUnavailableHstoreJson(stringValue);
         }
         if (value instanceof byte[]) {
             return Arrays.equals(unavailableValuePlaceholder, (byte[]) value);
         }
         if (value instanceof ByteBuffer) {
             return ByteBuffer.wrap(unavailableValuePlaceholder).equals(value);
+        }
+        if (value instanceof Map) {
+            return isUnavailableHstoreMap((Map<?, ?>) value);
+        }
+        if (value instanceof List) {
+            return isUnavailableArrayList((List<?>) value);
+        }
+        return false;
+    }
+
+    private boolean isUnavailableHstoreJson(String value) {
+        if (!value.startsWith("{") || !value.contains(unavailableValuePlaceholderString)) {
+            return false;
+        }
+        try {
+            return isUnavailableHstoreMap(OBJECT_MAPPER.readValue(value, Map.class));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean isUnavailableHstoreMap(Map<?, ?> value) {
+        return value.size() == 1
+                && value.containsKey(unavailableValuePlaceholderString)
+                && unavailableValuePlaceholderString.equals(
+                        value.get(unavailableValuePlaceholderString));
+    }
+
+    private boolean isUnavailableArrayList(List<?> value) {
+        if (value.size() == 1) {
+            Object element = value.get(0);
+            if (element instanceof String) {
+                return unavailableValuePlaceholderString.equals(element)
+                        || unavailableValueUuidPlaceholder.equals(element);
+            }
+            if (element instanceof byte[]) {
+                return Arrays.equals(unavailableValuePlaceholder, (byte[]) element);
+            }
+        }
+        if (value.size() == unavailableValuePlaceholder.length) {
+            boolean matchesInt = true;
+            boolean matchesLong = true;
+            for (int i = 0; i < unavailableValuePlaceholder.length; i++) {
+                Object element = value.get(i);
+                int expected = unavailableValuePlaceholder[i];
+                matchesInt &= element instanceof Integer && ((Integer) element) == expected;
+                matchesLong &= element instanceof Long && ((Long) element) == expected;
+                if (!matchesInt && !matchesLong) {
+                    return false;
+                }
+            }
+            return matchesInt || matchesLong;
         }
         return false;
     }
@@ -331,7 +390,9 @@ public class PostgresEventDeserializer extends DebeziumEventDeserializationSchem
     /** Maps a column name to its field name in Debezium structs, which may be sanitized. */
     private String structFieldName(String columnName) {
         if (fieldNamer == null) {
-            fieldNamer = FieldNameSelector.defaultNonRelationalSelector(sanitizeFieldNames);
+            fieldNamer =
+                    FieldNameSelector.defaultNonRelationalSelector(
+                            fieldNameAdjustmentMode.createAdjuster());
         }
         return fieldNamer.fieldNameFor(columnName);
     }

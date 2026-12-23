@@ -1319,7 +1319,13 @@ public class PostgresPipelineITCase extends PostgresTestBase {
                                 + SERIES
                                 + "))",
                         null),
-                Arguments.of("BYTEA", LARGE_BYTEA, "bytes"));
+                Arguments.of("TEXT[]", "ARRAY(SELECT md5(i::text) FROM " + SERIES + ")", null),
+                Arguments.of(
+                        "INT[]",
+                        "ARRAY(SELECT (random() * 2000000000)::int FROM generate_series(1, 10000))",
+                        null),
+                Arguments.of("BYTEA", LARGE_BYTEA, "bytes"),
+                Arguments.of("BYTEA", LARGE_BYTEA, "hex"));
     }
 
     @ParameterizedTest(name = "{0}, binary.handling.mode={2}")
@@ -1385,20 +1391,12 @@ public class PostgresPipelineITCase extends PostgresTestBase {
     }
 
     static Stream<Arguments> unchangedToastedValuesWithoutPlaceholder() {
-        return Stream.of(
-                Arguments.of("TEXT[]", "ARRAY(SELECT md5(i::text) FROM " + SERIES + ")", null),
-                Arguments.of(
-                        "INT[]",
-                        "ARRAY(SELECT (random() * 2000000000)::int FROM generate_series(1, 10000))",
-                        null),
-                Arguments.of("BYTEA", LARGE_BYTEA, "base64"),
-                Arguments.of("BYTEA", LARGE_BYTEA, "hex"));
+        return Stream.of(Arguments.of("BYTEA", LARGE_BYTEA, "base64"));
     }
 
     /**
-     * Known limitation: Debezium 1.9 converts these unchanged TOASTed values to null instead of the
-     * unavailable value placeholder, so they cannot be told apart from an actual null and overwrite
-     * the stored value. Newer Debezium versions emit type-specific placeholders for them.
+     * Debezium still converts an unchanged TOASTed binary value to null in base64 mode, so it
+     * cannot be told apart from an actual null and overwrites the stored value.
      */
     @ParameterizedTest(name = "{0}, binary.handling.mode={2}")
     @MethodSource("unchangedToastedValuesWithoutPlaceholder")

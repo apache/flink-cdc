@@ -19,6 +19,7 @@ package org.apache.flink.cdc.connectors.base.config;
 
 import org.apache.flink.cdc.connectors.base.options.StartupOptions;
 import org.apache.flink.cdc.connectors.base.source.IncrementalSource;
+import org.apache.flink.cdc.debezium.table.DebeziumOptions;
 
 import io.debezium.config.Configuration;
 
@@ -72,7 +73,7 @@ public abstract class BaseSourceConfig implements SourceConfig {
         this.closeIdleReaders = closeIdleReaders;
         this.skipSnapshotBackfill = skipSnapshotBackfill;
         this.isScanNewlyAddedTableEnabled = isScanNewlyAddedTableEnabled;
-        this.dbzProperties = dbzProperties;
+        this.dbzProperties = DebeziumOptions.translateLegacyProperties(dbzProperties);
         this.dbzConfiguration = dbzConfiguration;
         this.assignUnboundedChunkFirst = assignUnboundedChunkFirst;
         this.releaseSnapshotMetadataEnabled = releaseSnapshotMetadataEnabled;

@@ -40,6 +40,9 @@ import org.apache.flink.cdc.debezium.event.DebeziumEventDeserializationSchema;
 import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
 
+import io.debezium.config.CommonConnectorConfig.FieldNameAdjustmentMode;
+import io.debezium.schema.SchemaNameAdjuster;
+
 import java.util.ArrayList;
 import java.util.List;
 
@@ -96,7 +99,7 @@ public class PostgresDataSource implements DataSource {
                         postgresSourceConfig
                                 .getDbzConnectorConfig()
                                 .getUnavailableValuePlaceholder(),
-                        postgresSourceConfig.getDbzConnectorConfig().getSanitizeFieldNames(),
+                        getFieldNameAdjustmentMode(postgresSourceConfig),
                         deleteNonKeyNullAsDefault);
 
         PostgresOffsetFactory postgresOffsetFactory = new PostgresOffsetFactory();
@@ -125,6 +128,18 @@ public class PostgresDataSource implements DataSource {
     @VisibleForTesting
     public DebeziumChangelogMode getChangelogMode() {
         return changelogMode;
+    }
+
+    private static FieldNameAdjustmentMode getFieldNameAdjustmentMode(
+            PostgresSourceConfig sourceConfig) {
+        SchemaNameAdjuster adjuster = sourceConfig.getDbzConnectorConfig().fieldNameAdjuster();
+        if (adjuster == SchemaNameAdjuster.AVRO_UNICODE_FIELD_NAMER) {
+            return FieldNameAdjustmentMode.AVRO_UNICODE;
+        }
+        if (adjuster == SchemaNameAdjuster.AVRO_FIELD_NAMER) {
+            return FieldNameAdjustmentMode.AVRO;
+        }
+        return FieldNameAdjustmentMode.NONE;
     }
 
     @Override

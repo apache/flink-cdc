@@ -29,11 +29,22 @@ import io.debezium.pipeline.ErrorHandler;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.kafka.connect.errors.ConnectException;
 
+import java.util.regex.Pattern;
+
 /**
  * A subclass implementation of {@link ErrorHandler} which filter some {@link DebeziumException}, we
  * use this class instead of {@link io.debezium.connector.mysql.MySqlErrorHandler}.
  */
 public class MySqlErrorHandler extends ErrorHandler {
+    // Debezium <= 2.4 only detected a stale schema deep inside TableSchemaBuilder, which raised a
+    // ConnectException ending with this text. Debezium 2.5 additionally validates the row size
+    // against the known schema up-front and raises a DebeziumException matching the pattern below.
+    private static final String SCHEMA_OUT_OF_SYNC_MSG_SUFFIX =
+            "internal schema representation is probably out of sync with real database schema";
+    private static final Pattern COLUMN_SIZE_MISMATCH_MSG_PATTERN =
+            Pattern.compile(
+                    "Error processing row in .+, internal schema size \\d+, but row size \\d+");
+
     private final MySqlSourceConfig sourceConfig;
 
     public MySqlErrorHandler(
@@ -41,7 +52,7 @@ public class MySqlErrorHandler extends ErrorHandler {
             ChangeEventQueue<?> queue,
             MySqlTaskContext context,
             MySqlSourceConfig sourceConfig) {
-        super(MySqlConnector.class, mySqlConnectorConfig, queue);
+        super(MySqlConnector.class, mySqlConnectorConfig, queue, null);
         this.sourceConfig = sourceConfig;
     }
 
@@ -62,12 +73,19 @@ public class MySqlErrorHandler extends ErrorHandler {
     }
 
     private boolean isSchemaOutOfSyncException(Throwable t) {
+        if (!sourceConfig.getStartupOptions().isStreamOnly()) {
+            return false;
+        }
         Throwable rootCause = ExceptionUtils.getRootCause(t);
-        return rootCause instanceof ConnectException
-                && rootCause
-                        .getMessage()
-                        .endsWith(
-                                "internal schema representation is probably out of sync with real database schema")
-                && sourceConfig.getStartupOptions().isStreamOnly();
+        if (rootCause == null || rootCause.getMessage() == null) {
+            return false;
+        }
+        String message = rootCause.getMessage();
+        if (rootCause instanceof ConnectException
+                && message.endsWith(SCHEMA_OUT_OF_SYNC_MSG_SUFFIX)) {
+            return true;
+        }
+        return rootCause instanceof DebeziumException
+                && COLUMN_SIZE_MISMATCH_MSG_PATTERN.matcher(message).find();
     }
 }

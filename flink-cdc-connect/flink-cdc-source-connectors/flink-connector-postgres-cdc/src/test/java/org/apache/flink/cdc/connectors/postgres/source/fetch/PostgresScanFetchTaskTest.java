@@ -472,17 +472,17 @@ class PostgresScanFetchTaskTest extends PostgresTestBase {
         assertHistoricalRow(
                 afterById.get(1),
                 "0001-01-01T00:00:00",
-                "0001-01-01T00:00:00Z",
+                "0001-01-01T00:00:00.000000Z",
                 LocalDate.of(1, 1, 1));
         assertHistoricalRow(
                 afterById.get(2),
                 "1582-10-04T00:00:00",
-                "1582-10-04T00:00:00Z",
+                "1582-10-04T00:00:00.000000Z",
                 LocalDate.of(1582, 10, 4));
         assertHistoricalRow(
                 afterById.get(3),
                 "1582-10-15T00:00:00",
-                "1582-10-15T00:00:00Z",
+                "1582-10-15T00:00:00.000000Z",
                 LocalDate.of(1582, 10, 15));
         assertHistoricalRow(
                 afterById.get(4),
@@ -492,7 +492,7 @@ class PostgresScanFetchTaskTest extends PostgresTestBase {
         assertHistoricalRow(
                 afterById.get(5),
                 "1901-01-02T00:00:00",
-                "1901-01-02T00:00:00Z",
+                "1901-01-02T00:00:00.000000Z",
                 LocalDate.of(1901, 1, 2));
     }
 
@@ -672,22 +672,22 @@ class PostgresScanFetchTaskTest extends PostgresTestBase {
             assertHistoricalRow(
                     rows.get(2),
                     "-0004-02-29T00:00:00",
-                    "-0004-02-29T00:00:00Z",
+                    "-0004-02-29T00:00:00.000000Z",
                     LocalDate.of(-4, 2, 29));
             assertHistoricalRow(
                     rows.get(3),
                     "0000-02-28T00:00:00",
-                    "0000-02-28T00:00:00Z",
+                    "0000-02-28T00:00:00.000000Z",
                     LocalDate.of(0, 2, 28));
             assertHistoricalRow(
                     rows.get(4),
                     "0000-03-01T00:00:00",
-                    "0000-03-01T00:00:00Z",
+                    "0000-03-01T00:00:00.000000Z",
                     LocalDate.of(0, 3, 1));
             assertHistoricalRow(
                     rows.get(5),
                     "0004-02-29T00:00:00",
-                    "0004-02-29T00:00:00Z",
+                    "0004-02-29T00:00:00.000000Z",
                     LocalDate.of(4, 2, 29));
         }
     }

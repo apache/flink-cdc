@@ -36,7 +36,7 @@ import org.apache.flink.connector.base.source.reader.RecordEmitter;
 
 import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
-import io.debezium.connector.postgresql.connection.ServerInfo.ReplicaIdentity;
+import io.debezium.connector.postgresql.connection.ReplicaIdentityInfo.ReplicaIdentity;
 import io.debezium.data.Envelope;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
@@ -206,7 +206,7 @@ public class PostgresPipelineRecordEmitter<T> extends PostgresSourceRecordEmitte
             return;
         }
         try (PostgresConnection jdbc = postgresDialect.openJdbcConnection()) {
-            ReplicaIdentity identity = jdbc.readReplicaIdentityInfo(tableId);
+            ReplicaIdentity identity = jdbc.readReplicaIdentityInfo(tableId).getReplicaIdentity();
             Set<String> identityIndexColumns =
                     identity == ReplicaIdentity.INDEX
                             ? PostgresSchemaUtils.replicaIdentityColumns(jdbc, tableId)

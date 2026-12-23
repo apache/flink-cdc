@@ -22,19 +22,21 @@ import org.apache.flink.cdc.connectors.db2.source.offset.LsnOffset;
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.FlinkRuntimeException;
+import org.apache.flink.util.TemporaryClassLoaderContext;
 
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.db2.Db2Connection;
 import io.debezium.connector.db2.Db2ConnectorConfig;
 import io.debezium.connector.db2.Db2DatabaseSchema;
-import io.debezium.connector.db2.Db2TopicSelector;
+import io.debezium.connector.db2.Db2ValueConverters;
 import io.debezium.connector.db2.Lsn;
 import io.debezium.connector.db2.SourceInfo;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.Column;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
-import io.debezium.schema.TopicSelector;
-import io.debezium.util.SchemaNameAdjuster;
+import io.debezium.schema.SchemaNameAdjuster;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import org.apache.kafka.connect.source.SourceRecord;
 
 import javax.annotation.Nullable;
@@ -174,6 +176,24 @@ public class Db2Utils {
         return new LsnOffset(changeLsn, commitLsn, eventSerialNo);
     }
 
+    /**
+     * Converts a Flink CDC {@link Offset} to the map expected by Debezium's offset loader. Debezium
+     * stores {@code event_serial_no} as a {@link Long}, while {@link Offset} only carries string
+     * values, so restore the numeric type before handing it to the loader.
+     */
+    public static Map<String, Object> toDebeziumOffset(Offset offset) {
+        Map<String, Object> debeziumOffset = new HashMap<>();
+        offset.getOffset()
+                .forEach(
+                        (key, value) ->
+                                debeziumOffset.put(
+                                        key,
+                                        EVENT_SERIAL_NO_KEY.equals(key) && value != null
+                                                ? Long.valueOf(value)
+                                                : value));
+        return debeziumOffset;
+    }
+
     /** Fetch current largest log sequence number (LSN) of the database. */
     public static LsnOffset currentLsn(Db2Connection connection) {
         try {
@@ -229,11 +249,24 @@ public class Db2Utils {
 
     public static Db2DatabaseSchema createDb2DatabaseSchema(
             Db2ConnectorConfig connectorConfig, Db2Connection connection) {
-        TopicSelector<TableId> topicSelector = Db2TopicSelector.defaultSelector(connectorConfig);
+        TopicNamingStrategy<TableId> topicSelector;
+        // Debezium 2.0 resolves classes through the thread context class loader; pin it to the
+        // loader that loaded Debezium so a stale/closed Flink user class loader cannot break it.
+        try (TemporaryClassLoaderContext ignored =
+                TemporaryClassLoaderContext.of(CommonConnectorConfig.class.getClassLoader())) {
+            topicSelector =
+                    connectorConfig.getTopicNamingStrategy(
+                            CommonConnectorConfig.TOPIC_NAMING_STRATEGY);
+        }
         SchemaNameAdjuster schemaNameAdjuster = SchemaNameAdjuster.create();
+        // Debezium 2.0 Db2DatabaseSchema requires the value converters explicitly.
+        Db2ValueConverters valueConverters =
+                new Db2ValueConverters(
+                        connectorConfig.getDecimalMode(),
+                        connectorConfig.getTemporalPrecisionMode());
 
         return new Db2DatabaseSchema(
-                connectorConfig, schemaNameAdjuster, topicSelector, connection);
+                connectorConfig, valueConverters, schemaNameAdjuster, topicSelector, connection);
     }
 
     // --------------------------private method-------------------------------
