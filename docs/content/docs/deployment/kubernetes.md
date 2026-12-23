@@ -268,7 +268,7 @@ spec:
         # don't modify this name
         - name: flink-main-container
           volumeMounts:
-            - mountPath: /opt/flink/flink-cdc-@@VERSION@@/conf
+            - mountPath: /opt/flink/flink-cdc-@@VERSION@@-<line>/conf
               name: flink-cdc-pipeline-config
       volumes:
         - configMap:
