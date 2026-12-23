@@ -129,6 +129,12 @@ limitations under the License.
         <flink.connector.elasticsearch.version>3.1.0-1.20</flink.connector.elasticsearch.version>
         <paimon.flink.major.version>1.20</paimon.flink.major.version>
         <fluss.flink.major.version>1.20</fluss.flink.major.version>
+        <!-- Connectors whose external SDK has no artifacts for the flink2
+             generation wire their shade and deploy plugin skips to this flag.
+             It flips to true under the flink2 profile, so the opted-in
+             connectors skip their fat jar and deploy on that line while they
+             still compile and run their unit tests, until the SDK catches up. -->
+        <connector.generation.skip>false</connector.generation.skip>
     </properties>
 
     <dependencyManagement>
@@ -894,6 +900,9 @@ limitations under the License.
                 <paimon.flink.major.version>2.2</paimon.flink.major.version>
                 <iceberg.flink.major.version>2.0</iceberg.flink.major.version>
                 <fluss.flink.major.version>2.3</fluss.flink.major.version>
+                <!-- Opted-in connectors (external SDK without flink2 artifacts)
+                     skip their fat jar and deploy on this line. -->
+                <connector.generation.skip>true</connector.generation.skip>
             </properties>
             <build>
                 <pluginManagement>
