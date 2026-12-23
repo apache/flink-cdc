@@ -26,6 +26,7 @@ import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.pipeline.PipelineOptions;
 import org.apache.flink.cdc.common.pipeline.RouteMode;
 import org.apache.flink.cdc.common.pipeline.SchemaChangeBehavior;
+import org.apache.flink.cdc.common.route.RouteRule;
 import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.runtime.operators.AbstractStreamOperatorAdapter;
 import org.apache.flink.cdc.runtime.operators.schema.common.CoordinationResponseUtils;
@@ -63,10 +64,10 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -112,6 +113,28 @@ public class RegularEventOperatorTestHarness<
             SchemaChangeBehavior behavior,
             Set<SchemaChangeEventType> enabledEventTypes,
             Set<SchemaChangeEventType> errorsOnEventTypes) {
+        this(
+                operator,
+                numOutputs,
+                schemaEvolveDuration,
+                rpcTimeout,
+                behavior,
+                enabledEventTypes,
+                errorsOnEventTypes,
+                Collections.emptyList(),
+                RouteMode.ALL_MATCH);
+    }
+
+    private RegularEventOperatorTestHarness(
+            OP operator,
+            int numOutputs,
+            Duration schemaEvolveDuration,
+            Duration rpcTimeout,
+            SchemaChangeBehavior behavior,
+            Set<SchemaChangeEventType> enabledEventTypes,
+            Set<SchemaChangeEventType> errorsOnEventTypes,
+            List<RouteRule> routingRules,
+            RouteMode routeMode) {
         this.operator = operator;
         this.numOutputs = numOutputs;
         this.mockedContext =
@@ -124,11 +147,29 @@ public class RegularEventOperatorTestHarness<
                         Executors.newFixedThreadPool(1),
                         new CollectingMetadataApplier(
                                 schemaEvolveDuration, enabledEventTypes, errorsOnEventTypes),
-                        new ArrayList<>(),
-                        RouteMode.ALL_MATCH,
+                        routingRules,
+                        routeMode,
                         behavior,
                         rpcTimeout);
         schemaRegistryGateway = new TestingSchemaRegistryGateway(schemaRegistry);
+    }
+
+    public static <OP extends AbstractStreamOperatorAdapter<E>, E extends Event>
+            RegularEventOperatorTestHarness<OP, E> withRoutingRules(
+                    OP operator,
+                    int numOutputs,
+                    List<RouteRule> routingRules,
+                    RouteMode routeMode) {
+        return new RegularEventOperatorTestHarness<>(
+                operator,
+                numOutputs,
+                null,
+                DEFAULT_RPC_TIMEOUT,
+                SchemaChangeBehavior.EVOLVE,
+                Arrays.stream(SchemaChangeEventTypeFamily.ALL).collect(Collectors.toSet()),
+                Collections.emptySet(),
+                routingRules,
+                routeMode);
     }
 
     public static <OP extends AbstractStreamOperatorAdapter<E>, E extends Event>
@@ -243,7 +284,8 @@ public class RegularEventOperatorTestHarness<
             throws ExecutionException, InterruptedException {
         return CoordinationResponseUtils.unwrap(
                 schemaRegistry
-                        .handleCoordinationRequest(new SchemaChangeRequest(tableId, event, 0))
+                        .handleCoordinationRequest(
+                                new SchemaChangeRequest(Collections.singletonList(event), 0))
                         .get());
     }
 
