@@ -233,3 +233,15 @@ CREATE TABLE zerofill_types
 
 INSERT INTO zerofill_types
 VALUES (DEFAULT, 1, 2, 3, 4, 5, 6, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5);
+
+CREATE TABLE set_types
+(
+    id                   INT,
+    set_c                SET('a', ''),
+    PRIMARY KEY (id)
+) DEFAULT CHARSET=utf8;
+
+INSERT INTO set_types
+VALUES (11, 1),
+       (12, 3),
+       (13, NULL);

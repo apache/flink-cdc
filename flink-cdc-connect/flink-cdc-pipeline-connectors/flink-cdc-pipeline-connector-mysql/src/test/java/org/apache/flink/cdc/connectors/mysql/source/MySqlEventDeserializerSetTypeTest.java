@@ -30,6 +30,9 @@ import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests for converting MySQL SET columns with {@link MySqlEventDeserializer}. */
@@ -54,14 +57,28 @@ class MySqlEventDeserializerSetTypeTest {
     void testSetValuesAreConvertedToArrays() throws Exception {
         TestDeserializer deserializer = new TestDeserializer();
 
-        RecordData twoValues = convert(deserializer, "a,b");
-        ArrayData tags = twoValues.getArray(1);
-        assertThat(tags.size()).isEqualTo(2);
-        assertThat(tags.getString(0).toString()).isEqualTo("a");
-        assertThat(tags.getString(1).toString()).isEqualTo("b");
-
-        assertThat(convert(deserializer, "").getArray(1).size()).isZero();
+        assertThat(toList(convert(deserializer, "a,b"))).containsExactly("a", "b");
+        assertThat(toList(convert(deserializer, "a"))).containsExactly("a");
+        assertThat(toList(convert(deserializer, ""))).isEmpty();
         assertThat(convert(deserializer, null).isNullAt(1)).isTrue();
+    }
+
+    @Test
+    void testEmptySetMembersAreKept() throws Exception {
+        TestDeserializer deserializer = new TestDeserializer();
+
+        assertThat(toList(convert(deserializer, "a,"))).containsExactly("a", "");
+        assertThat(toList(convert(deserializer, ",a"))).containsExactly("", "a");
+        assertThat(toList(convert(deserializer, "a,,b"))).containsExactly("a", "", "b");
+    }
+
+    private static List<String> toList(RecordData record) {
+        ArrayData tags = record.getArray(1);
+        List<String> elements = new ArrayList<>();
+        for (int i = 0; i < tags.size(); i++) {
+            elements.add(tags.getString(i).toString());
+        }
+        return elements;
     }
 
     private static RecordData convert(TestDeserializer deserializer, String tags) throws Exception {

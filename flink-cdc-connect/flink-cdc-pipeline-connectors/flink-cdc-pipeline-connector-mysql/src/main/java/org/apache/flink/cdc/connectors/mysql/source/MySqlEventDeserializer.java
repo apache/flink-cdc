@@ -197,7 +197,7 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
             if (value.isEmpty()) {
                 return new GenericArrayData(new Object[0]);
             }
-            String[] elements = value.split(",");
+            String[] elements = value.split(",", -1);
             Object[] array = new Object[elements.length];
             for (int i = 0; i < elements.length; i++) {
                 array[i] = BinaryStringData.fromString(elements[i]);
