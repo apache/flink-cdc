@@ -18,16 +18,21 @@
 package org.apache.flink.cdc.connectors.mysql.source;
 
 import org.apache.flink.cdc.common.annotation.Internal;
+import org.apache.flink.cdc.common.data.RecordData;
 import org.apache.flink.cdc.common.data.binary.BinaryStringData;
 import org.apache.flink.cdc.common.event.ChangeEvent;
 import org.apache.flink.cdc.common.event.CreateTableEvent;
+import org.apache.flink.cdc.common.event.DataChangeEvent;
 import org.apache.flink.cdc.common.event.DropTableEvent;
 import org.apache.flink.cdc.common.event.SchemaChangeEvent;
 import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.types.DataType;
 import org.apache.flink.cdc.connectors.mysql.source.parser.CustomMySqlAntlrDdlParser;
 import org.apache.flink.cdc.connectors.mysql.table.MySqlReadableMetadata;
 import org.apache.flink.cdc.debezium.event.DebeziumEventDeserializationSchema;
+import org.apache.flink.cdc.debezium.event.SourceRecordEventDeserializer;
 import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
+import org.apache.flink.cdc.debezium.table.DeserializationRuntimeConverter;
 import org.apache.flink.table.data.TimestampData;
 
 import com.esri.core.geometry.ogc.OGCGeometry;
@@ -41,6 +46,8 @@ import io.debezium.relational.history.HistoryRecord;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -60,6 +67,7 @@ import static org.apache.flink.cdc.connectors.mysql.utils.MySqlSchemaUtils.toDbz
 @Internal
 public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
 
+    private static final Logger LOG = LoggerFactory.getLogger(MySqlEventDeserializer.class);
     private static final long serialVersionUID = 1L;
 
     public static final String SCHEMA_CHANGE_EVENT_KEY_NAME =
@@ -76,6 +84,7 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
 
     private final List<MySqlReadableMetadata> readableMetadataList;
     private final boolean isTableIdCaseInsensitive;
+    private final boolean appendOnly;
 
     public MySqlEventDeserializer(
             DebeziumChangelogMode changelogMode,
@@ -88,7 +97,8 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
                 new ArrayList<>(),
                 includeSchemaChanges,
                 tinyInt1isBit,
-                isTableIdCaseInsensitive);
+                isTableIdCaseInsensitive,
+                false);
     }
 
     public MySqlEventDeserializer(
@@ -98,12 +108,31 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
             boolean includeComments,
             boolean tinyInt1isBit,
             boolean isTableIdCaseInsensitive) {
+        this(
+                changelogMode,
+                includeSchemaChanges,
+                readableMetadataList,
+                includeComments,
+                tinyInt1isBit,
+                isTableIdCaseInsensitive,
+                false);
+    }
+
+    public MySqlEventDeserializer(
+            DebeziumChangelogMode changelogMode,
+            boolean includeSchemaChanges,
+            List<MySqlReadableMetadata> readableMetadataList,
+            boolean includeComments,
+            boolean tinyInt1isBit,
+            boolean isTableIdCaseInsensitive,
+            boolean appendOnly) {
         super(new MySqlSchemaDataTypeInference(), changelogMode);
         this.includeSchemaChanges = includeSchemaChanges;
         this.readableMetadataList = readableMetadataList;
         this.includeComments = includeComments;
         this.tinyInt1isBit = tinyInt1isBit;
         this.isTableIdCaseInsensitive = isTableIdCaseInsensitive;
+        this.appendOnly = appendOnly;
     }
 
     @Override
@@ -126,6 +155,9 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
                 customParser.setCurrentDatabase(databaseName);
                 customParser.parse(ddl, tables);
                 List<SchemaChangeEvent> changes = customParser.getAndClearParsedEvents();
+                if (appendOnly) {
+                    changes.replaceAll(this::removePrimaryKeys);
+                }
                 changes.forEach(this::applyChangeEvent);
                 return changes;
             } catch (IOException e) {
@@ -133,6 +165,22 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
             }
         }
         return Collections.emptyList();
+    }
+
+    private SchemaChangeEvent removePrimaryKeys(SchemaChangeEvent changeEvent) {
+        if (changeEvent instanceof CreateTableEvent) {
+            CreateTableEvent createTableEvent = (CreateTableEvent) changeEvent;
+            org.apache.flink.cdc.common.schema.Schema schema = createTableEvent.getSchema();
+            return new CreateTableEvent(
+                    createTableEvent.tableId(),
+                    org.apache.flink.cdc.common.schema.Schema.newBuilder()
+                            .setColumns(schema.getColumns())
+                            .partitionKey(schema.partitionKeys())
+                            .options(schema.options())
+                            .comment(schema.comment())
+                            .build());
+        }
+        return changeEvent;
     }
 
     @Override
@@ -172,19 +220,107 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
 
     @Override
     protected Map<String, String> getMetadata(SourceRecord record) {
+        return getMetadata(record, null);
+    }
+
+    protected Map<String, String> getMetadata(SourceRecord record, String opType) {
         Map<String, String> metadataMap = new HashMap<>();
         readableMetadataList.forEach(
                 (mySqlReadableMetadata -> {
-                    Object metadata = mySqlReadableMetadata.getConverter().read(record);
-                    if (mySqlReadableMetadata.equals(MySqlReadableMetadata.OP_TS)) {
+                    if (mySqlReadableMetadata.equals(MySqlReadableMetadata.ROW_KIND)) {
+                        if (appendOnly) {
+                            // In append-only mode, map row_kind to the original operation type
+                            metadataMap.put(mySqlReadableMetadata.getKey(), opType);
+                        }
+                        // Skip ROW_KIND in non-append-only mode since it throws
+                        // UnsupportedOperationException
+                    } else if (mySqlReadableMetadata.equals(MySqlReadableMetadata.OP_TS)) {
+                        Object metadata = mySqlReadableMetadata.getConverter().read(record);
                         metadataMap.put(
                                 mySqlReadableMetadata.getKey(),
                                 String.valueOf(((TimestampData) metadata).getMillisecond()));
                     } else {
+                        Object metadata = mySqlReadableMetadata.getConverter().read(record);
                         metadataMap.put(mySqlReadableMetadata.getKey(), String.valueOf(metadata));
                     }
                 }));
         return metadataMap;
+    }
+
+    @Override
+    public List<DataChangeEvent> deserializeDataChangeRecord(SourceRecord record) throws Exception {
+        if (!appendOnly) {
+            // Use default behavior when append-only is not enabled
+            return super.deserializeDataChangeRecord(record);
+        }
+
+        // Append-only mode: convert all operations to INSERT events, but preserve original
+        // operation type
+        Envelope.Operation op = Envelope.operationFor(record);
+        TableId tableId = getTableId(record);
+
+        Struct value = (Struct) record.value();
+        Schema valueSchema = record.valueSchema();
+
+        if (op == Envelope.Operation.CREATE || op == Envelope.Operation.READ) {
+            Map<String, String> meta = getMetadata(record, "+I");
+            RecordData after = extractAfterData(value, valueSchema);
+            return Collections.singletonList(DataChangeEvent.insertEvent(tableId, after, meta));
+        } else if (op == Envelope.Operation.DELETE) {
+            Map<String, String> meta = getMetadata(record, "-D");
+            // For DELETE: convert to INSERT with before data
+            RecordData before = extractBeforeData(value, valueSchema);
+            return Collections.singletonList(DataChangeEvent.insertEvent(tableId, before, meta));
+        } else if (op == Envelope.Operation.UPDATE) {
+            // For UPDATE: convert to INSERT with after data (and optionally before data if ALL
+            // mode)
+            RecordData after = extractAfterData(value, valueSchema);
+            List<DataChangeEvent> events = new ArrayList<>();
+
+            if (changelogMode == DebeziumChangelogMode.ALL) {
+                Map<String, String> beforeMeta = getMetadata(record, "-U");
+                // Generate INSERT event for before data (UPDATE_BEFORE -> INSERT)
+                RecordData before = extractBeforeData(value, valueSchema);
+                events.add(DataChangeEvent.insertEvent(tableId, before, beforeMeta));
+            }
+
+            Map<String, String> afterMeta = getMetadata(record, "+U");
+            // Generate INSERT event for after data (UPDATE_AFTER -> INSERT)
+            events.add(DataChangeEvent.insertEvent(tableId, after, afterMeta));
+            return events;
+        } else {
+            LOG.trace("Received {} operation, skip", op);
+            return Collections.emptyList();
+        }
+    }
+
+    private RecordData extractBeforeData(Struct value, Schema valueSchema) throws Exception {
+        Schema beforeSchema =
+                SourceRecordEventDeserializer.fieldSchema(valueSchema, Envelope.FieldName.BEFORE);
+        Struct beforeValue =
+                SourceRecordEventDeserializer.fieldStruct(value, Envelope.FieldName.BEFORE);
+        return extractData(beforeValue, beforeSchema);
+    }
+
+    private RecordData extractAfterData(Struct value, Schema valueSchema) throws Exception {
+        Schema afterSchema =
+                SourceRecordEventDeserializer.fieldSchema(valueSchema, Envelope.FieldName.AFTER);
+        Struct afterValue =
+                SourceRecordEventDeserializer.fieldStruct(value, Envelope.FieldName.AFTER);
+        return extractData(afterValue, afterSchema);
+    }
+
+    private RecordData extractData(Struct value, Schema valueSchema) throws Exception {
+        if (value == null) {
+            return null;
+        }
+        DataType dataType = schemaDataTypeInference.infer(value, valueSchema);
+        DeserializationRuntimeConverter converter = createNotNullConverter(dataType);
+        // Null-safe wrapper
+        if (value == null) {
+            return null;
+        }
+        return (RecordData) converter.convert(value, valueSchema);
     }
 
     @Override

@@ -345,4 +345,12 @@ public class MySqlDataSourceOptions {
                     .defaultValue(-1d)
                     .withDescription(
                             "The maximum number of records emitted per second, the default value: -1, means no rate limiting.");
+
+    @Experimental
+    public static final ConfigOption<Boolean> SCAN_READ_CHANGELOG_AS_APPEND_ONLY_ENABLED =
+            ConfigOptions.key("scan.read-changelog-as-append-only.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to convert the changelog data stream to an append-only data stream");
 }

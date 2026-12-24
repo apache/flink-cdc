@@ -349,12 +349,24 @@ pipeline:
         例如，更新快照阶段已更新的值，或删除快照阶段已删除的数据。这些重放的 binlog 事件应进行特殊处理。
     </tr>
     <tr>
+      <td>scan.read-changelog-as-append-only.enabled</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">false</td>
+      <td>Boolean</td>
+      <td>
+        是否将所有变更作为 INSERT 事件输出，并移除输出表结构中的主键。
+        更新操作会将更新前和更新后的数据分别作为 INSERT 事件输出。
+      </td>
+    </tr>
+    <tr>
       <td>metadata.list</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">(none)</td>
       <td>String</td>
       <td>
         可额外读取的 SourceRecord 中元数据的列表，后续可直接使用在 transform 模块，英文逗号 `,` 分割。目前可用值包含：op_ts。
+        当 scan.read-changelog-as-append-only.enabled 为 true 时，还可使用 row_kind 元数据，其值为 +I（插入或快照）、-U（更新前）、+U（更新后）和 -D（删除）。
+        在 metadata.list 中配置 row_kind 时，必须启用 append-only 模式。
       </td>
     </tr>
     <tr>
