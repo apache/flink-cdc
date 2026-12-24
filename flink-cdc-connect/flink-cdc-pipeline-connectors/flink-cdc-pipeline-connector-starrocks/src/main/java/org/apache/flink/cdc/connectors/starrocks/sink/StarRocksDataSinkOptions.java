@@ -130,7 +130,9 @@ public class StarRocksDataSinkOptions {
                                     + "written by the same sink subtask within the same flush cycle share one "
                                     + "StarRocks transaction label, so they become visible atomically. Requires "
                                     + "StarRocks server version >= 4.0 and all target tables must be in the same "
-                                    + "database. Only at-least-once semantics is supported.");
+                                    + "database. Only at-least-once semantics is supported. It always uses "
+                                    + "transaction stream load, so 'sink.at-least-once.use-transaction-stream-load' "
+                                    + "must not be set to false.");
 
     public static final ConfigOption<Long> SINK_MULTI_TABLE_TRANSACTION_BUFFER_SIZE =
             ConfigOptions.key("sink.transaction.multi-table.buffer-size")

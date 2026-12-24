@@ -60,6 +60,7 @@ public class StarRocksDataSinkFactory implements DataSinkFactory {
 
         StarRocksSinkOptions sinkOptions =
                 buildSinkConnectorOptions(context.getFactoryConfiguration());
+        checkMultiTableTransactionOptions(sinkOptions);
         checkStarRocksVersionForMultiTableTransaction(sinkOptions);
         TableCreateConfig tableCreateConfig =
                 TableCreateConfig.from(context.getFactoryConfiguration());
@@ -71,6 +72,26 @@ public class StarRocksDataSinkFactory implements DataSinkFactory {
                         ? ZoneId.systemDefault()
                         : ZoneId.of(zoneStr);
         return new StarRocksDataSink(sinkOptions, tableCreateConfig, schemaChangeConfig, zoneId);
+    }
+
+    /**
+     * Fails fast when multi-table transaction stream load is enabled while transaction stream load
+     * is explicitly disabled, since multi-table transactions always rely on transaction stream
+     * load.
+     */
+    private void checkMultiTableTransactionOptions(StarRocksSinkOptions sinkOptions) {
+        if (sinkOptions.isMultiTableTransactionEnabled()
+                && !sinkOptions.getSinkAtLeastOnceUseTransactionStreamLoad()) {
+            throw new ValidationException(
+                    String.format(
+                            "Option '%s' requires transaction stream load, so it cannot be used with option "
+                                    + "'%s' set to false. Please remove '%s' or set it to true, or disable "
+                                    + "'%s'.",
+                            StarRocksDataSinkOptions.SINK_MULTI_TABLE_TRANSACTION_ENABLED.key(),
+                            StarRocksDataSinkOptions.SINK_AT_LEAST_ONCE_USE_TRANSACTION_LOAD.key(),
+                            StarRocksDataSinkOptions.SINK_AT_LEAST_ONCE_USE_TRANSACTION_LOAD.key(),
+                            StarRocksDataSinkOptions.SINK_MULTI_TABLE_TRANSACTION_ENABLED.key()));
+        }
     }
 
     /**

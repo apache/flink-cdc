@@ -54,19 +54,23 @@ import org.testcontainers.containers.Container;
 import org.testcontainers.containers.wait.strategy.LogMessageWaitStrategy;
 import org.testcontainers.lifecycle.Startables;
 
+import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 import java.util.stream.Stream;
 
 import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOptions.JDBC_URL;
 import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOptions.LOAD_URL;
 import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOptions.PASSWORD;
+import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOptions.SINK_LABEL_PREFIX;
 import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOptions.SINK_MULTI_TABLE_TRANSACTION_BUFFER_SIZE;
 import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOptions.SINK_MULTI_TABLE_TRANSACTION_ENABLED;
 import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOptions.USERNAME;
@@ -177,12 +181,14 @@ class StarRocksMultiTableTransactionITCase {
                 env.fromCollection(
                         generateEvents(products, orders), TypeInformation.of(Event.class));
 
+        String labelPrefix = "flink-cdc-multi-table-it-" + UUID.randomUUID() + "-";
         Configuration config =
                 new Configuration()
                         .set(LOAD_URL, STARROCKS_CONTAINER.getLoadUrl())
                         .set(JDBC_URL, STARROCKS_CONTAINER.getJdbcUrl())
                         .set(USERNAME, StarRocksContainer.STARROCKS_USERNAME)
                         .set(PASSWORD, StarRocksContainer.STARROCKS_PASSWORD)
+                        .set(SINK_LABEL_PREFIX, labelPrefix)
                         .set(SINK_MULTI_TABLE_TRANSACTION_ENABLED, true)
                         .set(SINK_MULTI_TABLE_TRANSACTION_BUFFER_SIZE, 1024 * 1024L);
 
@@ -201,6 +207,10 @@ class StarRocksMultiTableTransactionITCase {
 
         List<String> ordersRows = fetchTableContent("orders", 3);
         assertThat(ordersRows).containsExactlyInAnyOrder("100 | 1 | 2", "101 | 2 | 1");
+
+        // Rows of both tables are committed by one shared transaction. If each table were
+        // committed independently, there would be two committed transactions under the prefix.
+        assertThat(fetchCommittedTransactionLabels(labelPrefix)).hasSize(1);
     }
 
     private static DataSink createStarRocksDataSink(Configuration factoryConfiguration) {
@@ -325,6 +335,35 @@ class StarRocksMultiTableTransactionITCase {
             results.add(String.join(" | ", columns));
         }
         return results;
+    }
+
+    /**
+     * Returns the labels of the transactions that were committed under the given label prefix. The
+     * label is the second column and the transaction status is the fourth column in the result of
+     * {@code SHOW PROC}.
+     */
+    private static List<String> fetchCommittedTransactionLabels(String labelPrefix)
+            throws SQLException {
+        List<String> labels = new ArrayList<>();
+        try (Connection connection = STARROCKS_CONTAINER.createConnection("");
+                Statement statement = connection.createStatement();
+                ResultSet rs =
+                        statement.executeQuery(
+                                String.format(
+                                        "SHOW PROC '/transactions/%s/finished'",
+                                        StarRocksContainer.STARROCKS_DATABASE_NAME))) {
+            while (rs.next()) {
+                String label = rs.getString(2);
+                String status = rs.getString(4);
+                if (label != null
+                        && label.startsWith(labelPrefix)
+                        && ("COMMITTED".equalsIgnoreCase(status)
+                                || "VISIBLE".equalsIgnoreCase(status))) {
+                    labels.add(label);
+                }
+            }
+        }
+        return labels;
     }
 
     /** Minimal factory context used to create the data sink. */

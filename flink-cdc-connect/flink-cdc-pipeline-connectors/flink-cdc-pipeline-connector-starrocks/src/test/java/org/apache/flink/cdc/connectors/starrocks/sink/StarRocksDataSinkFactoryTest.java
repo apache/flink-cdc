@@ -240,4 +240,55 @@ class StarRocksDataSinkFactoryTest {
                 .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("multi-table transaction");
     }
+
+    @Test
+    void testMultiTableTransactionRejectsDisabledTransactionStreamLoad() {
+        DataSinkFactory sinkFactory =
+                FactoryDiscoveryUtils.getFactoryByIdentifier("starrocks", DataSinkFactory.class);
+        Assertions.assertThat(sinkFactory).isInstanceOf(StarRocksDataSinkFactory.class);
+
+        Configuration conf = multiTableTransactionConf("false");
+
+        // The option check runs before the server version check, so no server is needed here
+        Assertions.assertThatThrownBy(() -> createStarRocksDataSink(sinkFactory, conf))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining(
+                        "it cannot be used with option "
+                                + "'sink.at-least-once.use-transaction-stream-load' set to false");
+    }
+
+    @Test
+    void testMultiTableTransactionAllowsEnabledTransactionStreamLoad() {
+        DataSinkFactory sinkFactory =
+                FactoryDiscoveryUtils.getFactoryByIdentifier("starrocks", DataSinkFactory.class);
+        Assertions.assertThat(sinkFactory).isInstanceOf(StarRocksDataSinkFactory.class);
+
+        Configuration conf = multiTableTransactionConf("true");
+
+        // The conflicting options are accepted, and the sink creation proceeds to the server
+        // version check, which fails because no StarRocks server is running
+        Assertions.assertThatThrownBy(() -> createStarRocksDataSink(sinkFactory, conf))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("Failed to check the StarRocks server version");
+    }
+
+    private Configuration multiTableTransactionConf(String useTransactionStreamLoad) {
+        return Configuration.fromMap(
+                ImmutableMap.<String, String>builder()
+                        .put("jdbc-url", "jdbc:mysql://127.0.0.1:59030")
+                        .put("load-url", "127.0.0.1:58030")
+                        .put("username", "root")
+                        .put("password", "")
+                        .put("sink.transaction.multi-table.enabled", "true")
+                        .put(
+                                "sink.at-least-once.use-transaction-stream-load",
+                                useTransactionStreamLoad)
+                        .build());
+    }
+
+    private DataSink createStarRocksDataSink(DataSinkFactory sinkFactory, Configuration conf) {
+        return sinkFactory.createDataSink(
+                new FactoryHelper.DefaultContext(
+                        conf, conf, Thread.currentThread().getContextClassLoader()));
+    }
 }
