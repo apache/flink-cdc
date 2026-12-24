@@ -143,7 +143,7 @@ public class StarRocksUtils {
     private static DateTimeFormatter datetimeFormatter(int precision) {
         Preconditions.checkArgument(
                 precision < DATETIME_FORMATTERS.length,
-                "Temporal precision %d exceeds the maximum of %d.",
+                "Temporal precision %s exceeds the maximum of %s.",
                 precision,
                 DATETIME_FORMATTERS.length - 1);
         if (precision <= 0) {
@@ -170,7 +170,7 @@ public class StarRocksUtils {
     private static DateTimeFormatter timeFormatter(int precision) {
         Preconditions.checkArgument(
                 precision < TIME_FORMATTERS.length,
-                "Temporal precision %d exceeds the maximum of %d.",
+                "Temporal precision %s exceeds the maximum of %s.",
                 precision,
                 TIME_FORMATTERS.length - 1);
         if (precision <= 0) {

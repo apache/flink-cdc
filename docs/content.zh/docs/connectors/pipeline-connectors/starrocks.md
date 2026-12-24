@@ -230,6 +230,10 @@ pipeline:
 
 * 只支持主键表，因此源表必须有主键
 
+* 在 Transform 规则中配置 `primary-keys` 时，请避免使用值可能随更新而变化的 `TIMESTAMP` 或 `TIMESTAMP_LTZ` 列。
+  例如，源表主键为 `id`，目标表主键为 `(id, updated_at)` 时，即使只有 `updated_at` 的小数秒发生变化，也可能改变目标表主键。
+  如果上游针对这次变更只发送一条 `UPDATE` 事件，连接器会按新主键写入数据，旧行仍会保留。后续按新主键执行 `DELETE` 也无法删除旧行。
+
 * 暂不支持 exactly-once，连接器 通过 at-least-once 和主键表实现幂等写
 
 * 对于自动建表

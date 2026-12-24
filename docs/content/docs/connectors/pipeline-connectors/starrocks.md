@@ -238,6 +238,11 @@ pipeline:
 
 * Only support StarRocks primary key table, so the source table must have primary keys.
 
+* When setting `primary-keys` in a transform rule, avoid `TIMESTAMP` or `TIMESTAMP_LTZ` columns that can change on update.
+  For example, if the source key is `id` and the target key is `(id, updated_at)`, even a change to the fractional
+  seconds of `updated_at` can change the target key. If the source sends a single `UPDATE` event for this change,
+  the sink writes the new row without deleting the old one. A later `DELETE` using the new key leaves the old row in StarRocks.
+
 * Not support exactly-once. The connector uses at-least-once + primary key table for idempotent writing.
 
 * For creating table automatically
