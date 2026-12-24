@@ -201,8 +201,16 @@ class StarRocksMultiTableTransactionITCase {
         TableId products = TableId.tableId(StarRocksContainer.STARROCKS_DATABASE_NAME, "products");
         TableId orders = TableId.tableId(StarRocksContainer.STARROCKS_DATABASE_NAME, "orders");
 
+        // Checkpointing and restarts are disabled so that all rows are flushed by the single
+        // flush at the end of the job. A checkpoint in the middle of the job would commit the rows
+        // flushed so far in another transaction, and a restart would commit the replayed rows
+        // again.
+        StreamExecutionEnvironment singleFlushEnv =
+                StreamExecutionEnvironment.getExecutionEnvironment();
+        singleFlushEnv.setParallelism(DEFAULT_PARALLELISM);
+        RestartStrategyUtils.configureNoRestartStrategy(singleFlushEnv);
         DataStream<Event> stream =
-                env.fromCollection(
+                singleFlushEnv.fromCollection(
                         generateEvents(products, orders), TypeInformation.of(Event.class));
 
         String labelPrefix = newLabelPrefix();
@@ -213,7 +221,7 @@ class StarRocksMultiTableTransactionITCase {
                         .getSink();
         stream.sinkTo(starRocksSink);
 
-        env.execute("Multi-table transaction to StarRocks Sink");
+        singleFlushEnv.execute("Multi-table transaction to StarRocks Sink");
 
         List<String> productsRows = fetchTableContent("products", 3);
         assertThat(productsRows)
