@@ -22,6 +22,7 @@ import org.apache.flink.cdc.connectors.mysql.testutils.MySqlContainer;
 import org.apache.flink.cdc.connectors.mysql.testutils.MySqlVersion;
 import org.apache.flink.cdc.connectors.mysql.testutils.UniqueDatabase;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.util.RestartStrategyUtils;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
@@ -31,7 +32,9 @@ import org.apache.flink.util.CloseableIterator;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -45,6 +48,9 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Random;
 import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Integration tests for MySQL sharding tables. */
 public class MySqlConnectorShardingTableITCase extends MySqlSourceTestBase {
@@ -93,6 +99,88 @@ public class MySqlConnectorShardingTableITCase extends MySqlSourceTestBase {
             env.enableCheckpointing(200);
         } else {
             env.setParallelism(1);
+        }
+    }
+
+    @ParameterizedTest(
+            name =
+                    "incrementalSnapshot = {0}, storeOnlyCapturedTablesDdl = {1}, resolveTemplate = {2}")
+    @CsvSource({
+        "true, false, false",
+        "true, false, true",
+        "false, false, true",
+        "true, true, false",
+        "true, true, true",
+        "false, true, false",
+        "false, true, true"
+    })
+    @Timeout(120)
+    void testCreateTableLikeUncapturedTemplate(
+            boolean incrementalSnapshot,
+            boolean storeOnlyCapturedTablesDdl,
+            boolean resolveTemplate)
+            throws Exception {
+        setup(incrementalSnapshot);
+        env.setParallelism(1);
+        RestartStrategyUtils.configureNoRestartStrategy(env);
+        userDatabase1.createAndInitialize();
+        userDatabase2.createAndInitialize();
+        try (Connection refConnection = userDatabase2.getJdbcConnection();
+                Statement refStatement = refConnection.createStatement()) {
+            refStatement.execute("CREATE TABLE orders_template (id INT PRIMARY KEY)");
+        }
+        try (Connection connection = userDatabase1.getJdbcConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE orders_template (id INT PRIMARY KEY)");
+            statement.execute("CREATE TABLE orders_1 LIKE orders_template");
+            statement.execute("INSERT INTO orders_1 VALUES (1)");
+            String storeOnlyOption =
+                    storeOnlyCapturedTablesDdl
+                            ? "'debezium.database.history.store.only.captured.tables.ddl' = 'true',"
+                            : "";
+            tEnv.executeSql(
+                    String.format(
+                            "CREATE TABLE orders (id INT PRIMARY KEY NOT ENFORCED) WITH ("
+                                    + "'connector' = 'mysql-cdc',"
+                                    + "'hostname' = '%s', 'port' = '%s',"
+                                    + "'username' = '%s', 'password' = '%s',"
+                                    + "'database-name' = '%s', 'table-name' = 'orders_[0-9]+',"
+                                    + "'server-id' = '%s', 'server-time-zone' = 'UTC',"
+                                    + "'scan.incremental.snapshot.enabled' = '%s',"
+                                    + "%s"
+                                    + "'debezium.resolve.create.table.like.schema' = '%s')",
+                            MYSQL_CONTAINER.getHost(),
+                            MYSQL_CONTAINER.getDatabasePort(),
+                            TEST_USER,
+                            TEST_PASSWORD,
+                            userDatabase1.getDatabaseName(),
+                            getServerId(incrementalSnapshot),
+                            incrementalSnapshot,
+                            storeOnlyOption,
+                            resolveTemplate));
+            try (CloseableIterator<Row> rows = tEnv.executeSql("SELECT id FROM orders").collect()) {
+                assertThat(rows.next()).isEqualTo(Row.of(1));
+                statement.execute("INSERT INTO orders_1 VALUES (2)");
+                assertThat(rows.next()).isEqualTo(Row.of(2));
+
+                statement.execute("CREATE TABLE orders_2 LIKE orders_template");
+                statement.execute("INSERT INTO orders_2 VALUES (3)");
+                statement.execute("INSERT INTO orders_1 VALUES (4)");
+                if (resolveTemplate) {
+                    assertThat(rows.next()).isEqualTo(Row.of(3));
+                    assertThat(rows.next()).isEqualTo(Row.of(4));
+
+                    statement.execute(
+                            String.format(
+                                    "CREATE TABLE orders_3 LIKE `%s`.`orders_template`",
+                                    userDatabase2.getDatabaseName()));
+                    statement.execute("INSERT INTO orders_3 VALUES (5)");
+                    assertThat(rows.next()).isEqualTo(Row.of(5));
+                } else {
+                    assertThatThrownBy(rows::next)
+                            .hasStackTraceContaining("orders_2 whose schema isn't known");
+                }
+            }
         }
     }
 
