@@ -95,8 +95,7 @@ public class RecoveryTestSource extends RichParallelSourceFunction<Event>
         emit(context, events, events.size());
     }
 
-    private void emit(
-            SourceFunction.SourceContext<Event> context, List<Event> events, int end) {
+    private void emit(SourceFunction.SourceContext<Event> context, List<Event> events, int end) {
         while (running && cursor < end) {
             synchronized (context.getCheckpointLock()) {
                 context.collect(events.get(cursor));
