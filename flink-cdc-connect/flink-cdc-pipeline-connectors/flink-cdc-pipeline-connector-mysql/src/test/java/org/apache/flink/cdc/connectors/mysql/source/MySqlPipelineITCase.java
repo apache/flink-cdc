@@ -64,6 +64,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.lifecycle.Startables;
 
@@ -130,10 +131,11 @@ class MySqlPipelineITCase extends MySqlSourceTestBase {
         RestartStrategyUtils.configureNoRestartStrategy(env);
     }
 
-    @ParameterizedTest(name = "createLike = {0}")
-    @ValueSource(booleans = {false, true})
+    @ParameterizedTest(name = "template = {0}")
+    @CsvSource({"'', false", "orders_1, false", "orders_template, true"})
     @Timeout(120)
-    void testEmitCreateTableOnceBeforeFirstInsert(boolean createLike) throws Exception {
+    void testEmitCreateTableOnceBeforeFirstInsert(String template, boolean resolveTemplate)
+            throws Exception {
         env.setParallelism(1);
         inventoryDatabase.createAndInitialize();
         String database = inventoryDatabase.getDatabaseName();
@@ -141,6 +143,11 @@ class MySqlPipelineITCase extends MySqlSourceTestBase {
         executeSql(inventoryDatabase, "INSERT INTO orders_0 VALUES (1)");
 
         Map<String, String> options = new HashMap<>();
+        if (resolveTemplate) {
+            // The template predates the snapshot and is outside the capture pattern.
+            executeSql(inventoryDatabase, "CREATE TABLE " + template + " (id INT PRIMARY KEY)");
+            options.put("debezium.resolve.create.table.like.schema", "true");
+        }
         options.put(HOSTNAME.key(), MYSQL8_CONTAINER.getHost());
         options.put(PORT.key(), String.valueOf(MYSQL8_CONTAINER.getDatabasePort()));
         options.put(USERNAME.key(), TEST_USER);
@@ -180,19 +187,18 @@ class MySqlPipelineITCase extends MySqlSourceTestBase {
                     .isEqualTo(
                             DataChangeEvent.insertEvent(existing, rows.generate(new Object[] {2})));
 
-            if (createLike) {
+            if (!template.isEmpty() && !resolveTemplate) {
                 // Both parsers see the template DDL before the LIKE statement.
-                executeSql(inventoryDatabase, "CREATE TABLE orders_1 (id INT PRIMARY KEY)");
+                executeSql(inventoryDatabase, "CREATE TABLE " + template + " (id INT PRIMARY KEY)");
                 assertThat(events.next())
                         .isEqualTo(
-                                new CreateTableEvent(
-                                        TableId.tableId(database, "orders_1"), schema));
+                                new CreateTableEvent(TableId.tableId(database, template), schema));
             }
-            executeSql(
-                    inventoryDatabase,
-                    createLike
-                            ? "CREATE TABLE orders_2 LIKE orders_1"
-                            : "CREATE TABLE orders_2 (id INT PRIMARY KEY)");
+            String ddl =
+                    template.isEmpty()
+                            ? "CREATE TABLE orders_2 (id INT PRIMARY KEY)"
+                            : "CREATE TABLE orders_2 LIKE " + template;
+            executeSql(inventoryDatabase, ddl);
             assertThat(events.next()).isEqualTo(new CreateTableEvent(target, schema));
 
             executeSql(inventoryDatabase, "INSERT INTO orders_2 VALUES (3)");
@@ -201,6 +207,18 @@ class MySqlPipelineITCase extends MySqlSourceTestBase {
                     .containsExactly(
                             DataChangeEvent.insertEvent(target, rows.generate(new Object[] {3})),
                             DataChangeEvent.insertEvent(existing, rows.generate(new Object[] {4})));
+
+            if (resolveTemplate) {
+                executeSql(inventoryDatabase, "DROP TABLE orders_2");
+                assertThat(events.next()).isEqualTo(new DropTableEvent(target));
+                executeSql(inventoryDatabase, ddl);
+                assertThat(events.next()).isEqualTo(new CreateTableEvent(target, schema));
+                executeSql(inventoryDatabase, "INSERT INTO orders_2 VALUES (5)");
+                assertThat(events.next())
+                        .isEqualTo(
+                                DataChangeEvent.insertEvent(
+                                        target, rows.generate(new Object[] {5})));
+            }
         }
     }
 

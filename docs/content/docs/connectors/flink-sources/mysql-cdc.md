@@ -385,6 +385,17 @@ Only valid for cdc 1.x version. During a snapshot operation, the connector will 
           <td>The interval of sending heartbeat event for tracing the latest available binlog offsets.</td>
     </tr>
     <tr>
+      <td>debezium.resolve.create.table.like.schema</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">false</td>
+      <td>Boolean</td>
+      <td>When a captured table is created with <code>CREATE TABLE ... LIKE</code> and the template schema is missing from the cache, query the template with <code>SHOW CREATE TABLE</code> and parse the resulting definition under the target table name.
+          Use <code>CREATE TABLE t LIKE template</code>. The parenthesized form <code>(LIKE template)</code> does not trigger a lookup. Double-quoted identifiers or identifiers containing escaped backticks can cause the connector to query the wrong table.
+          The connector account needs permission to read the template definition. The lookup returns the current schema. Changing the template between table creation and binlog processing or replay can cause incorrect row decoding. Enable this option only for stable templates.
+          If the lookup fails, the connector logs a warning and continues. If a later <code>TABLE_MAP</code> event references the captured table while its schema is still unknown, <code>debezium.inconsistent.schema.handling.mode</code> applies (default <code>fail</code>).
+          This works during binlog reading with incremental snapshots enabled or disabled. The declared Flink SQL columns must remain compatible with the target table.</td>
+    </tr>
+    <tr>
       <td>debezium.*</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">(none)</td>
