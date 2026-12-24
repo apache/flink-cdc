@@ -27,21 +27,31 @@ import org.apache.flink.cdc.common.data.binary.BinaryStringData;
 import org.apache.flink.cdc.common.event.CreateTableEvent;
 import org.apache.flink.cdc.common.event.DataChangeEvent;
 import org.apache.flink.cdc.common.event.Event;
+import org.apache.flink.cdc.common.event.SchemaChangeEventTypeFamily;
 import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.factories.Factory;
+import org.apache.flink.cdc.common.pipeline.SchemaChangeBehavior;
 import org.apache.flink.cdc.common.schema.Column;
 import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.common.sink.DataSink;
 import org.apache.flink.cdc.common.sink.FlinkSinkProvider;
 import org.apache.flink.cdc.common.types.DataTypes;
 import org.apache.flink.cdc.common.types.RowType;
+import org.apache.flink.cdc.composer.definition.SinkDef;
+import org.apache.flink.cdc.composer.flink.coordination.OperatorIDGenerator;
+import org.apache.flink.cdc.composer.flink.translator.DataSinkTranslator;
+import org.apache.flink.cdc.composer.flink.translator.OperatorUidGenerator;
+import org.apache.flink.cdc.composer.flink.translator.SchemaOperatorTranslator;
+import org.apache.flink.cdc.connectors.starrocks.sink.utils.RecoveryTestSource;
 import org.apache.flink.cdc.connectors.starrocks.sink.utils.StarRocksContainer;
 import org.apache.flink.cdc.connectors.utils.ExternalResourceProxy;
 import org.apache.flink.cdc.runtime.typeutils.BinaryRecordDataGenerator;
+import org.apache.flink.cdc.runtime.typeutils.EventTypeInfo;
 import org.apache.flink.runtime.minicluster.RpcServiceSharing;
 import org.apache.flink.runtime.testutils.MiniClusterResourceConfiguration;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.util.RestartStrategyUtils;
 import org.apache.flink.test.util.MiniClusterWithClientResource;
 
 import org.junit.jupiter.api.AfterAll;
@@ -49,6 +59,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.testcontainers.containers.Container;
 import org.testcontainers.containers.wait.strategy.LogMessageWaitStrategy;
@@ -62,11 +73,15 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import static org.apache.flink.cdc.common.pipeline.PipelineOptions.DEFAULT_SCHEMA_OPERATOR_RPC_TIMEOUT;
 import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOptions.JDBC_URL;
 import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOptions.LOAD_URL;
 import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOptions.PASSWORD;
@@ -75,6 +90,7 @@ import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOp
 import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOptions.SINK_MULTI_TABLE_TRANSACTION_ENABLED;
 import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkOptions.USERNAME;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * IT tests for {@link StarRocksDataSink} with multi-table transaction stream load enabled. Requires
@@ -88,6 +104,13 @@ class StarRocksMultiTableTransactionITCase {
 
     private static final int DEFAULT_STARTUP_TIMEOUT_SECONDS = 240;
 
+    // The recovery tests run the source and the sink at the same time while waiting for a
+    // checkpoint to complete.
+    private static final int NUMBER_OF_SLOTS = 4;
+
+    private static final String SECOND_DATABASE_NAME =
+            StarRocksContainer.STARROCKS_DATABASE_NAME + "_2";
+
     private static final StreamExecutionEnvironment env =
             StreamExecutionEnvironment.getExecutionEnvironment();
 
@@ -100,7 +123,7 @@ class StarRocksMultiTableTransactionITCase {
                     new MiniClusterWithClientResource(
                             new MiniClusterResourceConfiguration.Builder()
                                     .setNumberTaskManagers(1)
-                                    .setNumberSlotsPerTaskManager(DEFAULT_PARALLELISM)
+                                    .setNumberSlotsPerTaskManager(NUMBER_OF_SLOTS)
                                     .setRpcServiceSharing(RpcServiceSharing.DEDICATED)
                                     .withHaLeadershipControl()
                                     .build()));
@@ -170,6 +193,7 @@ class StarRocksMultiTableTransactionITCase {
         executeSql(
                 String.format(
                         "DROP DATABASE IF EXISTS %s;", StarRocksContainer.STARROCKS_DATABASE_NAME));
+        executeSql(String.format("DROP DATABASE IF EXISTS %s;", SECOND_DATABASE_NAME));
     }
 
     @Test
@@ -181,19 +205,11 @@ class StarRocksMultiTableTransactionITCase {
                 env.fromCollection(
                         generateEvents(products, orders), TypeInformation.of(Event.class));
 
-        String labelPrefix = "flink-cdc-multi-table-it-" + UUID.randomUUID() + "-";
-        Configuration config =
-                new Configuration()
-                        .set(LOAD_URL, STARROCKS_CONTAINER.getLoadUrl())
-                        .set(JDBC_URL, STARROCKS_CONTAINER.getJdbcUrl())
-                        .set(USERNAME, StarRocksContainer.STARROCKS_USERNAME)
-                        .set(PASSWORD, StarRocksContainer.STARROCKS_PASSWORD)
-                        .set(SINK_LABEL_PREFIX, labelPrefix)
-                        .set(SINK_MULTI_TABLE_TRANSACTION_ENABLED, true)
-                        .set(SINK_MULTI_TABLE_TRANSACTION_BUFFER_SIZE, 1024 * 1024L);
-
+        String labelPrefix = newLabelPrefix();
         Sink<Event> starRocksSink =
-                ((FlinkSinkProvider) createStarRocksDataSink(config).getEventSinkProvider())
+                ((FlinkSinkProvider)
+                                createStarRocksDataSink(sinkConfig(labelPrefix))
+                                        .getEventSinkProvider())
                         .getSink();
         stream.sinkTo(starRocksSink);
 
@@ -213,6 +229,133 @@ class StarRocksMultiTableTransactionITCase {
         assertThat(fetchCommittedTransactionLabels(labelPrefix)).hasSize(1);
     }
 
+    @Test
+    @Timeout(value = 120, unit = TimeUnit.SECONDS)
+    void testWritesToBothTablesCommitAfterRecovery() throws Exception {
+        TableId products = TableId.tableId(StarRocksContainer.STARROCKS_DATABASE_NAME, "products");
+        TableId orders = TableId.tableId(StarRocksContainer.STARROCKS_DATABASE_NAME, "orders");
+        int eventsBeforeRecovery = generateEvents(products, orders).size();
+        RecoveryTestSource.EventProvider events =
+                () -> {
+                    List<Event> allEvents = new ArrayList<>(generateEvents(products, orders));
+                    allEvents.add(productInsert(products, 3, "mouse"));
+                    allEvents.add(orderInsert(orders, 102, 3, 4));
+                    return allEvents;
+                };
+        String labelPrefix = newLabelPrefix();
+
+        // The schema events are replayed after the recovery, so the data events of the tables
+        // written before the failure can be converted again
+        runPipelineWithRecovery(events, eventsBeforeRecovery, labelPrefix, true);
+
+        assertThat(fetchTableContent("products", 3))
+                .containsExactlyInAnyOrder(
+                        "1 | keyboard | 2023-01-01 00:00:00.0",
+                        "2 | monitor | 2023-01-01 00:00:00.0",
+                        "3 | mouse | 2023-01-01 00:00:00.0");
+        assertThat(fetchTableContent("orders", 3))
+                .containsExactlyInAnyOrder("100 | 1 | 2", "101 | 2 | 1", "102 | 3 | 4");
+        // One transaction was committed by the checkpoint before the failure, and the others
+        // were committed after the recovery.
+        assertThat(fetchCommittedTransactionLabels(labelPrefix)).hasSizeGreaterThanOrEqualTo(2);
+    }
+
+    @Test
+    @Timeout(value = 120, unit = TimeUnit.SECONDS)
+    void testCrossDatabaseIsRejectedAfterRecovery() throws Exception {
+        TableId products = TableId.tableId(StarRocksContainer.STARROCKS_DATABASE_NAME, "products");
+        RecoveryTestSource.EventProvider events =
+                () -> {
+                    List<Event> allEvents = new ArrayList<>();
+                    allEvents.add(new CreateTableEvent(products, productsSchema()));
+                    allEvents.add(productInsert(products, 1, "keyboard"));
+                    // The first DDL after the recovery creates a table in another database
+                    allEvents.add(
+                            new CreateTableEvent(
+                                    TableId.tableId(SECOND_DATABASE_NAME, "products"),
+                                    productsSchema()));
+                    return allEvents;
+                };
+
+        // No schema event is replayed, so the create-table event of the second database is the
+        // first DDL the metadata applier receives after the recovery
+        assertThatThrownBy(() -> runPipelineWithRecovery(events, 2, newLabelPrefix(), false))
+                .hasStackTraceContaining("same database");
+        assertThat(fetchTableNames(SECOND_DATABASE_NAME)).isEmpty();
+        // The row written before the failure was committed by the completed checkpoint
+        assertThat(fetchTableContent("products", 3))
+                .containsExactly("1 | keyboard | 2023-01-01 00:00:00.0");
+    }
+
+    /**
+     * Runs a pipeline made up of the source, the schema operator and the StarRocks sink. The job
+     * fails once after the checkpoint covering the first {@code recoveryIndex} events has
+     * completed, and is restarted from that checkpoint.
+     */
+    private void runPipelineWithRecovery(
+            RecoveryTestSource.EventProvider events,
+            int recoveryIndex,
+            String labelPrefix,
+            boolean replaySchemaChangeEvents)
+            throws Exception {
+        RestartStrategyUtils.configureFixedDelayRestartStrategy(env, 1, 0);
+        try {
+            DataStream<Event> stream =
+                    env.addSource(
+                                    new RecoveryTestSource(
+                                            events, recoveryIndex, replaySchemaChangeEvents),
+                                    new EventTypeInfo())
+                            .setParallelism(DEFAULT_PARALLELISM);
+
+            Configuration config = sinkConfig(labelPrefix);
+            DataSink starRocksSink = createStarRocksDataSink(config);
+
+            String schemaOperatorUid = "$$_schema_operator_$$";
+            stream =
+                    new SchemaOperatorTranslator(
+                                    SchemaChangeBehavior.EVOLVE,
+                                    schemaOperatorUid,
+                                    DEFAULT_SCHEMA_OPERATOR_RPC_TIMEOUT,
+                                    "UTC")
+                            .translateRegular(
+                                    stream,
+                                    DEFAULT_PARALLELISM,
+                                    starRocksSink
+                                            .getMetadataApplier()
+                                            .setAcceptedSchemaEvolutionTypes(
+                                                    Arrays.stream(SchemaChangeEventTypeFamily.ALL)
+                                                            .collect(Collectors.toSet())),
+                                    new ArrayList<>());
+
+            new DataSinkTranslator()
+                    .translate(
+                            new SinkDef("starrocks", "StarRocks Sink", config),
+                            stream,
+                            starRocksSink,
+                            new OperatorIDGenerator(schemaOperatorUid).generate(),
+                            new OperatorUidGenerator());
+
+            env.execute("Multi-table transaction recovery test");
+        } finally {
+            RestartStrategyUtils.configureNoRestartStrategy(env);
+        }
+    }
+
+    private static Configuration sinkConfig(String labelPrefix) {
+        return new Configuration()
+                .set(LOAD_URL, STARROCKS_CONTAINER.getLoadUrl())
+                .set(JDBC_URL, STARROCKS_CONTAINER.getJdbcUrl())
+                .set(USERNAME, StarRocksContainer.STARROCKS_USERNAME)
+                .set(PASSWORD, StarRocksContainer.STARROCKS_PASSWORD)
+                .set(SINK_LABEL_PREFIX, labelPrefix)
+                .set(SINK_MULTI_TABLE_TRANSACTION_ENABLED, true)
+                .set(SINK_MULTI_TABLE_TRANSACTION_BUFFER_SIZE, 1024 * 1024L);
+    }
+
+    private static String newLabelPrefix() {
+        return "flink-cdc-multi-table-it-" + UUID.randomUUID() + "-";
+    }
+
     private static DataSink createStarRocksDataSink(Configuration factoryConfiguration) {
         StarRocksDataSinkFactory factory = new StarRocksDataSinkFactory();
         Configuration pipelineConfiguration =
@@ -221,62 +364,59 @@ class StarRocksMultiTableTransactionITCase {
                 new FactoryContext(factoryConfiguration, pipelineConfiguration));
     }
 
-    private List<Event> generateEvents(TableId products, TableId orders) {
-        Schema productsSchema =
-                Schema.newBuilder()
-                        .column(Column.physicalColumn("id", DataTypes.INT()))
-                        .column(Column.physicalColumn("name", DataTypes.VARCHAR(17)))
-                        .column(Column.physicalColumn("updated_at", DataTypes.TIMESTAMP_LTZ(6)))
-                        .primaryKey("id")
-                        .build();
-        BinaryRecordDataGenerator productsGenerator =
+    private static List<Event> generateEvents(TableId products, TableId orders) {
+        List<Event> events = new ArrayList<>();
+        events.add(new CreateTableEvent(products, productsSchema()));
+        events.add(productInsert(products, 1, "keyboard"));
+        events.add(productInsert(products, 2, "monitor"));
+        events.add(new CreateTableEvent(orders, ordersSchema()));
+        events.add(orderInsert(orders, 100, 1, 2));
+        events.add(orderInsert(orders, 101, 2, 1));
+        return events;
+    }
+
+    private static Schema productsSchema() {
+        return Schema.newBuilder()
+                .column(Column.physicalColumn("id", DataTypes.INT().notNull()))
+                .column(Column.physicalColumn("name", DataTypes.VARCHAR(17)))
+                .column(Column.physicalColumn("updated_at", DataTypes.TIMESTAMP_LTZ(6)))
+                .primaryKey("id")
+                .build();
+    }
+
+    private static Schema ordersSchema() {
+        return Schema.newBuilder()
+                .column(Column.physicalColumn("id", DataTypes.INT().notNull()))
+                .column(Column.physicalColumn("product_id", DataTypes.INT()))
+                .column(Column.physicalColumn("quantity", DataTypes.INT()))
+                .primaryKey("id")
+                .build();
+    }
+
+    private static Event productInsert(TableId products, int id, String name) {
+        BinaryRecordDataGenerator generator =
                 new BinaryRecordDataGenerator(
                         RowType.of(
-                                DataTypes.INT(),
+                                DataTypes.INT().notNull(),
                                 DataTypes.VARCHAR(17),
                                 DataTypes.TIMESTAMP_LTZ(6)));
+        return DataChangeEvent.insertEvent(
+                products,
+                generator.generate(
+                        new Object[] {
+                            id,
+                            BinaryStringData.fromString(name),
+                            LocalZonedTimestampData.fromInstant(
+                                    Instant.parse("2023-01-01T00:00:00.000Z"))
+                        }));
+    }
 
-        Schema ordersSchema =
-                Schema.newBuilder()
-                        .column(Column.physicalColumn("id", DataTypes.INT()))
-                        .column(Column.physicalColumn("product_id", DataTypes.INT()))
-                        .column(Column.physicalColumn("quantity", DataTypes.INT()))
-                        .primaryKey("id")
-                        .build();
-        BinaryRecordDataGenerator ordersGenerator =
+    private static Event orderInsert(TableId orders, int id, int productId, int quantity) {
+        BinaryRecordDataGenerator generator =
                 new BinaryRecordDataGenerator(
-                        RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT()));
-
-        List<Event> events = new ArrayList<>();
-        events.add(new CreateTableEvent(products, productsSchema));
-        events.add(
-                DataChangeEvent.insertEvent(
-                        products,
-                        productsGenerator.generate(
-                                new Object[] {
-                                    1,
-                                    BinaryStringData.fromString("keyboard"),
-                                    LocalZonedTimestampData.fromInstant(
-                                            Instant.parse("2023-01-01T00:00:00.000Z"))
-                                })));
-        events.add(
-                DataChangeEvent.insertEvent(
-                        products,
-                        productsGenerator.generate(
-                                new Object[] {
-                                    2,
-                                    BinaryStringData.fromString("monitor"),
-                                    LocalZonedTimestampData.fromInstant(
-                                            Instant.parse("2023-01-01T00:00:00.000Z"))
-                                })));
-        events.add(new CreateTableEvent(orders, ordersSchema));
-        events.add(
-                DataChangeEvent.insertEvent(
-                        orders, ordersGenerator.generate(new Object[] {100, 1, 2})));
-        events.add(
-                DataChangeEvent.insertEvent(
-                        orders, ordersGenerator.generate(new Object[] {101, 2, 1})));
-        return events;
+                        RowType.of(DataTypes.INT().notNull(), DataTypes.INT(), DataTypes.INT()));
+        return DataChangeEvent.insertEvent(
+                orders, generator.generate(new Object[] {id, productId, quantity}));
     }
 
     private static void executeSql(String sql) {
@@ -335,6 +475,23 @@ class StarRocksMultiTableTransactionITCase {
             results.add(String.join(" | ", columns));
         }
         return results;
+    }
+
+    private static List<String> fetchTableNames(String database) throws SQLException {
+        List<String> tables = new ArrayList<>();
+        try (Connection connection = STARROCKS_CONTAINER.createConnection("");
+                Statement statement = connection.createStatement();
+                ResultSet rs =
+                        statement.executeQuery(
+                                String.format(
+                                        "SELECT table_name FROM information_schema.tables "
+                                                + "WHERE table_schema = '%s'",
+                                        database))) {
+            while (rs.next()) {
+                tables.add(rs.getString(1));
+            }
+        }
+        return tables;
     }
 
     /**
