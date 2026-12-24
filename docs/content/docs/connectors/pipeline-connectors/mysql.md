@@ -370,12 +370,24 @@ pipeline:
       </td>
     </tr>
     <tr>
+      <td>scan.read-changelog-as-append-only.enabled</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">false</td>
+      <td>Boolean</td>
+      <td>
+        Whether to emit all changes as INSERT events and omit primary keys from emitted schemas.
+        Updates produce separate INSERT events for the before and after images.
+      </td>
+    </tr>
+    <tr>
       <td>metadata.list</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">(none)</td>
       <td>String</td>
       <td>
         List of readable metadata from SourceRecord to be passed to downstream and could be used in transform module, split by `,`. Available readable metadata are: op_ts.
+        The row_kind metadata is also available when scan.read-changelog-as-append-only.enabled is true, with values +I (insert or snapshot), -U (update before), +U (update after), and -D (delete).
+        Configuring row_kind in metadata.list requires append-only mode to be enabled.
       </td>
     </tr>
     <tr>

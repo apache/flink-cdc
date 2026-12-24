@@ -155,6 +155,9 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
                 customParser.setCurrentDatabase(databaseName);
                 customParser.parse(ddl, tables);
                 List<SchemaChangeEvent> changes = customParser.getAndClearParsedEvents();
+                if (appendOnly) {
+                    changes.replaceAll(this::removePrimaryKeys);
+                }
                 changes.forEach(this::applyChangeEvent);
                 return changes;
             } catch (IOException e) {
@@ -162,6 +165,22 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
             }
         }
         return Collections.emptyList();
+    }
+
+    private SchemaChangeEvent removePrimaryKeys(SchemaChangeEvent changeEvent) {
+        if (changeEvent instanceof CreateTableEvent) {
+            CreateTableEvent createTableEvent = (CreateTableEvent) changeEvent;
+            org.apache.flink.cdc.common.schema.Schema schema = createTableEvent.getSchema();
+            return new CreateTableEvent(
+                    createTableEvent.tableId(),
+                    org.apache.flink.cdc.common.schema.Schema.newBuilder()
+                            .setColumns(schema.getColumns())
+                            .partitionKey(schema.partitionKeys())
+                            .options(schema.options())
+                            .comment(schema.comment())
+                            .build());
+        }
+        return changeEvent;
     }
 
     @Override

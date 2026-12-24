@@ -84,9 +84,11 @@ import java.util.stream.Stream;
 
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.HOSTNAME;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.INCLUDE_COMMENTS_ENABLED;
+import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.METADATA_LIST;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.PASSWORD;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.PORT;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_BINLOG_NEWLY_ADDED_TABLE_ENABLED;
+import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_READ_CHANGELOG_AS_APPEND_ONLY_ENABLED;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCHEMA_CHANGE_ENABLED;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SERVER_TIME_ZONE;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.TABLES;
@@ -201,6 +203,82 @@ class MySqlPipelineITCase extends MySqlSourceTestBase {
                     .containsExactly(
                             DataChangeEvent.insertEvent(target, rows.generate(new Object[] {3})),
                             DataChangeEvent.insertEvent(existing, rows.generate(new Object[] {4})));
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    void testAppendOnlyForTableCreatedDuringStreaming() throws Exception {
+        env.setParallelism(1);
+        inventoryDatabase.createAndInitialize();
+        String database = inventoryDatabase.getDatabaseName();
+        executeSql(inventoryDatabase, "CREATE TABLE orders_0 (id INT PRIMARY KEY, val INT)");
+        executeSql(inventoryDatabase, "INSERT INTO orders_0 VALUES (1, 10)");
+
+        Map<String, String> options = new HashMap<>();
+        options.put(HOSTNAME.key(), MYSQL8_CONTAINER.getHost());
+        options.put(PORT.key(), String.valueOf(MYSQL8_CONTAINER.getDatabasePort()));
+        options.put(USERNAME.key(), TEST_USER);
+        options.put(PASSWORD.key(), TEST_PASSWORD);
+        options.put(SERVER_TIME_ZONE.key(), "UTC");
+        options.put(TABLES.key(), database + ".orders_[0-9]+");
+        options.put(SCAN_BINLOG_NEWLY_ADDED_TABLE_ENABLED.key(), "true");
+        options.put(SCAN_READ_CHANGELOG_AS_APPEND_ONLY_ENABLED.key(), "true");
+        options.put(METADATA_LIST.key(), "row_kind");
+        Factory.Context context =
+                new FactoryHelper.DefaultContext(
+                        Configuration.fromMap(options), null, getClass().getClassLoader());
+        MySqlDataSource source =
+                (MySqlDataSource) new MySqlDataSourceFactory().createDataSource(context);
+        FlinkSourceProvider provider = (FlinkSourceProvider) source.getEventSourceProvider();
+        TableId existing = TableId.tableId(database, "orders_0");
+        TableId target = TableId.tableId(database, "orders_1");
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.INT().notNull())
+                        .physicalColumn("val", DataTypes.INT())
+                        .build();
+        BinaryRecordDataGenerator rows =
+                new BinaryRecordDataGenerator(new DataType[] {DataTypes.INT(), DataTypes.INT()});
+        Map<String, String> insertMetadata = Collections.singletonMap("row_kind", "+I");
+        try (CloseableIterator<Event> events =
+                env.fromSource(
+                                provider.getSource(),
+                                WatermarkStrategy.noWatermarks(),
+                                MySqlDataSourceFactory.IDENTIFIER,
+                                new EventTypeInfo())
+                        .executeAndCollect()) {
+            assertThat(events.next()).isEqualTo(new CreateTableEvent(existing, schema));
+            assertThat(events.next())
+                    .isEqualTo(
+                            DataChangeEvent.insertEvent(
+                                    existing, rows.generate(new Object[] {1, 10}), insertMetadata));
+            // A binlog row confirms that streaming has started before the new table is created.
+            executeSql(inventoryDatabase, "INSERT INTO orders_0 VALUES (2, 20)");
+            assertThat(events.next())
+                    .isEqualTo(
+                            DataChangeEvent.insertEvent(
+                                    existing, rows.generate(new Object[] {2, 20}), insertMetadata));
+
+            executeSql(inventoryDatabase, "CREATE TABLE orders_1 (id INT PRIMARY KEY, val INT)");
+            assertThat(events.next()).isEqualTo(new CreateTableEvent(target, schema));
+            executeSql(inventoryDatabase, "INSERT INTO orders_1 VALUES (3, 30)");
+            assertThat(events.next())
+                    .isEqualTo(
+                            DataChangeEvent.insertEvent(
+                                    target, rows.generate(new Object[] {3, 30}), insertMetadata));
+
+            executeSql(inventoryDatabase, "UPDATE orders_1 SET val = 31 WHERE id = 3");
+            assertThat(fetchResults(events, 2))
+                    .containsExactly(
+                            DataChangeEvent.insertEvent(
+                                    target,
+                                    rows.generate(new Object[] {3, 30}),
+                                    Collections.singletonMap("row_kind", "-U")),
+                            DataChangeEvent.insertEvent(
+                                    target,
+                                    rows.generate(new Object[] {3, 31}),
+                                    Collections.singletonMap("row_kind", "+U")));
         }
     }
 

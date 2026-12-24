@@ -928,6 +928,24 @@ class TransformParserTest {
     }
 
     @Test
+    void testRowKindAliasWithoutRowKindMetadata() {
+        List<ProjectionColumn> columns =
+                TransformParser.generateProjectionColumns(
+                        "id, op AS row_kind",
+                        Arrays.asList(
+                                Column.physicalColumn("id", DataTypes.INT()),
+                                Column.physicalColumn("op", DataTypes.STRING())),
+                        Collections.emptyList(),
+                        new SupportedMetadataColumn[] {new TestMetadataColumn()});
+
+        Assertions.assertThat(columns)
+                .extracting(ProjectionColumn::getColumn)
+                .containsExactly(
+                        Column.physicalColumn("id", DataTypes.INT()),
+                        Column.physicalColumn("row_kind", DataTypes.STRING()));
+    }
+
+    @Test
     void testGenerateProjectionColumns() {
         List<Column> testColumns =
                 Arrays.asList(

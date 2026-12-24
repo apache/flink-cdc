@@ -175,6 +175,17 @@ public class MySqlDataSourceFactory implements DataSourceFactory {
         double scanRateLimitRecordsPerSecond = config.get(SCAN_RATE_LIMIT_RECORDS_PER_SECOND);
         boolean scanReadChangelogAsAppendOnlyEnabled =
                 config.get(SCAN_READ_CHANGELOG_AS_APPEND_ONLY_ENABLED);
+        List<MySqlReadableMetadata> readableMetadataList =
+                listReadableMetadata(config.get(METADATA_LIST));
+        if (!scanReadChangelogAsAppendOnlyEnabled
+                && readableMetadataList.contains(MySqlReadableMetadata.ROW_KIND)) {
+            throw new ValidationException(
+                    String.format(
+                            "'%s' in '%s' is only supported when '%s' is true.",
+                            MySqlReadableMetadata.ROW_KIND.getKey(),
+                            METADATA_LIST.key(),
+                            SCAN_READ_CHANGELOG_AS_APPEND_ONLY_ENABLED.key()));
+        }
 
         validateIntegerOption(SCAN_INCREMENTAL_SNAPSHOT_CHUNK_SIZE, splitSize, 1);
         validateIntegerOption(CHUNK_META_GROUP_SIZE, splitMetaGroupSize, 1);
@@ -295,8 +306,6 @@ public class MySqlDataSourceFactory implements DataSourceFactory {
             LOG.info("Add chunkKeyColumn {}.", chunkKeyColumnMap);
             configFactory.chunkKeyColumn(chunkKeyColumnMap);
         }
-        String metadataList = config.get(METADATA_LIST);
-        List<MySqlReadableMetadata> readableMetadataList = listReadableMetadata(metadataList);
         return new MySqlDataSource(configFactory, readableMetadataList);
     }
 

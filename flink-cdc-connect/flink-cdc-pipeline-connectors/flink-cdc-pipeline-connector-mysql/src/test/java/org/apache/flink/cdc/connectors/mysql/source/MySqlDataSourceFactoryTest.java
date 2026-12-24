@@ -20,12 +20,17 @@ package org.apache.flink.cdc.connectors.mysql.source;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.Configuration;
 import org.apache.flink.cdc.common.factories.Factory;
+import org.apache.flink.cdc.common.factories.FactoryHelper;
+import org.apache.flink.cdc.common.source.SupportedMetadataColumn;
 import org.apache.flink.cdc.connectors.mysql.factory.MySqlDataSourceFactory;
 import org.apache.flink.cdc.connectors.mysql.testutils.UniqueDatabase;
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.catalog.ObjectPath;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -36,7 +41,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
+import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.CONNECT_TIMEOUT;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.HOSTNAME;
+import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.METADATA_LIST;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.PARSE_ONLINE_SCHEMA_CHANGES;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.PASSWORD;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.PORT;
@@ -295,6 +302,9 @@ class MySqlDataSourceFactoryTest extends MySqlSourceTestBase {
         MySqlDataSource dataSource = (MySqlDataSource) factory.createDataSource(context);
 
         assertThat(dataSource.getSourceConfig().isScanReadChangelogAsAppendOnly()).isFalse();
+        assertThat(dataSource.supportedMetadataColumns())
+                .extracting(SupportedMetadataColumn::getName)
+                .containsExactly("op_ts");
     }
 
     @Test
@@ -307,12 +317,16 @@ class MySqlDataSourceFactoryTest extends MySqlSourceTestBase {
         options.put(PASSWORD.key(), TEST_PASSWORD);
         options.put(TABLES.key(), inventoryDatabase.getDatabaseName() + ".prod\\.*");
         options.put(SCAN_READ_CHANGELOG_AS_APPEND_ONLY_ENABLED.key(), "true");
+        options.put(METADATA_LIST.key(), "op_ts, row_kind");
         Factory.Context context = new MockContext(Configuration.fromMap(options));
 
         MySqlDataSourceFactory factory = new MySqlDataSourceFactory();
         MySqlDataSource dataSource = (MySqlDataSource) factory.createDataSource(context);
 
         assertThat(dataSource.getSourceConfig().isScanReadChangelogAsAppendOnly()).isTrue();
+        assertThat(dataSource.supportedMetadataColumns())
+                .extracting(SupportedMetadataColumn::getName)
+                .containsExactly("op_ts", "row_kind");
     }
 
     @Test
@@ -331,6 +345,36 @@ class MySqlDataSourceFactoryTest extends MySqlSourceTestBase {
         MySqlDataSource dataSource = (MySqlDataSource) factory.createDataSource(context);
 
         assertThat(dataSource.getSourceConfig().isScanReadChangelogAsAppendOnly()).isFalse();
+        assertThat(dataSource.supportedMetadataColumns())
+                .extracting(SupportedMetadataColumn::getName)
+                .containsExactly("op_ts");
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = "false")
+    void testRejectRowKindMetadataWithoutAppendOnly(String appendOnly) {
+        Map<String, String> options = new HashMap<>();
+        options.put(HOSTNAME.key(), "127.0.0.1");
+        options.put(PORT.key(), "1");
+        options.put(USERNAME.key(), TEST_USER);
+        options.put(PASSWORD.key(), TEST_PASSWORD);
+        options.put(TABLES.key(), "inventory.orders");
+        options.put(CONNECT_TIMEOUT.key(), "1s");
+        options.put(METADATA_LIST.key(), "op_ts, row_kind");
+        if (appendOnly != null) {
+            options.put(SCAN_READ_CHANGELOG_AS_APPEND_ONLY_ENABLED.key(), appendOnly);
+        }
+        Factory.Context context =
+                new FactoryHelper.DefaultContext(
+                        Configuration.fromMap(options), null, getClass().getClassLoader());
+
+        assertThatThrownBy(() -> new MySqlDataSourceFactory().createDataSource(context))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining(METADATA_LIST.key())
+                .hasMessageContaining("row_kind")
+                .hasMessageContaining(SCAN_READ_CHANGELOG_AS_APPEND_ONLY_ENABLED.key())
+                .hasMessageContaining("true");
     }
 
     @Test

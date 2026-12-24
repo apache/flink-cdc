@@ -104,9 +104,12 @@ public class MySqlDataSource implements DataSource {
 
     @Override
     public SupportedMetadataColumn[] supportedMetadataColumns() {
-        return new SupportedMetadataColumn[] {
-            new OpTsMetadataColumn(), new RowKindMetadataColumn()
-        };
+        if (sourceConfig.isScanReadChangelogAsAppendOnly()) {
+            return new SupportedMetadataColumn[] {
+                new OpTsMetadataColumn(), new RowKindMetadataColumn()
+            };
+        }
+        return new SupportedMetadataColumn[] {new OpTsMetadataColumn()};
     }
 
     @Override
