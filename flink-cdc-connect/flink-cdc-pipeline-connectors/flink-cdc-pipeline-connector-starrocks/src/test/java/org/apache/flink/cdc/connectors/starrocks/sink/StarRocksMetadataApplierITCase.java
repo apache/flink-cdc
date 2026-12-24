@@ -18,6 +18,8 @@
 package org.apache.flink.cdc.connectors.starrocks.sink;
 
 import org.apache.flink.cdc.common.configuration.Configuration;
+import org.apache.flink.cdc.common.data.LocalZonedTimestampData;
+import org.apache.flink.cdc.common.data.TimestampData;
 import org.apache.flink.cdc.common.data.binary.BinaryRecordData;
 import org.apache.flink.cdc.common.data.binary.BinaryStringData;
 import org.apache.flink.cdc.common.event.AddColumnEvent;
@@ -57,6 +59,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -271,6 +275,51 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
     }
 
     @Test
+    void testTimestampPrecisionWithLocalTimeZone() throws Exception {
+        TableId tableId =
+                TableId.tableId(StarRocksContainer.STARROCKS_DATABASE_NAME, "timestamp_precision");
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.INT().notNull())
+                        .physicalColumn("ts3", DataTypes.TIMESTAMP(3))
+                        .physicalColumn("ts6", DataTypes.TIMESTAMP(6))
+                        .physicalColumn("ltz6", DataTypes.TIMESTAMP_LTZ(6))
+                        .physicalColumn("ts9", DataTypes.TIMESTAMP(9))
+                        .primaryKey("id")
+                        .build();
+        BinaryRecordData row =
+                generate(
+                        schema,
+                        1,
+                        TimestampData.fromLocalDateTime(
+                                LocalDateTime.parse("2024-01-01T12:00:00.123")),
+                        TimestampData.fromLocalDateTime(
+                                LocalDateTime.parse("2024-01-01T12:00:00.123456")),
+                        LocalZonedTimestampData.fromInstant(
+                                Instant.parse("2024-01-01T12:00:00.123456Z")),
+                        TimestampData.fromLocalDateTime(
+                                LocalDateTime.parse("2024-01-01T12:00:00.123456789")));
+
+        runJobWithEvents(
+                Arrays.asList(
+                        new CreateTableEvent(tableId, schema),
+                        DataChangeEvent.insertEvent(tableId, row)),
+                "Asia/Shanghai");
+
+        Assertions.assertThat(inspectTableSchema(tableId))
+                .containsExactly(
+                        "id | int | NO | true | null",
+                        "ts3 | datetime | YES | false | null",
+                        "ts6 | datetime | YES | false | null",
+                        "ltz6 | datetime | YES | false | null",
+                        "ts9 | datetime | YES | false | null");
+        Assertions.assertThat(fetchTableContent(tableId, 5))
+                .containsExactly(
+                        "1 | 2024-01-01 12:00:00.123 | 2024-01-01 12:00:00.123456"
+                                + " | 2024-01-01 20:00:00.123456 | 2024-01-01 12:00:00.123456");
+    }
+
+    @Test
     void testStarRocksAddColumn() throws Exception {
         TableId tableId =
                 TableId.tableId(
@@ -426,6 +475,10 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
     }
 
     private void runJobWithEvents(List<Event> events) throws Exception {
+        runJobWithEvents(events, "UTC");
+    }
+
+    private void runJobWithEvents(List<Event> events, String localTimeZone) throws Exception {
         DataStream<Event> stream = env.fromData(events, new EventTypeInfo()).setParallelism(1);
 
         Configuration config =
@@ -435,7 +488,7 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                         .set(USERNAME, StarRocksContainer.STARROCKS_USERNAME)
                         .set(PASSWORD, StarRocksContainer.STARROCKS_PASSWORD);
 
-        DataSink starRocksSink = createStarRocksDataSink(config);
+        DataSink starRocksSink = createStarRocksDataSink(config, localTimeZone);
 
         String schemaOperatorUid = "$$_schema_operator_$$";
 
@@ -444,7 +497,7 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                         SchemaChangeBehavior.EVOLVE,
                         schemaOperatorUid,
                         DEFAULT_SCHEMA_OPERATOR_RPC_TIMEOUT,
-                        "UTC");
+                        localTimeZone);
 
         OperatorIDGenerator schemaOperatorIDGenerator = new OperatorIDGenerator(schemaOperatorUid);
 

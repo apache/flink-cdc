@@ -248,7 +248,19 @@ pipeline:
 * 对于数据同步，pipeline 连接器使用 [StarRocks Sink 连接器](https://github.com/StarRocks/starrocks-connector-for-apache-flink)
   将数据写入 StarRocks，具体可以参考 [Sink 文档](https://github.com/StarRocks/starrocks-connector-for-apache-flink/blob/main/docs/content/connector-sink.md)。
 
+### 主键包含时间戳时的升级注意事项
+
+如果主键中包含 `TIMESTAMP` 或 `TIMESTAMP_LTZ` 列，请在升级前检查源数据是否包含小数秒。
+旧版连接器只写入整秒。例如，源表主键中的 `2024-01-01 12:00:00.123456` 在目标表中可能存为 `2024-01-01 12:00:00`。
+
+升级连接器不会改写已有主键。如果目标表保留小数秒，升级后按完整时间戳删除数据时可能无法匹配旧行，执行 upsert 时也可能额外插入一行。
+恢复增量写入前，请对照源表核对并修正受影响的主键。必要时，可将源表的最新全量快照同步到新表。
+
 ## 数据类型映射
+
+连接器按 `TIMESTAMP` 和 `TIMESTAMP_LTZ` 声明的精度写入小数秒，实际存储精度取决于目标表。
+例如，StarRocks 3.5.10 的 `DATETIME` 列最多保留 6 位小数（微秒），会将 `.123456789` 截断为 `.123456`。
+
 <div class="wy-table-responsive">
 <table class="colwidths-auto docutils">
     <thead>
@@ -312,12 +324,12 @@ pipeline:
     <tr>
       <td>TIMESTAMP</td>
       <td>DATETIME</td>
-      <td></td>
+      <td>保留原始日期和本地时间，不进行时区转换。</td>
     </tr>
     <tr>
       <td>TIMESTAMP_LTZ</td>
       <td>DATETIME</td>
-      <td></td>
+      <td>按 Pipeline 配置项 <code>local-time-zone</code> 指定的时区将时间点转换为本地时间。</td>
     </tr>
     <tr>
       <td>CHAR(n) where n <= 85</td>

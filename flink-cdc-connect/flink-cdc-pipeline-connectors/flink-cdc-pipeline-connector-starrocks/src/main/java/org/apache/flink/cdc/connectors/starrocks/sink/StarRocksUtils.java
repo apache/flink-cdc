@@ -39,7 +39,6 @@ import org.apache.flink.cdc.common.types.TimestampType;
 import org.apache.flink.cdc.common.types.TinyIntType;
 import org.apache.flink.cdc.common.types.VarBinaryType;
 import org.apache.flink.cdc.common.types.VarCharType;
-
 import org.apache.flink.cdc.common.utils.Preconditions;
 
 import com.starrocks.connector.flink.catalog.StarRocksColumn;
@@ -155,8 +154,7 @@ public class StarRocksUtils {
             formatter =
                     new DateTimeFormatterBuilder()
                             .appendPattern("yyyy-MM-dd HH:mm:ss")
-                            .appendFraction(
-                                    ChronoField.NANO_OF_SECOND, precision, precision, true)
+                            .appendFraction(ChronoField.NANO_OF_SECOND, precision, precision, true)
                             .toFormatter();
             DATETIME_FORMATTERS[precision] = formatter;
         }
@@ -183,8 +181,7 @@ public class StarRocksUtils {
             formatter =
                     new DateTimeFormatterBuilder()
                             .appendPattern("HH:mm:ss")
-                            .appendFraction(
-                                    ChronoField.NANO_OF_SECOND, precision, precision, true)
+                            .appendFraction(ChronoField.NANO_OF_SECOND, precision, precision, true)
                             .toFormatter();
             TIME_FORMATTERS[precision] = formatter;
         }

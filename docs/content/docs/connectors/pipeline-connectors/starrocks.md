@@ -257,7 +257,23 @@ pipeline:
   to write data to StarRocks. You can see [sink documentation](https://github.com/StarRocks/starrocks-connector-for-apache-flink/blob/main/docs/content/connector-sink.md)
   for how it works. 
 
+### Upgrading tables with timestamps in the primary key
+
+If a `TIMESTAMP` or `TIMESTAMP_LTZ` column is part of the primary key, check whether the source values
+contain fractional seconds. Earlier versions of the connector wrote only whole seconds. For example,
+a source key of `2024-01-01 12:00:00.123456` may have been stored as `2024-01-01 12:00:00`.
+
+Upgrading the connector does not rewrite existing keys. If the target preserves fractional seconds,
+a delete using the full timestamp may miss the old row, and an upsert may insert a second row.
+Before resuming incremental writes, compare the affected keys with the source and reconcile any differences.
+If necessary, load a fresh snapshot from the source into a new table.
+
 ## Data Type Mapping
+
+The connector writes fractional seconds at the declared precision of `TIMESTAMP` and `TIMESTAMP_LTZ`.
+The stored precision depends on the target. In StarRocks 3.5.10, `DATETIME` truncates fractional seconds
+to microsecond precision. For example, `.123456789` becomes `.123456`.
+
 <div class="wy-table-responsive">
 <table class="colwidths-auto docutils">
     <thead>
@@ -321,12 +337,12 @@ pipeline:
     <tr>
       <td>TIMESTAMP</td>
       <td>DATETIME</td>
-      <td></td>
+      <td>Preserves the local date and time without time zone conversion.</td>
     </tr>
     <tr>
       <td>TIMESTAMP_LTZ</td>
       <td>DATETIME</td>
-      <td></td>
+      <td>Converts the instant to the time zone set by the pipeline option <code>local-time-zone</code>.</td>
     </tr>
     <tr>
       <td>CHAR(n) where n <= 85</td>
