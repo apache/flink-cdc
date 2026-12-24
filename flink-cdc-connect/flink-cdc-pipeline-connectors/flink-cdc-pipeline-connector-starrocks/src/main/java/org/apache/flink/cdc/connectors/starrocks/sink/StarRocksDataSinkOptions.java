@@ -129,7 +129,8 @@ public class StarRocksDataSinkOptions {
                             "Whether to enable multi-table transaction stream load. When enabled, all tables "
                                     + "written by the same sink subtask within the same flush cycle share one "
                                     + "StarRocks transaction label, so they become visible atomically. Requires "
-                                    + "StarRocks server version >= 4.0 and all target tables must be in the same "
+                                    + "StarRocks server version >= 4.0.17 for 4.0.x, >= 4.1.7 for 4.1.x or "
+                                    + ">= 4.2.0, and all target tables must be in the same "
                                     + "database. Only at-least-once semantics is supported. It always uses "
                                     + "transaction stream load, so 'sink.at-least-once.use-transaction-stream-load' "
                                     + "must not be set to false.");

@@ -51,7 +51,20 @@ public class StarRocksDataSinkFactory implements DataSinkFactory {
     /** Multi-table transaction stream load requires StarRocks server >= 4.0. */
     private static final int MIN_MULTI_TABLE_TRANSACTION_MAJOR_VERSION = 4;
 
-    private static final Pattern LEADING_MAJOR_VERSION_PATTERN = Pattern.compile("^\\s*(\\d+)");
+    /**
+     * StarRocks 4.0.x before 4.0.17 and 4.1.x before 4.1.7 report a failed multi-table commit as
+     * successful, so the connector would drop the rolled-back data silently. StarRocks 4.2 and
+     * later are not affected.
+     */
+    private static final Map<Integer, Integer> MIN_MULTI_TABLE_TRANSACTION_PATCH_VERSIONS =
+            Map.of(0, 17, 1, 7);
+
+    private static final int FIRST_UNAFFECTED_MINOR_VERSION = 2;
+
+    private static final String MULTI_TABLE_TRANSACTION_VERSION_REQUIREMENT =
+            ">= 4.0.17 for 4.0.x, >= 4.1.7 for 4.1.x or >= 4.2.0";
+
+    private static final Pattern VERSION_PATTERN = Pattern.compile("^\\s*(\\d+)\\.(\\d+)\\.(\\d+)");
 
     @Override
     public DataSink createDataSink(Context context) {
@@ -96,19 +109,21 @@ public class StarRocksDataSinkFactory implements DataSinkFactory {
 
     /**
      * Fails fast when multi-table transaction stream load is enabled but the connected StarRocks
-     * server does not support it (version below 4.0) or cannot be reached.
+     * server does not support it or cannot be reached.
      */
     private void checkStarRocksVersionForMultiTableTransaction(StarRocksSinkOptions sinkOptions) {
         if (!sinkOptions.isMultiTableTransactionEnabled()) {
             return;
         }
         String version = queryStarRocksVersion(sinkOptions);
-        if (!isStarRocksVersionAtLeast(version, MIN_MULTI_TABLE_TRANSACTION_MAJOR_VERSION)) {
+        if (!isMultiTableTransactionSupported(version)) {
             throw new ValidationException(
                     String.format(
-                            "Multi-table transaction stream load requires StarRocks server version >= 4.0, but the "
-                                    + "connected server is version '%s'. Please upgrade the StarRocks server or "
-                                    + "disable option '%s'.",
+                            "Multi-table transaction stream load requires StarRocks server version %s, because "
+                                    + "earlier versions may report a failed multi-table commit as successful and "
+                                    + "lose data silently, but the connected server is version '%s'. Please upgrade "
+                                    + "the StarRocks server or disable option '%s'.",
+                            MULTI_TABLE_TRANSACTION_VERSION_REQUIREMENT,
                             version,
                             StarRocksDataSinkOptions.SINK_MULTI_TABLE_TRANSACTION_ENABLED.key()));
         }
@@ -128,27 +143,35 @@ public class StarRocksDataSinkFactory implements DataSinkFactory {
                     String.format(
                             "Failed to check the StarRocks server version for multi-table transaction stream load "
                                     + "via JDBC url '%s'. Please ensure the StarRocks server is reachable and its "
-                                    + "version is >= 4.0.",
-                            sinkOptions.getJdbcUrl()),
+                                    + "version is %s.",
+                            sinkOptions.getJdbcUrl(), MULTI_TABLE_TRANSACTION_VERSION_REQUIREMENT),
                     e);
         }
     }
 
     /**
-     * Checks whether the given StarRocks version string (e.g. {@code "4.0.16"} or {@code "4.0.16
-     * abc123"}) has a major version of at least {@code minMajorVersion}. Malformed versions are
+     * Checks whether the given StarRocks version string (e.g. {@code "4.0.17"} or {@code "4.0.17
+     * abc123"}) supports multi-table transaction stream load. It requires at least 4.0, and 4.0.x
+     * and 4.1.x are only supported from 4.0.17 and 4.1.7 respectively. Malformed versions are
      * treated as unsupported.
      */
-    static boolean isStarRocksVersionAtLeast(String version, int minMajorVersion) {
-        if (version == null || version.isEmpty()) {
-            return false;
-        }
-        Matcher matcher = LEADING_MAJOR_VERSION_PATTERN.matcher(version);
+    static boolean isMultiTableTransactionSupported(String version) {
+        Matcher matcher = VERSION_PATTERN.matcher(version == null ? "" : version);
         if (!matcher.find()) {
             return false;
         }
         try {
-            return Integer.parseInt(matcher.group(1)) >= minMajorVersion;
+            int major = Integer.parseInt(matcher.group(1));
+            int minor = Integer.parseInt(matcher.group(2));
+            int patch = Integer.parseInt(matcher.group(3));
+            if (major != MIN_MULTI_TABLE_TRANSACTION_MAJOR_VERSION) {
+                return major > MIN_MULTI_TABLE_TRANSACTION_MAJOR_VERSION;
+            }
+            if (minor >= FIRST_UNAFFECTED_MINOR_VERSION) {
+                return true;
+            }
+            Integer minPatch = MIN_MULTI_TABLE_TRANSACTION_PATCH_VERSIONS.get(minor);
+            return minPatch != null && patch >= minPatch;
         } catch (NumberFormatException e) {
             return false;
         }

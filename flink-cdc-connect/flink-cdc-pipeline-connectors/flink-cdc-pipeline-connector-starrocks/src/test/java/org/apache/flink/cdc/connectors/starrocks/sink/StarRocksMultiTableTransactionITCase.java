@@ -78,11 +78,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * IT tests for {@link StarRocksDataSink} with multi-table transaction stream load enabled. Requires
- * a StarRocks server >= 4.0, hence a dedicated 4.x container.
+ * a StarRocks server that supports it (>= 4.0.17 for 4.0.x), hence a dedicated 4.x container.
  */
 class StarRocksMultiTableTransactionITCase {
 
-    private static final String STARROCKS_4X_IMAGE = "4.0.16";
+    private static final String STARROCKS_4X_IMAGE = "4.0.17";
 
     private static final int DEFAULT_PARALLELISM = 1;
 

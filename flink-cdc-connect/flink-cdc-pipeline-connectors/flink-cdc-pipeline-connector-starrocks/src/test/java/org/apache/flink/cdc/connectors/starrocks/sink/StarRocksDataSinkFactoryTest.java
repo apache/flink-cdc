@@ -185,32 +185,52 @@ class StarRocksDataSinkFactoryTest {
     }
 
     @Test
-    void testIsStarRocksVersionAtLeast() {
-        // 4.x and above
-        Assertions.assertThat(StarRocksDataSinkFactory.isStarRocksVersionAtLeast("4.0.0", 4))
-                .isTrue();
-        Assertions.assertThat(StarRocksDataSinkFactory.isStarRocksVersionAtLeast("4.0.16", 4))
-                .isTrue();
-        Assertions.assertThat(StarRocksDataSinkFactory.isStarRocksVersionAtLeast("4.1.6", 4))
-                .isTrue();
-        Assertions.assertThat(StarRocksDataSinkFactory.isStarRocksVersionAtLeast("10.2.3", 4))
-                .isTrue();
-        // below 4.x
-        Assertions.assertThat(StarRocksDataSinkFactory.isStarRocksVersionAtLeast("3.5.10", 4))
+    void testIsMultiTableTransactionSupported() {
+        // 4.0.x is supported from 4.0.17
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.0.0"))
                 .isFalse();
-        Assertions.assertThat(StarRocksDataSinkFactory.isStarRocksVersionAtLeast("3.4.0", 4))
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.0.16"))
                 .isFalse();
-        // versions with build suffix
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.0.17"))
+                .isTrue();
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.0.18"))
+                .isTrue();
+        // 4.1.x is supported from 4.1.7
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.1.6"))
+                .isFalse();
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.1.7"))
+                .isTrue();
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.1.9"))
+                .isTrue();
+        // 4.2 and later are supported
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.2.0"))
+                .isTrue();
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported("10.2.3"))
+                .isTrue();
+        // below 4.0
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported("3.5.10"))
+                .isFalse();
+        // versions with a build suffix
         Assertions.assertThat(
-                        StarRocksDataSinkFactory.isStarRocksVersionAtLeast("4.0.16 abc123", 4))
+                        StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.0.17-88a1a2d"))
                 .isTrue();
-        Assertions.assertThat(StarRocksDataSinkFactory.isStarRocksVersionAtLeast("4.0.16-rc01", 4))
-                .isTrue();
-        // malformed versions are treated as unsupported
-        Assertions.assertThat(StarRocksDataSinkFactory.isStarRocksVersionAtLeast("", 4)).isFalse();
-        Assertions.assertThat(StarRocksDataSinkFactory.isStarRocksVersionAtLeast("unknown", 4))
+        Assertions.assertThat(
+                        StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.0.16-88a1a2d"))
                 .isFalse();
-        Assertions.assertThat(StarRocksDataSinkFactory.isStarRocksVersionAtLeast(null, 4))
+        Assertions.assertThat(
+                        StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.0.17 abc123"))
+                .isTrue();
+        Assertions.assertThat(
+                        StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.0.16 abc123"))
+                .isFalse();
+        // malformed versions are treated as unsupported
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported(""))
+                .isFalse();
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported("4.0"))
+                .isFalse();
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported("unknown"))
+                .isFalse();
+        Assertions.assertThat(StarRocksDataSinkFactory.isMultiTableTransactionSupported(null))
                 .isFalse();
     }
 

@@ -235,6 +235,7 @@ class StarRocksPipelineITCase extends StarRocksSinkTestBase {
 
         Assertions.assertThatThrownBy(() -> createStarRocksDataSink(config))
                 .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("requires StarRocks server version >= 4.0");
+                .hasMessageContaining("requires StarRocks server version >= 4.0.17 for 4.0.x")
+                .hasMessageContaining("connected server is version '3.5.10");
     }
 }

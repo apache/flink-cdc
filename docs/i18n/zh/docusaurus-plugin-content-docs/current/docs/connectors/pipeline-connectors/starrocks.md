@@ -179,7 +179,7 @@ pipeline:
       <td>optional</td>
       <td style="word-wrap: break-word;">false</td>
       <td>Boolean</td>
-      <td>是否启用多表事务 Stream Load。启用后，同一个 Sink 子任务在同一刷写周期内写入的所有表共享一个 StarRocks 事务标签，数据原子可见。要求 StarRocks 服务端版本 &gt;= 4.0，且所有目标表必须位于同一个数据库。多表事务始终使用 transaction stream load，因此不能与 <code>sink.at-least-once.use-transaction-stream-load</code> 设置为 <code>false</code> 同时使用。</td>
+      <td>是否启用多表事务 Stream Load。启用后，同一个 Sink 子任务在同一刷写周期内写入的所有表共享一个 StarRocks 事务标签，数据原子可见。要求 StarRocks 服务端版本 &gt;= 4.0.17（4.0.x 系列）、&gt;= 4.1.7（4.1.x 系列）或 &gt;= 4.2.0，且所有目标表必须位于同一个数据库。多表事务始终使用 transaction stream load，因此不能与 <code>sink.at-least-once.use-transaction-stream-load</code> 设置为 <code>false</code> 同时使用。</td>
     </tr>
     <tr>
       <td>sink.transaction.multi-table.buffer-size</td>
@@ -253,7 +253,7 @@ pipeline:
 
 * 暂不支持 exactly-once，连接器 通过 at-least-once 和主键表实现幂等写
 
-* 多表事务 Stream Load（`sink.transaction.multi-table.enabled`）仅支持 StarRocks 服务端版本 >= 4.0，在更低版本或集群不可达时启用该选项会导致任务提交直接失败。多表事务始终使用 transaction stream load，因此与 `sink.at-least-once.use-transaction-stream-load: false` 同时启用时，任务提交也会直接失败。启用后：
+* 多表事务 Stream Load（`sink.transaction.multi-table.enabled`）仅支持 StarRocks 服务端版本 >= 4.0.17（4.0.x 系列）、>= 4.1.7（4.1.x 系列）或 >= 4.2.0。更低版本可能把失败的多表事务提交报告为成功，从而造成数据静默丢失，因此在这类服务端或集群不可达时启用该选项会导致任务提交直接失败。多表事务始终使用 transaction stream load，因此与 `sink.at-least-once.use-transaction-stream-load: false` 同时启用时，任务提交也会直接失败。启用后：
   * 所有目标表必须路由到同一个 StarRocks 数据库，检测到跨库写入时任务会快速失败
   * 同一个 Sink 子任务在同一刷写周期内写入的表共享一个 StarRocks 事务并原子可见，跨子任务之间的可见性不保证同步
   * 语义仍为 at-least-once，故障恢复产生的重复数据依靠主键表幂等去重
