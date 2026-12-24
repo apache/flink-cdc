@@ -27,6 +27,7 @@ import org.apache.flink.runtime.state.FunctionInitializationContext;
 import org.apache.flink.runtime.state.FunctionSnapshotContext;
 import org.apache.flink.streaming.api.checkpoint.CheckpointedFunction;
 import org.apache.flink.streaming.api.functions.source.RichParallelSourceFunction;
+import org.apache.flink.streaming.api.functions.source.SourceFunction;
 
 import java.io.Serializable;
 import java.util.Collections;
@@ -73,7 +74,7 @@ public class RecoveryTestSource extends RichParallelSourceFunction<Event>
     }
 
     @Override
-    public void run(SourceContext<Event> context) throws Exception {
+    public void run(SourceFunction.SourceContext<Event> context) throws Exception {
         List<Event> events = eventProvider.getEvents();
         emit(context, events, recoveryIndex);
         if (!restored) {
@@ -94,7 +95,8 @@ public class RecoveryTestSource extends RichParallelSourceFunction<Event>
         emit(context, events, events.size());
     }
 
-    private void emit(SourceContext<Event> context, List<Event> events, int end) {
+    private void emit(
+            SourceFunction.SourceContext<Event> context, List<Event> events, int end) {
         while (running && cursor < end) {
             synchronized (context.getCheckpointLock()) {
                 context.collect(events.get(cursor));
