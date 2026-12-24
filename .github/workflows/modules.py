@@ -52,6 +52,12 @@ MODULES_POSTGRES_SOURCE = [
     "flink-cdc-connect/flink-cdc-source-connectors/flink-sql-connector-postgres-cdc"
 ]
 
+MODULES_GBASE8C_SOURCE = [
+    "flink-cdc-connect/flink-cdc-source-connectors/flink-cdc-postgres-compatible",
+    "flink-cdc-connect/flink-cdc-source-connectors/flink-connector-gbase8c-cdc",
+    "flink-cdc-connect/flink-cdc-source-connectors/flink-sql-connector-gbase8c-cdc"
+]
+
 MODULES_POSTGRES_PIPELINE = [
     "flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-postgres"
 ]
@@ -149,6 +155,7 @@ ALL_MODULES = set(
     MODULES_MYSQL_SOURCE +
     MODULES_MYSQL_PIPELINE +
     MODULES_POSTGRES_SOURCE +
+    MODULES_GBASE8C_SOURCE +
     MODULES_POSTGRES_PIPELINE +
     MODULES_ORACLE +
     MODULES_ORACLE_PIPELINE +
