@@ -18,11 +18,13 @@
 
 module.exports = function remarkVariables({
   version,
+  flinkLine,
   baseUrl,
   locale = process.env.DOCUSAURUS_CURRENT_LOCALE || 'en',
 }) {
   const replacements = {
     '@@VERSION@@': version,
+    '@@FLINK_LINE@@': flinkLine,
     '@@BASE_URL@@': baseUrl,
     '@@LOCALE_PREFIX@@': locale === 'zh' ? 'zh/' : '',
   };

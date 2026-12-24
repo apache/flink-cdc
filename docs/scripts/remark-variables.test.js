@@ -30,6 +30,7 @@ async function compile(source, locale) {
           remarkVariables,
           {
             version: '3.8-SNAPSHOT',
+            flinkLine: '2.4',
             baseUrl: '/flink/flink-cdc-docs-master/',
             locale,
           },
@@ -93,4 +94,19 @@ test('the locale is read when the compiler runs, after the site config was loade
     if (previous === undefined) delete process.env.DOCUSAURUS_CURRENT_LOCALE;
     else process.env.DOCUSAURUS_CURRENT_LOCALE = previous;
   }
+});
+
+test('@@FLINK_LINE@@ expands to the configured quickstart line', async () => {
+  const page = [
+    'extract `flink-cdc-@@VERSION@@-@@FLINK_LINE@@`',
+    'from https://example.com/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-@@FLINK_LINE@@-bin.tar.gz',
+  ].join('\n');
+  const output = await compile(page);
+  assert.ok(output.includes('flink-cdc-3.8-SNAPSHOT-2.4'));
+  assert.ok(
+    output.includes(
+      'flink-cdc-3.8-SNAPSHOT/flink-cdc-3.8-SNAPSHOT-2.4-bin.tar.gz',
+    ),
+  );
+  assert.ok(!output.includes('@@FLINK_LINE@@'));
 });

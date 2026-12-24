@@ -1,6 +1,6 @@
 ---
 title: "Postgres 同步到 Fluss"
-slug: "/docs/get-started/quickstart-for-2.2/postgres-to-fluss"
+slug: "/docs/get-started/quickstart-for-2.x/postgres-to-fluss"
 sidebar_position: 5
 hide_title: true
 displayed_sidebar: docs
@@ -33,11 +33,12 @@ under the License.
 准备一台已经安装了 Docker 的 Linux 或者 macOS 电脑。
 
 ### 准备 Flink Standalone 集群
-1. 下载 [Flink 2.2.1](https://archive.apache.org/dist/flink/flink-2.2.1/flink-2.2.1-bin-scala_2.12.tgz)，解压后得到 flink-2.2.1 目录。
-   使用下面的命令跳转至 Flink 目录下，并且设置 FLINK_HOME 为 flink-2.2.1 所在目录。
+1. 下载 [Flink 2.4.0](https://archive.apache.org/dist/flink/flink-2.4.0/flink-2.4.0-bin-scala_2.12.tgz)，解压后得到 flink-2.4.0 目录。
+**本指南适用于 Flink 2.2、2.3 和 2.4，示例使用 2.4.0。**
+   使用下面的命令跳转至 Flink 目录下，并且设置 FLINK_HOME 为 flink-2.4.0 所在目录。
 
    ```shell
-   cd flink-2.2.1
+   cd flink-2.4.0
    ```
 
 2. 通过在 conf/config.yaml 配置文件追加下列参数开启 checkpoint，每隔 3 秒做一次 checkpoint。
@@ -67,7 +68,7 @@ under the License.
    services:
      # Fluss 集群
      coordinator-server:
-       image: apache/fluss:0.9.0-incubating
+       image: apache/fluss:1.0.0
        command: coordinatorServer
        depends_on:
          - zookeeper
@@ -86,7 +87,7 @@ under the License.
        ports:
          - "9123:9123"
      tablet-server:
-       image: apache/fluss:0.9.0-incubating
+       image: apache/fluss:1.0.0
        command: tabletServer
        depends_on:
          - coordinator-server
@@ -195,9 +196,10 @@ under the License.
     ```
 
 ## 通过 Flink CDC CLI 提交任务
-1. 下载下面列出的二进制压缩包，并解压得到目录 `flink-cdc-@@VERSION@@`；
-   [flink-cdc-@@VERSION@@-bin.tar.gz](https://www.apache.org/dyn/closer.lua/flink/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-bin.tar.gz)
-   flink-cdc-@@VERSION@@ 下会包含 `bin`、`lib`、`log`、`conf` 四个目录。
+1. 下载下面列出的二进制压缩包，并解压得到目录 `flink-cdc-@@VERSION@@-@@FLINK_LINE@@`；
+   [flink-cdc-@@VERSION@@-@@FLINK_LINE@@-bin.tar.gz](https://www.apache.org/dyn/closer.lua/flink/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-@@FLINK_LINE@@-bin.tar.gz)
+**请选择后缀（2.2、2.3 或 2.4）与你的 Flink 版本一致的发行包和 connector 版本，示例使用 2.4 版本。**
+   flink-cdc-@@VERSION@@-@@FLINK_LINE@@ 下会包含 `bin`、`lib`、`log`、`conf` 四个目录。
 
 2. 下载下面列出的 connector 包，并且移动到 `lib` 目录下；
    **下载链接只对已发布的版本有效，SNAPSHOT 版本需要本地基于 master 或 release- 分支编译。**
@@ -258,7 +260,8 @@ under the License.
 ### 在 Fluss 中查询数据
 要查询已同步到 Fluss 的数据，需要配置 Flink SQL Client。
 
-1. 下载 [fluss-flink-2.2-0.9.0-incubating.jar](https://repo1.maven.org/maven2/org/apache/fluss/fluss-flink-2.2/0.9.0-incubating/fluss-flink-2.2-0.9.0-incubating.jar) 并放入 Flink 的 `lib` 目录。
+1. 下载 [fluss-flink-2.3-1.0.0.jar](https://repo1.maven.org/maven2/org/apache/fluss/fluss-flink-2.3/1.0.0/fluss-flink-2.3-1.0.0.jar) 并放入 Flink 的 `lib` 目录。
+**Fluss 客户端产物按 Flink 版本线发布，目前最高覆盖 Flink 2.3：Flink 2.2 请使用 fluss-flink-2.2 形态，Flink 2.3 与 2.4 请使用 fluss-flink-2.3（当前最新）。**
 
 2. 启动 Flink SQL Client：
    ```shell
@@ -397,7 +400,7 @@ PostgreSQL 的表结构变更是**数据驱动**的 — DDL 变更不会立即�
    ```shell
    docker-compose down -v
    ```
-在 Flink 所在目录 `flink-2.2.1` 下执行如下命令停止 Flink 集群：
+在 Flink 所在目录 `flink-2.4.0` 下执行如下命令停止 Flink 集群：
 
    ```shell
    ./bin/stop-cluster.sh

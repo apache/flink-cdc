@@ -1,6 +1,6 @@
 ---
 title: "MySQL 同步到 Doris"
-slug: "/docs/get-started/quickstart-for-2.2/mysql-to-doris"
+slug: "/docs/get-started/quickstart-for-2.x/mysql-to-doris"
 sidebar_position: 1
 hide_title: true
 displayed_sidebar: docs
@@ -33,11 +33,12 @@ under the License.
 准备一台已经安装了 Docker 的 Linux 或者 macOS 电脑。
 
 ### 准备 Flink Standalone 集群
-1. 下载 [Flink 2.2.1](https://archive.apache.org/dist/flink/flink-2.2.1/flink-2.2.1-bin-scala_2.12.tgz)，解压后得到 flink-2.2.1 目录。
-   使用下面的命令跳转至 Flink 目录下，并且设置 FLINK_HOME 为 flink-2.2.1 所在目录。
+1. 下载 [Flink 2.4.0](https://archive.apache.org/dist/flink/flink-2.4.0/flink-2.4.0-bin-scala_2.12.tgz)，解压后得到 flink-2.4.0 目录。
+**本指南适用于 Flink 2.2、2.3 和 2.4，示例使用 2.4.0。**
+   使用下面的命令跳转至 Flink 目录下，并且设置 FLINK_HOME 为 flink-2.4.0 所在目录。
 
    ```shell
-   cd flink-2.2.1
+   cd flink-2.4.0
    ```
 
 2. 通过在 conf/config.yaml 配置文件追加下列参数开启 checkpoint，每隔 3 秒做一次 checkpoint。
@@ -182,9 +183,10 @@ macOS 由于内部实现容器的方式不同，在部署时宿主机直接修�
    <img src="@@BASE_URL@@fig/mysql-doris-tutorial/doris-create-table.png" alt="Doris create table" class="doc-image">
 
 ## 通过 Flink CDC CLI 提交任务
-1. 下载下面列出的二进制压缩包，并解压得到目录 `flink-cdc-@@VERSION@@`；
-   [flink-cdc-@@VERSION@@-bin.tar.gz](https://www.apache.org/dyn/closer.lua/flink/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-bin.tar.gz)
-   flink-cdc-@@VERSION@@ 下会包含 `bin`、`lib`、`log`、`conf` 四个目录。
+1. 下载下面列出的二进制压缩包，并解压得到目录 `flink-cdc-@@VERSION@@-@@FLINK_LINE@@`；
+   [flink-cdc-@@VERSION@@-@@FLINK_LINE@@-bin.tar.gz](https://www.apache.org/dyn/closer.lua/flink/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-@@FLINK_LINE@@-bin.tar.gz)
+**请选择后缀（2.2、2.3 或 2.4）与你的 Flink 版本一致的发行包和 connector 版本，示例使用 2.4 版本。**
+   flink-cdc-@@VERSION@@-@@FLINK_LINE@@ 下会包含 `bin`、`lib`、`log`、`conf` 四个目录。
 
 2. 下载下面列出的 connector 包，并且移动到 `lib` 目录下；
    **下载链接只对已发布的版本有效，SNAPSHOT 版本需要本地基于 master 或 release- 分支编译。**
@@ -340,7 +342,7 @@ Flink CDC 提供了将源表的表结构/数据路由到其他表名的配置，
    ```shell
    docker-compose down
    ```
-在 Flink 所在目录 `flink-2.2.1` 下执行如下命令停止 Flink 集群：
+在 Flink 所在目录 `flink-2.4.0` 下执行如下命令停止 Flink 集群：
 
    ```shell
    ./bin/stop-cluster.sh

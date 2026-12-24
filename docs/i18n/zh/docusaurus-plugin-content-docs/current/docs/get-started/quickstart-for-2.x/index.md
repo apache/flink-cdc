@@ -1,6 +1,6 @@
 ---
-title: "Quickstart for Flink 2.2"
-slug: "/docs/get-started/quickstart-for-2.2"
+title: "在 Flink 2.2+ 上快速开始"
+slug: "/docs/get-started/quickstart-for-2.x"
 sidebar_position: 2
 hide_title: true
 displayed_sidebar: docs

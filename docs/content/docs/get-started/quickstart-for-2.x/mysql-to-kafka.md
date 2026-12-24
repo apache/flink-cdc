@@ -1,6 +1,6 @@
 ---
 title: "MySQL to Kafka"
-slug: "/docs/get-started/quickstart-for-2.2/mysql-to-kafka"
+slug: "/docs/get-started/quickstart-for-2.x/mysql-to-kafka"
 sidebar_position: 4
 hide_title: true
 displayed_sidebar: docs
@@ -36,13 +36,14 @@ without a single line of Java/Scala code or IDE installation.
 You need a Linux or macOS computer with Docker installed before starting.
 
 ### Prepare Flink Standalone cluster
-1. Download [Flink 2.2.1](https://archive.apache.org/dist/flink/flink-2.2.1/flink-2.2.1-bin-scala_2.12.tgz), unzip it and enter `flink-2.2.1` directory.
-   Use the following command to navigate to the Flink directory and set `FLINK_HOME` to the directory where flink-2.2.1 is located.
+1. Download [Flink 2.4.0](https://archive.apache.org/dist/flink/flink-2.4.0/flink-2.4.0-bin-scala_2.12.tgz), unzip it and enter `flink-2.4.0` directory.
+**This guide applies to Flink 2.2, 2.3 and 2.4; the examples below use 2.4.0.**
+   Use the following command to navigate to the Flink directory and set `FLINK_HOME` to the directory where flink-2.4.0 is located.
 
    ```shell
-   tar -zxvf flink-2.2.1-bin-scala_2.12.tgz
-   export FLINK_HOME=$(pwd)/flink-2.2.1
-   cd flink-2.2.1
+   tar -zxvf flink-2.4.0-bin-scala_2.12.tgz
+   export FLINK_HOME=$(pwd)/flink-2.4.0
+   cd flink-2.4.0
    ```
 
 2. Enable checkpointing by appending the following parameters to the `conf/config.yaml` configuration file to perform a checkpoint every 3 seconds.
@@ -174,9 +175,10 @@ Run `docker ps` to check whether these containers are running properly.
 **Please note that the following download links are available only for stable releases.
 You need to build your own SNAPSHOT versions based on master or release branches by yourself.**
 
-1. Download the binary compressed packages listed below and extract them to the directory `flink-cdc-@@VERSION@@`:
-   [flink-cdc-@@VERSION@@-bin.tar.gz](https://www.apache.org/dyn/closer.lua/flink/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-bin.tar.gz)
-   `flink-cdc-@@VERSION@@` directory will contain four directories: `bin`, `lib`, `log`, and `conf`.
+1. Download the binary compressed packages listed below and extract them to the directory `flink-cdc-@@VERSION@@-@@FLINK_LINE@@`:
+   [flink-cdc-@@VERSION@@-@@FLINK_LINE@@-bin.tar.gz](https://www.apache.org/dyn/closer.lua/flink/flink-cdc-@@VERSION@@/flink-cdc-@@VERSION@@-@@FLINK_LINE@@-bin.tar.gz)
+**Pick the tarball and the connector versions whose line suffix (2.2, 2.3 or 2.4) matches your Flink release; the examples use the 2.4 flavor.**
+   `flink-cdc-@@VERSION@@-@@FLINK_LINE@@` directory will contain four directories: `bin`, `lib`, `log`, and `conf`.
 
 2. Download the connector package listed below and move it to the `lib` directory:
    **Please note that you need to move the jar to the lib directory of Flink CDC Home, not to the lib directory of Flink Home.**

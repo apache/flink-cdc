@@ -227,19 +227,39 @@ module.exports = [
   },
   {
     "from": "/get-started/quickstart/mysql-to-doris",
-    "to": "/docs/get-started/quickstart-for-2.2/mysql-to-doris"
+    "to": "/docs/get-started/quickstart-for-2.x/mysql-to-doris"
   },
   {
     "from": "/try-flink-cdc/pipeline-connectors/mysql-Kafka-pipeline-tutorial.html",
-    "to": "/docs/get-started/quickstart-for-2.2/mysql-to-kafka"
+    "to": "/docs/get-started/quickstart-for-2.x/mysql-to-kafka"
   },
   {
     "from": "/try-flink-cdc/pipeline-connectors/mysql-starrocks-pipeline-tutorial.html",
-    "to": "/docs/get-started/quickstart-for-2.2/mysql-to-starrocks"
+    "to": "/docs/get-started/quickstart-for-2.x/mysql-to-starrocks"
   },
   {
     "from": "/get-started/quickstart/postgres-to-fluss",
-    "to": "/docs/get-started/quickstart-for-2.2/postgres-to-fluss"
+    "to": "/docs/get-started/quickstart-for-2.x/postgres-to-fluss"
+  },
+  {
+    "from": "/docs/get-started/quickstart-for-2.2",
+    "to": "/docs/get-started/quickstart-for-2.x"
+  },
+  {
+    "from": "/docs/get-started/quickstart-for-2.2/mysql-to-doris",
+    "to": "/docs/get-started/quickstart-for-2.x/mysql-to-doris"
+  },
+  {
+    "from": "/docs/get-started/quickstart-for-2.2/mysql-to-kafka",
+    "to": "/docs/get-started/quickstart-for-2.x/mysql-to-kafka"
+  },
+  {
+    "from": "/docs/get-started/quickstart-for-2.2/mysql-to-starrocks",
+    "to": "/docs/get-started/quickstart-for-2.x/mysql-to-starrocks"
+  },
+  {
+    "from": "/docs/get-started/quickstart-for-2.2/postgres-to-fluss",
+    "to": "/docs/get-started/quickstart-for-2.x/postgres-to-fluss"
   },
   {
     "from": "/connectors/flink-sources",

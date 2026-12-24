@@ -93,6 +93,7 @@ rest.address: {{NODE_IP}}
 
 ### 配置 Flink CDC
 从[发行页面](https://github.com/apache/flink-cdc/releases)下载 Flink CDC 的 tar 文件并解压：
+**发布产物以版本号后缀标识 Flink 版本线（如 `1.20`、`2.2`），请选择与你的 Flink 版本线匹配的产物。**
 
 ```bash
 tar -xzf flink-cdc-*.tar.gz
@@ -158,29 +159,30 @@ Job Description: Sync MySQL Database to Doris
 
 ### 构建自定义 Docker 镜像
 1. 从[发行页面](https://github.com/apache/flink-cdc/releases)下载 Flink CDC 的 tar 文件和需要的连接器，并移动到 Docker 镜像构建目录。\
+**发布产物以版本号后缀标识 Flink 版本线（如 `1.20`、`2.2`），请选择与你的 Flink 版本线匹配的产物。**
    假设您的 Docker 构建目录为 `/opt/docker/flink-cdc`，此时该目录下的文件结构如下：
     ```text
     /opt/docker/flink-cdc
-        ├── flink-cdc-@@VERSION@@-bin.tar.gz
-        ├── flink-cdc-pipeline-connector-doris-@@VERSION@@.jar
-        ├── flink-cdc-pipeline-connector-mysql-@@VERSION@@.jar
+        ├── flink-cdc-@@VERSION@@-<line>-bin.tar.gz
+        ├── flink-cdc-pipeline-connector-doris-@@VERSION@@-<line>.jar
+        ├── flink-cdc-pipeline-connector-mysql-@@VERSION@@-<line>.jar
         ├── mysql-connector-java-8.0.27.jar
         └── ...
     ```
 2. 创建 Dockerfile 文件，从官方 `flink` 镜像构建出自定义镜像并添加 Flink CDC 的依赖。
     ```shell script
-    FROM flink:1.18.0-java8
+    FROM flink:1.20.6-scala_2.12-java11
     ADD *.jar $FLINK_HOME/lib/
     ADD flink-cdc*.tar.gz $FLINK_HOME/
-    RUN mv $FLINK_HOME/flink-cdc-@@VERSION@@/lib/flink-cdc-dist-@@VERSION@@.jar $FLINK_HOME/lib/
+    RUN mv $FLINK_HOME/flink-cdc-@@VERSION@@-<line>/lib/flink-cdc-dist-@@VERSION@@-<line>.jar $FLINK_HOME/lib/
     ```
    Docker 镜像构建目录最终如下：
     ```text
     /opt/docker/flink-cdc
         ├── Dockerfile
-        ├── flink-cdc-@@VERSION@@-bin.tar.gz
-        ├── flink-cdc-pipeline-connector-doris-@@VERSION@@.jar
-        ├── flink-cdc-pipeline-connector-mysql-@@VERSION@@.jar
+        ├── flink-cdc-@@VERSION@@-<line>-bin.tar.gz
+        ├── flink-cdc-pipeline-connector-doris-@@VERSION@@-<line>.jar
+        ├── flink-cdc-pipeline-connector-mysql-@@VERSION@@-<line>.jar
         ├── mysql-connector-java-8.0.27.jar
         └── ...
     ```
@@ -238,15 +240,15 @@ spec:
     classloader.resolve-order: parent-first
     state.checkpoints.dir: 'file:///tmp/checkpoints'
     state.savepoints.dir: 'file:///tmp/savepoints'
-  flinkVersion: v1_18
+  flinkVersion: v1_20
   image: 'flink-cdc-pipeline:@@VERSION@@'
   imagePullPolicy: Always
   job:
     args:
       - '--use-mini-cluster'
-      - /opt/flink/flink-cdc-@@VERSION@@/conf/mysql-to-doris.yaml
+      - /opt/flink/flink-cdc-@@VERSION@@-<line>/conf/mysql-to-doris.yaml
     entryClass: org.apache.flink.cdc.cli.CliFrontend
-    jarURI: 'local:///opt/flink/flink-cdc-@@VERSION@@/lib/flink-cdc-dist-@@VERSION@@.jar'
+    jarURI: 'local:///opt/flink/lib/flink-cdc-dist-@@VERSION@@-<line>.jar'
     parallelism: 1
     state: running
     upgradeMode: savepoint
@@ -263,7 +265,7 @@ spec:
         # don't modify this name
         - name: flink-main-container
           volumeMounts:
-            - mountPath: /opt/flink/flink-cdc-@@VERSION@@/conf
+            - mountPath: /opt/flink/flink-cdc-@@VERSION@@-<line>/conf
               name: flink-cdc-pipeline-config
       volumes:
         - configMap:

@@ -32,7 +32,7 @@
   "sidebar.docs.category.Quickstart for Flink 1.20": {
     "message": "在 Flink 1.20 上快速开始"
   },
-  "sidebar.docs.category.Quickstart for Flink 2.2": {
-    "message": "在 Flink 2.2 上快速开始"
+  "sidebar.docs.category.Quickstart for Flink 2.2+": {
+    "message": "在 Flink 2.2+ 上快速开始"
   }
 }
