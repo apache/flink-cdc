@@ -29,6 +29,7 @@ import org.apache.flink.cdc.connectors.base.source.meta.split.SourceSplitBase;
 import org.apache.flink.cdc.connectors.base.source.meta.split.SourceSplitState;
 import org.apache.flink.cdc.connectors.base.source.meta.split.StreamSplit;
 import org.apache.flink.cdc.connectors.base.source.meta.split.StreamSplitState;
+import org.apache.flink.cdc.connectors.base.source.reader.IncrementalSourceReaderWithCommit;
 import org.apache.flink.cdc.connectors.postgres.PostgresTestBase;
 import org.apache.flink.cdc.connectors.postgres.source.MockPostgresDialect;
 import org.apache.flink.cdc.connectors.postgres.source.PostgresDialect;
@@ -59,6 +60,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.Field;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -206,6 +208,63 @@ public class PostgresSourceReaderTest extends PostgresTestBase {
         assertThat(completedCheckpointIds).isEmpty();
         reader.notifyCheckpointComplete(104L);
         assertThat(completedCheckpointIds).containsExactly(101L);
+    }
+
+    @Test
+    void testNotifyCheckpointAbortedRemovesOnlyAbortedOffset() throws Exception {
+        final List<Long> completedCheckpointIds = new ArrayList<>();
+        MockPostgresDialect.setNotifyCheckpointCompleteCallback(
+                id -> completedCheckpointIds.add(id));
+        try (PostgresSourceReader reader = createReader(3);
+                MockPostgresDialect dialect =
+                        new MockPostgresDialect(createConfigFactory().create(0))) {
+            reader.start();
+            reader.addSplits(Collections.singletonList(createStreamSplit(dialect)));
+            reader.snapshotState(1L);
+            reader.snapshotState(2L);
+
+            Map<Long, Offset> pendingOffsets = lastCheckpointOffsets(reader);
+            reader.notifyCheckpointAborted(2L);
+
+            assertThat(pendingOffsets).containsKey(1L).doesNotContainKey(2L);
+
+            reader.snapshotState(3L);
+            reader.snapshotState(4L);
+            reader.snapshotState(5L);
+            reader.notifyCheckpointComplete(1L);
+            reader.notifyCheckpointComplete(3L);
+            reader.notifyCheckpointComplete(4L);
+            assertThat(completedCheckpointIds).isEmpty();
+
+            reader.notifyCheckpointComplete(5L);
+            assertThat(completedCheckpointIds).containsExactly(1L);
+            assertThat(pendingOffsets).doesNotContainKey(2L);
+        }
+    }
+
+    @Test
+    void testRepeatedAbortedCheckpointsDoNotAccumulateOffsets() throws Exception {
+        try (PostgresSourceReader reader = createReader(3);
+                MockPostgresDialect dialect =
+                        new MockPostgresDialect(createConfigFactory().create(0))) {
+            reader.start();
+            reader.addSplits(Collections.singletonList(createStreamSplit(dialect)));
+            Map<Long, Offset> pendingOffsets = lastCheckpointOffsets(reader);
+
+            for (long checkpointId = 1L; checkpointId <= 5L; checkpointId++) {
+                reader.snapshotState(checkpointId);
+                reader.notifyCheckpointAborted(checkpointId);
+                assertThat(pendingOffsets).isEmpty();
+            }
+        }
+    }
+
+    private static Map<Long, Offset> lastCheckpointOffsets(PostgresSourceReader reader)
+            throws Exception {
+        Field field =
+                IncrementalSourceReaderWithCommit.class.getDeclaredField("lastCheckpointOffsets");
+        field.setAccessible(true);
+        return (Map<Long, Offset>) field.get(reader);
     }
 
     /**
