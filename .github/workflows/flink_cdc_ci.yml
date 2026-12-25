@@ -90,7 +90,7 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      modules: "['mysql-source', 'postgres-source, oceanbase-source, tidb, vitess', 'oracle, sqlserver', 'db2, mongodb']"
+      modules: "['mysql-source', 'postgres-source, oceanbase-source, tidb, vitess', 'oracle, sqlserver', 'db2, mongodb', 'gbase8c-source']"
   source-ut-2-x:
     name: Source Unit Tests 2.x
     uses: ./.github/workflows/flink_cdc_base.yml
@@ -98,7 +98,7 @@ jobs:
       java-versions: "[11]"
       flink-versions: "['2.4.0']"
       custom-maven-parameter: "-Pflink2"
-      modules: "['mysql-source', 'postgres-source, oceanbase-source, tidb, vitess', 'oracle, sqlserver', 'db2, mongodb']"
+      modules: "['mysql-source', 'postgres-source, oceanbase-source, tidb, vitess', 'oracle, sqlserver', 'db2, mongodb', 'gbase8c-source']"
   pipeline_e2e:
     name: Pipeline E2E Tests
     uses: ./.github/workflows/flink_cdc_base.yml

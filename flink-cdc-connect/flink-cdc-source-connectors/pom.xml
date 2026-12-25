@@ -30,7 +30,9 @@ limitations under the License.
 
     <modules>
         <module>flink-cdc-base</module>
+        <module>flink-cdc-postgres-compatible</module>
         <module>flink-connector-db2-cdc</module>
+        <module>flink-connector-gbase8c-cdc</module>
         <module>flink-connector-debezium</module>
         <module>flink-connector-mongodb-cdc</module>
         <module>flink-connector-mysql-cdc</module>
@@ -42,6 +44,7 @@ limitations under the License.
         <module>flink-connector-tidb-cdc</module>
         <module>flink-connector-vitess-cdc</module>
         <module>flink-sql-connector-db2-cdc</module>
+        <module>flink-sql-connector-gbase8c-cdc</module>
         <module>flink-sql-connector-mongodb-cdc</module>
         <module>flink-sql-connector-mysql-cdc</module>
         <module>flink-sql-connector-oceanbase-cdc</module>
