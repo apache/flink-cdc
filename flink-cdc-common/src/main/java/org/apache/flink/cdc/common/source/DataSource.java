@@ -19,6 +19,10 @@ package org.apache.flink.cdc.common.source;
 
 import org.apache.flink.cdc.common.annotation.Experimental;
 import org.apache.flink.cdc.common.annotation.PublicEvolving;
+import org.apache.flink.cdc.common.event.TableId;
+
+import java.util.Optional;
+import java.util.Set;
 
 /**
  * {@code DataSource} is used to access metadata and read change data from external systems. It can
@@ -50,5 +54,21 @@ public interface DataSource {
     @Experimental
     default boolean isParallelMetadataSource() {
         return false;
+    }
+
+    /**
+     * Returns the tables that this data source captures under its current configuration, limited to
+     * the tables that currently exist in the external system, or an empty {@code Optional} if the
+     * data source cannot tell.
+     *
+     * <p>When a pipeline is restored from a checkpoint or savepoint, the pipeline drops the schema
+     * state of every table that is not in this set. A table that was removed from the pipeline and
+     * later added back is then handled as a newly added table again. Returning an empty {@code
+     * Optional} keeps the state untouched.
+     *
+     * <p>Invoking this method may access the external system.
+     */
+    default Optional<Set<TableId>> getCapturedTables() {
+        return Optional.empty();
     }
 }

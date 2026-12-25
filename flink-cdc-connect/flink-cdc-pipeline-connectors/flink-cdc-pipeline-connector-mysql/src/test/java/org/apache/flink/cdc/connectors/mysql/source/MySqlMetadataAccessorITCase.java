@@ -102,6 +102,31 @@ class MySqlMetadataAccessorITCase extends MySqlSourceTestBase {
     }
 
     @Test
+    void testGetCapturedTables() {
+        fullTypesMySql8Database.createAndInitialize();
+
+        MySqlDataSource dataSource =
+                new MySqlDataSource(
+                        new MySqlSourceConfigFactory()
+                                .startupOptions(StartupOptions.latest())
+                                .databaseList(fullTypesMySql8Database.getDatabaseName())
+                                .tableList(
+                                        fullTypesMySql8Database.getDatabaseName() + ".common_types",
+                                        fullTypesMySql8Database.getDatabaseName() + ".json_types")
+                                .hostname(fullTypesMySql8Database.getHost())
+                                .port(fullTypesMySql8Database.getDatabasePort())
+                                .username(fullTypesMySql8Database.getUsername())
+                                .password(fullTypesMySql8Database.getPassword())
+                                .serverTimeZone(ZoneId.of("UTC").toString()));
+
+        // Only the configured tables are reported, in the same form as in emitted events.
+        assertThat(dataSource.getCapturedTables().get())
+                .containsExactlyInAnyOrder(
+                        TableId.tableId(fullTypesMySql8Database.getDatabaseName(), "common_types"),
+                        TableId.tableId(fullTypesMySql8Database.getDatabaseName(), "json_types"));
+    }
+
+    @Test
     void testMysql57AccessCommonTypesSchemaTinyInt1isBit() {
         testAccessCommonTypesSchema(fullTypesMySql57Database, true);
     }

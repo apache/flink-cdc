@@ -20,6 +20,7 @@ package org.apache.flink.cdc.connectors.postgres.source;
 import org.apache.flink.cdc.common.annotation.Internal;
 import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.cdc.common.event.Event;
+import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.source.DataSource;
 import org.apache.flink.cdc.common.source.EventSourceProvider;
 import org.apache.flink.cdc.common.source.FlinkSourceProvider;
@@ -35,6 +36,7 @@ import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConf
 import org.apache.flink.cdc.connectors.postgres.source.offset.PostgresOffsetFactory;
 import org.apache.flink.cdc.connectors.postgres.source.reader.PostgresPipelineRecordEmitter;
 import org.apache.flink.cdc.connectors.postgres.table.PostgreSQLReadableMetadata;
+import org.apache.flink.cdc.connectors.postgres.utils.PostgresSchemaUtils;
 import org.apache.flink.cdc.debezium.DebeziumDeserializationSchema;
 import org.apache.flink.cdc.debezium.event.DebeziumEventDeserializationSchema;
 import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
@@ -42,6 +44,9 @@ import org.apache.flink.connector.base.source.reader.RecordEmitter;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /** A {@link DataSource} for Postgres cdc connector. */
 @Internal
@@ -110,6 +115,21 @@ public class PostgresDataSource implements DataSource {
                         postgresSourceConfig);
 
         return FlinkSourceProvider.of(source);
+    }
+
+    @Override
+    public Optional<Set<TableId>> getCapturedTables() {
+        String databaseName = postgresSourceConfig.getDatabaseList().get(0);
+        boolean includeDatabaseInTableId = postgresSourceConfig.isIncludeDatabaseInTableId();
+        return Optional.of(
+                PostgresSchemaUtils.getPostgresDialect(postgresSourceConfig)
+                        .discoverDataCollections(postgresSourceConfig)
+                        .stream()
+                        .map(
+                                tableId ->
+                                        PostgresSchemaUtils.toCdcTableId(
+                                                tableId, databaseName, includeDatabaseInTableId))
+                        .collect(Collectors.toSet()));
     }
 
     @Override
