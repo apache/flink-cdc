@@ -19,6 +19,7 @@ package org.apache.flink.cdc.connectors.sqlserver.source;
 
 import org.apache.flink.cdc.common.annotation.Internal;
 import org.apache.flink.cdc.common.annotation.VisibleForTesting;
+import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.source.DataSource;
 import org.apache.flink.cdc.common.source.EventSourceProvider;
 import org.apache.flink.cdc.common.source.FlinkSourceProvider;
@@ -28,10 +29,14 @@ import org.apache.flink.cdc.connectors.sqlserver.source.config.SqlServerSourceCo
 import org.apache.flink.cdc.connectors.sqlserver.source.dialect.SqlServerDialect;
 import org.apache.flink.cdc.connectors.sqlserver.source.offset.LsnFactory;
 import org.apache.flink.cdc.connectors.sqlserver.table.SqlServerReadableMetadata;
+import org.apache.flink.cdc.connectors.sqlserver.utils.SqlServerSchemaUtils;
 import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /** A {@link DataSource} for SQL Server CDC connector. */
 @Internal
@@ -82,6 +87,15 @@ public class SqlServerDataSource implements DataSource {
         // During incremental stage, SQL Server never emits schema change events on different
         // partitions (since it has one transaction log stream only.)
         return false;
+    }
+
+    @Override
+    public Optional<Set<TableId>> getCapturedTables() {
+        return Optional.of(
+                new SqlServerDialect(sqlServerSourceConfig)
+                        .discoverDataCollections(sqlServerSourceConfig).stream()
+                                .map(SqlServerSchemaUtils::toCdcTableId)
+                                .collect(Collectors.toSet()));
     }
 
     @VisibleForTesting

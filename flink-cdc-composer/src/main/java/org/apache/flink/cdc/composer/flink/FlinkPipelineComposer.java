@@ -276,7 +276,8 @@ public class FlinkPipelineComposer implements PipelineComposer {
                                                     .getSink()
                                                     .getIncludedSchemaEvolutionTypes()),
                             pipelineDef.getRoute(),
-                            pipelineDef.getRouteMode());
+                            pipelineDef.getRouteMode(),
+                            dataSource.getCapturedTables().orElse(null));
 
             // Schema Operator ---(shuffled)---> Partitioning
             stream =

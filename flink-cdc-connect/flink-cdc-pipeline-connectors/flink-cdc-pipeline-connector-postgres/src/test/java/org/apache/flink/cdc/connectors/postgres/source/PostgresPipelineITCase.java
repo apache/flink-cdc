@@ -130,6 +130,30 @@ public class PostgresPipelineITCase extends PostgresTestBase {
         inventoryDatabase.removeSlot(slotName);
     }
 
+    @Test
+    void testGetCapturedTables() throws Exception {
+        inventoryDatabase.createAndInitialize();
+        PostgresSourceConfigFactory configFactory =
+                (PostgresSourceConfigFactory)
+                        new PostgresSourceConfigFactory()
+                                .hostname(POSTGRES_CONTAINER.getHost())
+                                .port(POSTGRES_CONTAINER.getMappedPort(POSTGRESQL_PORT))
+                                .username(TEST_USER)
+                                .password(TEST_PASSWORD)
+                                .databaseList(inventoryDatabase.getDatabaseName())
+                                .tableList("inventory.products", "inventory.orders")
+                                .startupOptions(StartupOptions.initial())
+                                .serverTimeZone("UTC");
+        configFactory.database(inventoryDatabase.getDatabaseName());
+        configFactory.slotName(slotName);
+        configFactory.decodingPluginName("pgoutput");
+
+        // Only the configured tables are reported, in the same form as in emitted events.
+        assertThat(new PostgresDataSource(configFactory).getCapturedTables().get())
+                .containsExactlyInAnyOrder(
+                        TableId.parse("inventory.products"), TableId.parse("inventory.orders"));
+    }
+
     static Stream<Arguments> provideParameters() {
         return Stream.of(
                 Arguments.of(true, true),

@@ -48,6 +48,8 @@ import org.apache.flink.util.FlinkRuntimeException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -128,6 +130,30 @@ public class SchemaCoordinator extends SchemaRegistry {
             SchemaChangeBehavior schemaChangeBehavior,
             ExistingTableSchemaExpansionMode existingTableSchemaExpansionMode,
             Duration rpcTimeout) {
+        this(
+                operatorName,
+                context,
+                coordinatorExecutor,
+                metadataApplier,
+                routes,
+                routeMode,
+                schemaChangeBehavior,
+                existingTableSchemaExpansionMode,
+                rpcTimeout,
+                null);
+    }
+
+    public SchemaCoordinator(
+            String operatorName,
+            OperatorCoordinator.Context context,
+            ExecutorService coordinatorExecutor,
+            MetadataApplier metadataApplier,
+            List<RouteRule> routes,
+            RouteMode routeMode,
+            SchemaChangeBehavior schemaChangeBehavior,
+            ExistingTableSchemaExpansionMode existingTableSchemaExpansionMode,
+            Duration rpcTimeout,
+            @Nullable Set<TableId> capturedTables) {
         super(
                 context,
                 operatorName,
@@ -137,7 +163,8 @@ public class SchemaCoordinator extends SchemaRegistry {
                 routeMode,
                 schemaChangeBehavior,
                 existingTableSchemaExpansionMode,
-                rpcTimeout);
+                rpcTimeout,
+                capturedTables);
         this.schemaChangeThreadPool = Executors.newSingleThreadExecutor();
     }
 

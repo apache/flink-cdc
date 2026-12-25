@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.oracle.source;
 
+import org.apache.flink.cdc.common.configuration.Configuration;
 import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.common.types.DataType;
@@ -33,6 +34,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.lifecycle.Startables;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -206,6 +208,24 @@ public class OracleMetadataAccessorITCase extends OracleSourceTestBase {
     }
 
     private OracleSourceConfig getConfig(String[] captureTables) {
+        return getConfigFactory(captureTables).create(0);
+    }
+
+    @Test
+    public void testGetCapturedTables() throws Exception {
+        createAndInitialize("column_type_test.sql");
+        OracleDataSource dataSource =
+                new OracleDataSource(
+                        getConfigFactory(new String[] {"full_types"}),
+                        new Configuration(),
+                        new ArrayList<>());
+
+        // Oracle stores identifiers in upper case, which is also how they appear in events.
+        assertThat(dataSource.getCapturedTables().get())
+                .containsExactly(TableId.tableId("DEBEZIUM", "FULL_TYPES"));
+    }
+
+    private OracleSourceConfigFactory getConfigFactory(String[] captureTables) {
         String[] captureTableIds =
                 Arrays.stream(captureTables)
                         .map(tableName -> "DEBEZIUM." + tableName)
@@ -218,6 +238,6 @@ public class OracleMetadataAccessorITCase extends OracleSourceTestBase {
         configFactory.hostname(ORACLE_CONTAINER.getHost());
         configFactory.tableList(captureTableIds);
 
-        return configFactory.create(0);
+        return configFactory;
     }
 }
