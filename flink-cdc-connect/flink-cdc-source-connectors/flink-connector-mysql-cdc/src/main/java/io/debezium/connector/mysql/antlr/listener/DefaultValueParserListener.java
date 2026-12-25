@@ -16,9 +16,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * Copied from Debezium project(v1.9.8.Final) to fix
  * https://github.com/ververica/flink-cdc-connectors/issues/1506.
  *
- * <p>Line 48~59: use the actual default string value when the sql contains COLLATE. We should
- * remove this class after we bumped debezium 2.0 where the
- * https://issues.redhat.com/browse/DBZ-5587 has been fixed.
+ * <p>Extracts string defaults without their COLLATE clause (DBZ-5587) or character set introducer
+ * (FLINK-40087).
  */
 public class DefaultValueParserListener extends MySqlParserBaseListener {
 
@@ -45,17 +44,18 @@ public class DefaultValueParserListener extends MySqlParserBaseListener {
         }
         if (ctx.constant() != null) {
             if (ctx.constant().stringLiteral() != null) {
-                if (ctx.constant().stringLiteral().COLLATE() == null) {
-                    columnEditor.defaultValueExpression(
-                            sign + unquote(ctx.constant().stringLiteral().getText()));
+                MySqlParser.StringLiteralContext literal = ctx.constant().stringLiteral();
+                if (literal.STRING_CHARSET_NAME() != null) {
+                    StringBuilder value = new StringBuilder(sign);
+                    literal.STRING_LITERAL()
+                            .forEach(token -> value.append(unquote(token.getText())));
+                    columnEditor.defaultValueExpression(value.toString());
                 } else {
-                    columnEditor.defaultValueExpression(
-                            sign
-                                    + unquote(
-                                            ctx.constant()
-                                                    .stringLiteral()
-                                                    .STRING_LITERAL(0)
-                                                    .getText()));
+                    String text =
+                            literal.COLLATE() == null
+                                    ? literal.getText()
+                                    : literal.STRING_LITERAL(0).getText();
+                    columnEditor.defaultValueExpression(sign + unquote(text));
                 }
             } else if (ctx.constant().decimalLiteral() != null) {
                 columnEditor.defaultValueExpression(

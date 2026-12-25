@@ -48,7 +48,9 @@ import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.github.shyiko.mysql.binlog.event.Event;
 import com.github.shyiko.mysql.binlog.event.EventHeaderV4;
 import com.github.shyiko.mysql.binlog.event.EventType;
+import com.github.shyiko.mysql.binlog.event.TableMapEventData;
 import com.github.shyiko.mysql.binlog.event.WriteRowsEventData;
+import io.debezium.DebeziumException;
 import io.debezium.connector.mysql.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlOffsetContext;
@@ -66,6 +68,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.testcontainers.lifecycle.Startables;
 
 import java.sql.Connection;
@@ -74,12 +78,16 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -91,6 +99,8 @@ import static org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils.get
 import static org.apache.flink.cdc.connectors.mysql.testutils.MetricsUtils.getMySqlSplitEnumeratorContext;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 /** Tests for {@link org.apache.flink.cdc.connectors.mysql.debezium.reader.BinlogSplitReader}. */
 class BinlogSplitReaderTest extends MySqlSourceTestBase {
@@ -1234,6 +1244,192 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
         reader.close();
     }
 
+    @ParameterizedTest
+    @CsvSource({"orders_2,fail", "orders.2,fail", "orders_2,warn"})
+    void testCreateTableLikeMissingTemplate(String table, String mode) throws Exception {
+        customerDatabase.createAndInitialize();
+        try (Connection connection = customerDatabase.getJdbcConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE orders_template (id INT PRIMARY KEY)");
+            statement.execute("CREATE TABLE orders_1 LIKE orders_template");
+            Properties props = new Properties();
+            props.setProperty("inconsistent.schema.handling.mode", mode);
+            MySqlSourceConfig config =
+                    getConfigFactory(
+                                    MYSQL_CONTAINER,
+                                    customerDatabase,
+                                    new String[] {"orders[_.][0-9]+"},
+                                    false)
+                            .startupOptions(StartupOptions.latest())
+                            .debeziumProperties(props)
+                            .createConfig(0);
+            binaryLogClient = DebeziumUtils.createBinaryClient(config.getDbzConfiguration());
+            mySqlConnection = DebeziumUtils.createMySqlConnection(config);
+            MySqlBinlogSplit split = createBinlogSplit(config);
+            assertThat(
+                            config.getTableFilter()
+                                    .test(
+                                            new TableId(
+                                                    customerDatabase.getDatabaseName(),
+                                                    null,
+                                                    table)))
+                    .isTrue();
+            assertThat(split.getTableSchemas().keySet())
+                    .extracting(TableId::table)
+                    .containsExactly("orders_1");
+            BinlogSplitReader reader = createBinlogReader(config);
+            try {
+                reader.submitSplit(split);
+                statement.execute("INSERT INTO orders_1 VALUES (1)");
+                waitForOrder(reader, 1);
+                statement.execute("INSERT INTO orders_template VALUES (2)");
+                statement.execute("INSERT INTO orders_1 VALUES (9)");
+                waitForOrder(reader, 9);
+                statement.execute("CREATE TABLE `" + table + "` LIKE orders_template");
+                statement.execute("INSERT INTO `" + table + "` VALUES (3)");
+                statement.execute("INSERT INTO orders_1 VALUES (4)");
+                if ("fail".equals(mode)) {
+                    assertThatThrownBy(() -> waitForOrder(reader, 4))
+                            .rootCause()
+                            .isInstanceOf(DebeziumException.class)
+                            .hasMessageContaining(table + " whose schema isn't known");
+                } else {
+                    waitForOrder(reader, 4);
+                }
+            } finally {
+                reader.close();
+            }
+            assertThat(reader.getExecutorService().isShutdown()).isTrue();
+            assertThat(mySqlConnection.isConnected()).isFalse();
+        }
+    }
+
+    private void waitForOrder(BinlogSplitReader reader, int id) throws Exception {
+        CommonTestUtils.waitUtil(
+                () ->
+                        pollRecordsFromReader(reader, RecordUtils::isDataChangeRecord).stream()
+                                .anyMatch(
+                                        record ->
+                                                ((Struct) record.value())
+                                                                .getStruct("after")
+                                                                .getInt32("id")
+                                                        == id),
+                DEFAULT_TIMEOUT,
+                "Timed out waiting for order " + id);
+    }
+
+    @Test
+    void testBinlogOffsetDoesNotAdvanceAfterFailure() throws Exception {
+        withRunningBinlogReader(
+                BinlogOffset.ofNonStopping(),
+                mock(SignalEventDispatcher.class),
+                context -> {
+                    failOnUnknownTable(context);
+                    Map<String, ?> failedOffset =
+                            new HashMap<>(context.getOffsetContext().getOffset());
+
+                    emitTableMap("customers", 200);
+                    assertThat(context.getOffsetContext().getOffset()).isEqualTo(failedOffset);
+                });
+    }
+
+    @Test
+    void testFailedBoundedReadDoesNotEmitBinlogEnd() throws Exception {
+        SignalEventDispatcher signals = mock(SignalEventDispatcher.class);
+        BinlogOffset end = BinlogOffset.ofBinlogFilePosition("bin.000001", 100);
+        withRunningBinlogReader(
+                end,
+                signals,
+                context -> {
+                    failOnUnknownTable(context);
+                    assertThat(
+                                    RecordUtils.getBinlogPosition(
+                                                    context.getOffsetContext().getOffset())
+                                            .isAtOrAfter(end))
+                            .isTrue();
+                    verifyNoInteractions(signals);
+                });
+    }
+
+    private void withRunningBinlogReader(
+            BinlogOffset end, SignalEventDispatcher signals, Consumer<StatefulTaskContext> action)
+            throws Exception {
+        customerDatabase.createAndInitialize();
+        MySqlSourceConfig config =
+                getConfig(
+                        StartupOptions.specificOffset("bin.000001", 4),
+                        new String[] {"customers", "customers_new"});
+        // execute() registers the listeners before connect() and removes them when it exits.
+        // Signal readiness without opening a socket or starting a keepalive thread.
+        CountDownLatch connected = new CountDownLatch(1);
+        binaryLogClient =
+                new BinaryLogClient(
+                        config.getHostname(),
+                        config.getPort(),
+                        config.getUsername(),
+                        config.getPassword()) {
+                    @Override
+                    public void connect(long timeoutInMilliseconds) {
+                        connected.countDown();
+                    }
+
+                    @Override
+                    public boolean isKeepAlive() {
+                        return false;
+                    }
+                };
+        mySqlConnection = DebeziumUtils.createMySqlConnection(config);
+        StatefulTaskContext context =
+                new TestStatefulTaskContext(config, binaryLogClient, mySqlConnection) {
+                    @Override
+                    public SignalEventDispatcher getSignalEventDispatcher() {
+                        return signals;
+                    }
+                };
+        MySqlBinlogSplit original = createBinlogSplit(config);
+        MySqlBinlogSplit split =
+                new MySqlBinlogSplit(
+                        original.splitId(),
+                        original.getStartingOffset(),
+                        end,
+                        Collections.emptyList(),
+                        original.getTableSchemas(),
+                        0);
+        BinlogSplitReader reader = new BinlogSplitReader(context, 0);
+        try {
+            reader.submitSplit(split);
+            assertThat(connected.await(DEFAULT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .as("Binlog reader registered its listeners")
+                    .isTrue();
+            action.accept(context);
+        } finally {
+            reader.close();
+        }
+    }
+
+    private void failOnUnknownTable(StatefulTaskContext context) {
+        emitTableMap("customers_new", 100);
+        assertThat(context.getErrorHandler().getProducerThrowable())
+                .hasRootCauseInstanceOf(DebeziumException.class)
+                .hasStackTraceContaining("customers_new whose schema isn't known");
+        assertThat(context.getOffsetContext().getOffset().get("pos")).isEqualTo(100L);
+    }
+
+    private void emitTableMap(String table, long nextPosition) {
+        EventHeaderV4 header = new EventHeaderV4();
+        header.setEventType(EventType.TABLE_MAP);
+        header.setEventLength(40);
+        header.setNextPosition(nextPosition);
+        TableMapEventData data = new TableMapEventData();
+        data.setDatabase(customerDatabase.getDatabaseName());
+        data.setTable(table);
+        data.setTableId(42L);
+        Event event = new Event(header, data);
+        List<BinaryLogClient.EventListener> listeners = binaryLogClient.getEventListeners();
+        assertThat(listeners).isNotEmpty();
+        listeners.forEach(listener -> listener.onEvent(event));
+    }
+
     private BinlogSplitReader createBinlogReader(MySqlSourceConfig sourceConfig) {
         return createBinlogReader(sourceConfig, false);
     }
@@ -1357,24 +1553,14 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
                 new SnapshotSplitReader(statefulTaskContext, 0, snapshotHooks);
 
         // step-1: read snapshot splits firstly
-        List<SourceRecord> snapshotRecords = new ArrayList<>();
-        for (int i = 0; i < scanSplitsNum; i++) {
-            MySqlSplit sqlSplit = sqlSplits.get(i);
-            if (snapshotSplitReader.isFinished()) {
-                snapshotSplitReader.submitSplit(sqlSplit);
-            }
-            Iterator<SourceRecords> res;
-            while ((res = snapshotSplitReader.pollSplitRecords()) != null) {
-                while (res.hasNext()) {
-                    Iterator<SourceRecord> iterator = res.next().iterator();
-                    while (iterator.hasNext()) {
-                        SourceRecord sourceRecord = iterator.next();
-                        snapshotRecords.add(sourceRecord);
-                    }
-                }
-            }
+        List<SourceRecord> snapshotRecords;
+        try {
+            snapshotRecords =
+                    SnapshotSplitReaderTestUtils.readSnapshotSplits(
+                            snapshotSplitReader, sqlSplits, scanSplitsNum);
+        } finally {
+            snapshotSplitReader.close();
         }
-        snapshotSplitReader.close();
 
         Assertions.assertThat(snapshotSplitReader.getExecutorService()).isNotNull();
         Assertions.assertThat(snapshotSplitReader.getExecutorService().isTerminated()).isTrue();

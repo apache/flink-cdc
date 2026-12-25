@@ -1,9 +1,9 @@
 ---
 title: "Postgres"
-weight: 2
-type: docs
-aliases:
-- /connectors/pipeline-connectors/Postgres
+slug: "/docs/connectors/pipeline-connectors/postgres"
+sidebar_position: 2
+hide_title: true
+displayed_sidebar: docs
 ---
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
@@ -27,7 +27,7 @@ under the License.
 # Postgres Connector
 
 Postgres connector allows reading snapshot data and incremental data from Postgres database and provides end-to-end full-database data synchronization capabilities.
-This document describes how to setup the Postgres connector.
+This document describes how to set up the Postgres connector.
 
 ## Example
 
@@ -126,6 +126,20 @@ pipeline:
           <br/>Slot names must conform to <a href="https://www.postgresql.org/docs/current/static/warm-standby.html#STREAMING-REPLICATION-SLOTS-MANIPULATION">PostgreSQL replication slot naming rules</a>, which state: "Each replication slot has a name, which can contain lower-case letters, numbers, and the underscore character."</td>
     </tr> 
     <tr>
+      <td>changelog-mode</td>
+      <td>optional</td>
+      <td>all</td>
+      <td>String</td>
+      <td>Supported values are <code>all</code> and <code>upsert</code>. <code>all</code> requires <code>REPLICA IDENTITY FULL</code> for complete UPDATE/DELETE before images. <code>upsert</code> requires a database primary key and emits after-only updates. Source column nullability is preserved in both modes. See the changelog mode section below for DELETE behavior and limitations.</td>
+    </tr>
+    <tr>
+      <td>scan.delete.non-key-null-as-default.enabled</td>
+      <td>optional</td>
+      <td>false</td>
+      <td>Boolean</td>
+      <td>Only supported with <code>changelog-mode: upsert</code>. Fills null NOT NULL non-primary-key fields in DELETE events with type-specific placeholders. These are not historical values. Enable only when the downstream pipeline relies solely on primary keys for deletes. See the placeholder types and limitations below.</td>
+    </tr>
+    <tr>
       <td>decoding.plugin.name</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">(none)</td>
@@ -167,7 +181,7 @@ pipeline:
       <td>optional</td>
       <td style="word-wrap: break-word;">initial</td>
       <td>String</td>
-      <td> Optional startup mode for Postgres CDC consumer, valid enumerations are "initial"，"latest-offset"，"committed-offset"or"snapshot"。</td>
+      <td> Optional startup mode for Postgres CDC consumer, valid enumerations are "initial", "latest-offset", "committed-offset" or "snapshot".</td>
     </tr>
   <tr>
       <td>scan.incremental.close-idle-reader.enabled</td>
@@ -276,6 +290,19 @@ pipeline:
       </td>
     </tr>
     <tr>
+      <td>scan.newly-added-table.enabled</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">false</td>
+      <td>Boolean</td>
+      <td>
+        Whether to scan the newly added tables or not. Defaults to false.
+        This option only takes effect when restoring from a savepoint or checkpoint,
+        and enables the existing SnapshotSplitAssigner#captureNewlyAddedTables() code path
+        to discover tables that match the source <code>tables</code> pattern but were not part of
+        the captured set at savepoint time.
+      </td>
+    </tr>
+    <tr>
       <td>schema-change.enabled</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">false</td>
@@ -286,13 +313,79 @@ pipeline:
         Defaults to false.
       </td>
     </tr>
+    <tr>
+      <td>scan.rate-limit.records-per-second</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">-1</td>
+      <td>Double</td>
+      <td>
+        The maximum number of records emitted per second, the default value: -1, means no rate limiting.(only for flink2.x)<br>
+        WARNING: Incremental/binlog phase: Rate limiting can cause the connector to fall behind the upstream change stream, risking binlog/WAL purging before the connector catches up (data loss for MySQL, replication slot issues for PostgreSQL).
+      </td>
+    </tr>
     </tbody>
 </table>
 </div>
 
 
 Note:
-1. The configuration option tables specifies the tables to be captured by Postgres CDC, in the format db.schema1.table1,db.schema2.table2. All db values must be the same, as the PostgreSQL connection URL requires a single database name. Currently, CDC only supports connecting to one database.
+1. The `tables` configuration option specifies the tables to be captured by Postgres CDC, in the format db.schema1.table1,db.schema2.table2. All db values must be the same, as the PostgreSQL connection URL requires a single database name. Currently, CDC only supports connecting to one database.
+
+## Changelog Mode and Replica Identity
+
+The default `changelog-mode: all` emits before and after images for updates and before images for deletes. To capture complete old values for these events, configure the table with `REPLICA IDENTITY FULL`, for example:
+
+```sql
+ALTER TABLE public.orders REPLICA IDENTITY FULL;
+```
+
+The connector does not validate replica identity before reading. Snapshot and insert events do not require before images. If an UPDATE or DELETE fails because its before image is missing, the runtime exception preserves the original cause and includes the table, operation, possible replica identity cause, and configuration advice.
+
+To consume tables with PostgreSQL's default replica identity, configure upsert mode:
+
+```yaml
+source:
+  type: postgres
+  # Other connection and table options...
+  changelog-mode: upsert
+```
+
+In upsert mode, every captured table must have a database primary key; a UNIQUE index alone does not satisfy this requirement. `REPLICA IDENTITY DEFAULT` and `FULL` are supported. `USING INDEX` is supported when the identity index's key columns contain all primary key columns. `NOTHING` is not supported. The primary key is checked when the source is created, and the identity index is checked when a table is first read, because Debezium cannot detect a primary key change when the old key is not part of the replica identity. If a DELETE event cannot be reconstructed from the available key and old values, the runtime error identifies the affected table and missing information.
+
+Snapshot and insert events contain the new row. Updates emit `REPLACE` events containing only the after image; a primary key value change emits a DELETE for the old key followed by an INSERT for the new key. Deletes preserve the old primary key and available non-key values. With `DEFAULT`, non-key old values are generally unavailable; with `FULL`, available old values are retained. The emitted CDC schema preserves source column nullability, both initially and during schema evolution.
+
+By default, a null or unavailable DELETE value in a NOT NULL non-key column causes an error identifying the table and column. Nullable fields remain null. To keep the source NOT NULL constraints while allowing deletes that only require the primary key downstream, explicitly enable:
+
+```yaml
+source:
+  type: postgres
+  # Other connection and table options...
+  changelog-mode: upsert
+  scan.delete.non-key-null-as-default.enabled: true
+```
+
+This option only fills null NOT NULL non-key fields in DELETE events. It never fills missing primary keys, replaces available values, changes nullable nulls, or fills INSERT/UPDATE after images. It cannot be enabled in `all` mode. Placeholders are fixed by the emitted CDC type; source SQL DEFAULT expressions are not evaluated or used to reconstruct old values.
+
+| CDC type | DELETE placeholder |
+| --- | --- |
+| BOOLEAN | `false` |
+| TINYINT, SMALLINT, INT, BIGINT, FLOAT, DOUBLE, DECIMAL | Zero, preserving the numeric type and decimal scale |
+| CHAR, VARCHAR / STRING | Empty string |
+| BINARY, VARBINARY / BYTES | Empty byte array |
+| DATE | `1970-01-01` |
+| TIME | `00:00:00` |
+| TIMESTAMP | `1970-01-01 00:00:00` |
+| TIMESTAMP_LTZ, TIMESTAMP_TZ | Unix epoch, with UTC for TIMESTAMP_TZ |
+
+Other types, including ARRAY, MAP, ROW and VARIANT, have no placeholder and still fail with a column-specific error. These placeholders only satisfy the CDC representation; they do not reconstruct old values or guarantee that source-specific domains and sink constraints accept them.
+
+Use upsert mode only with sinks that support after-only updates and key-only deletes. Preserve the primary key through transformations. Filters on mutable non-key columns and transformations or sink partitioning that require non-key values on deletes are not supported without additional state to reconstruct the missing values. For example, a filter `amount > 100` cannot retract a previously matching row after its amount falls below 100 when the old row is unavailable. Use `all` with `FULL` for such pipelines.
+
+Enabling DELETE placeholders does not remove these restrictions. For example, deleting `(id=1, amount=200)` may emit `(id=1, amount=0)`; a filter `amount > 100` would discard the delete. Soft-delete transformations can also persist the placeholders as real data.
+
+Under `REPLICA IDENTITY DEFAULT`, unchanged TOAST values can be absent even from update after images. Debezium supplies an unavailable-value placeholder, which this connector does not reconstruct. In upsert mode, the source fails instead of emitting the placeholder in an insert, update or snapshot event (including snapshot rows merged with concurrent updates when `scan.incremental.snapshot.backfill.skip` is false), for string, JSON and binary (bytes mode) columns. Other types, such as arrays, are emitted as null. The WAL record itself lacks the value, so restoring from a checkpoint fails on the same record: configure `REPLICA IDENTITY FULL` for the table and start a new pipeline with a fresh snapshot. Use `REPLICA IDENTITY FULL` from the start when such tables have large values that are not updated together with other columns. See [Debezium's TOAST documentation](https://debezium.io/documentation/reference/1.9/connectors/postgresql.html#postgresql-toasted-values).
+
+Keep the same changelog mode when restoring a pipeline from a checkpoint or savepoint. Switching modes changes event semantics; start a new pipeline when changing modes. Do not change replica identity or primary key definitions while the pipeline is running. In upsert mode, the connector reads replica identity metadata to distinguish available DELETE values from SQL defaults, including when `schema-change.enabled` is false. These queries see current database metadata, which may differ from the metadata at the time buffered WAL records were generated.
 
 ## Startup Reading Position
 
@@ -402,7 +495,7 @@ transform:
     <thead>
       <tr>
         <th class="text-left">PostgreSQL type<a href="https://www.postgresql.org/docs/12/datatype.html"></a></th>
-        <th class="text-left">CDC type<a href="{% link dev/table/types.md %}"></a></th>
+        <th class="text-left">CDC type</th>
       </tr>
     </thead>
     <tbody>
@@ -505,10 +598,10 @@ transform:
 </table>
 </div>
 
-Note: Since the Debezium version does not support multidimensional arrays, only PostgresSQL single-dimensional arrays are currently supported, such as :'ARRAY[1,2,3]', 'int[]'.
+Note: Since the Debezium version does not support multidimensional arrays, only PostgreSQL single-dimensional arrays are currently supported, such as :'ARRAY[1,2,3]', 'int[]'.
 
 ### Temporal types Mapping
-Other than PostgreSQL’s TIMESTAMPTZ data types, which contain time zone information, how temporal types are mapped depends on the value of <code>debezium.the time.precision.mode</code> connector configuration property. The following sections describe these mappings:
+Other than PostgreSQL’s TIMESTAMPTZ data types, which contain time zone information, how temporal types are mapped depends on the value of <code>debezium.time.precision.mode</code> connector configuration property. The following sections describe these mappings:
 - debezium.time.precision.mode=adaptive
 - debezium.time.precision.mode=adaptive_time_microseconds
 - debezium.time.precision.mode=connect 
@@ -523,7 +616,7 @@ When the <code>debezium.time.precision.mode</code> property is set to the defaul
     <thead>
       <tr>
         <th class="text-left">PostgreSQL type<a href="https://www.postgresql.org/docs/12/datatype.html"></a></th>
-        <th class="text-left">CDC type<a href="{% link dev/table/types.md %}"></a></th>
+        <th class="text-left">CDC type</th>
       </tr>
     </thead>
     <tbody>
@@ -556,7 +649,7 @@ When the `debezium.time.precision.mode` property is set to the value `adaptive_t
     <thead>
       <tr>
         <th class="text-left">PostgreSQL type<a href="https://www.postgresql.org/docs/12/datatype.html"></a></th>
-        <th class="text-left">CDC type<a href="{% link dev/table/types.md %}"></a></th>
+        <th class="text-left">CDC type</th>
       </tr>
     </thead>
     <tbody>
@@ -589,7 +682,7 @@ When the <code>debezium.time.precision.mode</code> property is set to the defaul
     <thead>
       <tr>
         <th class="text-left">PostgreSQL type<a href="https://www.postgresql.org/docs/12/datatype.html"></a></th>
-        <th class="text-left">CDC type<a href="{% link dev/table/types.md %}"></a></th>
+        <th class="text-left">CDC type</th>
       </tr>
     </thead>
     <tbody>
@@ -623,7 +716,7 @@ When the <code>debezium.decimal.handling.mode</code> property is set to precise,
     <thead>
       <tr>
         <th class="text-left">PostgreSQL type<a href="https://www.postgresql.org/docs/12/datatype.html"></a></th>
-        <th class="text-left">CDC type<a href="{% link dev/table/types.md %}"></a></th>
+        <th class="text-left">CDC type</th>
       </tr>
     </thead>
     <tbody>
@@ -663,7 +756,7 @@ When the <code>debezium.decimal.handling.mode</code> property is set to double, 
     <thead>
       <tr>
         <th class="text-left">PostgreSQL type<a href="https://www.postgresql.org/docs/12/datatype.html"></a></th>
-        <th class="text-left">CDC type<a href="{% link dev/table/types.md %}"></a></th>
+        <th class="text-left">CDC type</th>
       </tr>
     </thead>
     <tbody>
@@ -692,7 +785,7 @@ The last possible setting for the <code>debezium.decimal.handling.mode</code> co
     <thead>
       <tr>
         <th class="text-left">PostgreSQL type<a href="https://www.postgresql.org/docs/12/datatype.html"></a></th>
-        <th class="text-left">CDC type<a href="{% link dev/table/types.md %}"></a></th>
+        <th class="text-left">CDC type</th>
       </tr>
     </thead>
     <tbody>
@@ -726,7 +819,7 @@ When the <code>debezium.hstore.handling.mode</code> property is set to json (the
     <thead>
       <tr>
         <th class="text-left">PostgreSQL type<a href="https://www.postgresql.org/docs/12/datatype.html"></a></th>
-        <th class="text-left">CDC type<a href="{% link dev/table/types.md %}"></a></th>
+        <th class="text-left">CDC type</th>
       </tr>
     </thead>
     <tbody>
@@ -751,7 +844,7 @@ PostgreSQL has data types that can store IPv4, IPv6, and MAC addresses. It is be
     <thead>
       <tr>
         <th class="text-left">PostgreSQL type<a href="https://www.postgresql.org/docs/12/datatype.html"></a></th>
-        <th class="text-left">CDC type<a href="{% link dev/table/types.md %}"></a></th>
+        <th class="text-left">CDC type</th>
       </tr>
     </thead>
     <tbody>
@@ -806,5 +899,3 @@ The former is used for small-area planar data, while the latter is used for larg
     </tbody>
 </table>
 </div>
-
-{{< top >}}

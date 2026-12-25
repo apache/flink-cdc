@@ -158,6 +158,42 @@ class TableMapEventDataDeserializerTest {
         assertThat(metadata).hasToString(getExpectedTableMapEventMetaData().toString());
     }
 
+    @Test
+    void testEnumAndSetColumnCharsetsWithoutVisibility() throws IOException {
+        byte[] data = {11, 2, 8, 33};
+
+        TableMapEventMetadata metadata =
+                new TableMapEventMetadataDeserializer()
+                        .deserialize(new ByteArrayInputStream(data), 2, 0);
+
+        assertThat(metadata.getEnumAndSetColumnCharsets()).containsExactly(8, 33);
+        assertThat(metadata.getVisibility()).isNull();
+    }
+
+    @Test
+    void testEnumAndSetColumnCharsetsFollowedByVisibility() throws IOException {
+        byte[] data = {
+            // ENUM_AND_SET_COLUMN_CHARSET with collation IDs 8 and 255 (length-encoded).
+            11,
+            4,
+            8,
+            (byte) 0xfc,
+            (byte) 0xff,
+            0,
+            // VISIBILITY with only the first column visible.
+            12,
+            1,
+            (byte) 0x80
+        };
+
+        TableMapEventMetadata metadata =
+                new TableMapEventMetadataDeserializer()
+                        .deserialize(new ByteArrayInputStream(data), 2, 0);
+
+        assertThat(metadata.getEnumAndSetColumnCharsets()).containsExactly(8, 255);
+        assertThat(metadata.getVisibility().stream()).containsExactly(0);
+    }
+
     private TableMapEventData getExpectedEventData() {
         TableMapEventData eventData = new TableMapEventData();
         // table_id
