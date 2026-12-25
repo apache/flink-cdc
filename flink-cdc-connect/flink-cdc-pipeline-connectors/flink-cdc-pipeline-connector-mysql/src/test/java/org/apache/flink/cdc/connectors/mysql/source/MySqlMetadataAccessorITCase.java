@@ -375,7 +375,12 @@ class MySqlMetadataAccessorITCase extends MySqlSourceTestBase {
 
         String[] tables =
                 new String[] {
-                    "common_types", "time_types", "precision_types", "json_types", "zerofill_types"
+                    "common_types",
+                    "time_types",
+                    "precision_types",
+                    "json_types",
+                    "zerofill_types",
+                    "set_types"
                 };
         MySqlMetadataAccessor metadataAccessor = getMetadataAccessor(tables, database, true);
 
