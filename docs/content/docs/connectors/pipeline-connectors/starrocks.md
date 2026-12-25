@@ -178,6 +178,20 @@ pipeline:
       <td>Whether to use transaction stream load for at-least-once when it's available.</td>
     </tr>
     <tr>
+      <td>sink.transaction.multi-table.enabled</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">false</td>
+      <td>Boolean</td>
+      <td>Whether to enable multi-table transaction stream load. When enabled, all tables written by the same sink subtask within the same flush cycle share one StarRocks transaction label and become visible atomically. Requires StarRocks server version &gt;= 4.0.17 for 4.0.x, &gt;= 4.1.7 for 4.1.x or &gt;= 4.2.0, and all target tables to be in the same database. It always uses transaction stream load, so it cannot be used with <code>sink.at-least-once.use-transaction-stream-load</code> set to <code>false</code>.</td>
+    </tr>
+    <tr>
+      <td>sink.transaction.multi-table.buffer-size</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">134217728</td>
+      <td>Long</td>
+      <td>Global buffer size in bytes for multi-table transaction mode. A flush is triggered when the buffered bytes reach this threshold.</td>
+    </tr>
+    <tr>
       <td>sink.metric.histogram-window-size</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">100</td>
@@ -246,6 +260,11 @@ pipeline:
 * Only support StarRocks primary key table, so the source table must have primary keys.
 
 * Not support exactly-once. The connector uses at-least-once + primary key table for idempotent writing.
+
+* Multi-table transaction stream load (`sink.transaction.multi-table.enabled`) is only supported on StarRocks server version >= 4.0.17 for 4.0.x, >= 4.1.7 for 4.1.x or >= 4.2.0. Earlier versions may report a failed multi-table commit as successful and lose data silently, so enabling it on such a server or on an unreachable cluster fails the pipeline submission. It always uses transaction stream load, so enabling it together with `sink.at-least-once.use-transaction-stream-load: false` also fails the pipeline submission. When enabled:
+  * all target tables must be routed to the same StarRocks database; the pipeline fails fast when tables from more than one database are detected
+  * tables written by the same sink subtask within the same flush cycle share one StarRocks transaction and become visible atomically; visibility across sink subtasks is not synchronized
+  * the semantics stays at-least-once, and duplicates on failure are deduplicated by the primary key table
 
 * For creating table automatically
   * the distribution keys are the same as the primary keys
