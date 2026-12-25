@@ -94,27 +94,22 @@ public class ObjectUtils {
         if (obj1 instanceof byte[] && obj2 instanceof byte[]) {
             return Arrays.compareUnsigned((byte[]) obj1, (byte[]) obj2);
         }
-        if (obj1 instanceof Comparable && obj1.getClass().equals(obj2.getClass())) {
-            if (obj1 instanceof String && compareMode == ChunkKeyCompareMode.CASE_INSENSITIVE) {
-                return String.CASE_INSENSITIVE_ORDER.compare((String) obj1, (String) obj2);
+        if (obj1 instanceof String && obj2 instanceof String) {
+            if (compareMode == ChunkKeyCompareMode.CASE_INSENSITIVE) {
+                return MySqlGeneralCiCollation.compare((String) obj1, (String) obj2);
             }
-            if (obj1 instanceof String && compareMode == ChunkKeyCompareMode.BINARY) {
+            if (compareMode == ChunkKeyCompareMode.BINARY) {
                 return Arrays.compareUnsigned(
                         ((String) obj1).getBytes(StandardCharsets.UTF_8),
                         ((String) obj2).getBytes(StandardCharsets.UTF_8));
             }
-            return ((Comparable) obj1).compareTo(obj2);
-        } else {
-            if (compareMode == ChunkKeyCompareMode.CASE_INSENSITIVE) {
-                return obj1.toString().compareToIgnoreCase(obj2.toString());
-            }
-            if (compareMode == ChunkKeyCompareMode.BINARY) {
-                return Arrays.compareUnsigned(
-                        obj1.toString().getBytes(StandardCharsets.UTF_8),
-                        obj2.toString().getBytes(StandardCharsets.UTF_8));
-            }
-            return obj1.toString().compareTo(obj2.toString());
+            return ((String) obj1).compareTo((String) obj2);
         }
+        if (obj1 instanceof Comparable && obj1.getClass().equals(obj2.getClass())) {
+            return ((Comparable) obj1).compareTo(obj2);
+        }
+        // The string comparison modes must not affect numeric or other non-string chunk keys.
+        return obj1.toString().compareTo(obj2.toString());
     }
 
     /**

@@ -31,6 +31,7 @@ import org.apache.flink.cdc.connectors.mysql.source.utils.ChunkUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.OnlineSchemaChangeUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.SplitKeyUtils;
+import org.apache.flink.cdc.connectors.mysql.source.utils.StatementUtils;
 import org.apache.flink.cdc.connectors.mysql.table.StartupMode;
 import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
 import org.apache.flink.table.types.logical.RowType;
@@ -43,7 +44,9 @@ import com.github.shyiko.mysql.binlog.event.EventType;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.mysql.MySqlStreamingChangeEventSourceMetrics;
 import io.debezium.pipeline.DataChangeEvent;
+import io.debezium.relational.Column;
 import io.debezium.relational.TableId;
+import io.debezium.relational.history.TableChanges.TableChange;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.slf4j.Logger;
@@ -51,6 +54,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -317,11 +321,8 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
                         SplitKeyUtils.getSplitKey(
                                 splitKeyType, statefulTaskContext.getSchemaNameAdjuster(), target);
 
-                FinishedSnapshotSplitInfo matchedSplit =
-                        SplitKeyUtils.findSplitByKeyBinary(
-                                finishedSplitsInfo.get(tableId), chunkKey, chunkKeyCompareMode);
-
-                return matchedSplit != null && position.isAfter(matchedSplit.getHighWatermark());
+                return SplitKeyUtils.isAfterSplitHighWatermark(
+                        finishedSplitsInfo.get(tableId), chunkKey, chunkKeyCompareMode, position);
             }
             // not in the monitored splits scope, do not emit
             return false;
@@ -382,6 +383,7 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
                     tableIdBinlogPositionMap.put(tableId, highWatermark);
                 }
             }
+            validateChunkKeyCompareModes(splitsInfoMap);
             // Sort splits by splitStart for binary search optimization
             // Binary search requires sorted data to work correctly
             splitsInfoMap
@@ -427,6 +429,39 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
             };
         }
         return event -> true;
+    }
+
+    private void validateChunkKeyCompareModes(
+            Map<TableId, List<FinishedSnapshotSplitInfo>> splitsInfoMap) {
+        if (chunkKeyCompareMode == ChunkKeyCompareMode.DEFAULT) {
+            return;
+        }
+        Map<TableId, TableChange> tableSchemas = currentBinlogSplit.getTableSchemas();
+        for (TableId tableId : splitsInfoMap.keySet()) {
+            TableChange tableChange = tableSchemas.get(tableId);
+            if (tableChange == null || tableChange.getTable() == null) {
+                continue;
+            }
+            Column chunkKeyColumn =
+                    ChunkUtils.getChunkKeyColumn(
+                            tableChange.getTable(),
+                            statefulTaskContext.getSourceConfig().getChunkKeyColumns());
+            RowType splitKeyType =
+                    ChunkUtils.getChunkKeyColumnType(
+                            chunkKeyColumn,
+                            statefulTaskContext.getSourceConfig().isTreatTinyInt1AsBoolean());
+            try {
+                StatementUtils.validateChunkKeyCompareMode(
+                        statefulTaskContext.getConnection(),
+                        tableId,
+                        chunkKeyColumn.name(),
+                        splitKeyType,
+                        chunkKeyCompareMode);
+            } catch (SQLException e) {
+                throw new FlinkRuntimeException(
+                        "Failed to validate chunk key comparison mode for table " + tableId, e);
+            }
+        }
     }
 
     public void stopBinlogReadTask() {

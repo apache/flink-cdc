@@ -123,4 +123,80 @@ class ObjectUtilsTest {
         Assertions.assertThat(ObjectUtils.compare("a", "B", ChunkKeyCompareMode.CASE_INSENSITIVE))
                 .isLessThan(0);
     }
+
+    @Test
+    void testCaseInsensitiveModeMatchesMySqlGeneralCiOrdering() {
+        Assertions.assertThat(ObjectUtils.compare("é", "e", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isZero();
+        Assertions.assertThat(ObjectUtils.compare("É", "e", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isZero();
+        Assertions.assertThat(ObjectUtils.compare("é", "f", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isLessThan(0);
+        Assertions.assertThat(ObjectUtils.compare("f", "é", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isGreaterThan(0);
+        Assertions.assertThat(ObjectUtils.compare("ß", "S", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isZero();
+        Assertions.assertThat(ObjectUtils.compare("æ", "ae", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isGreaterThan(0);
+    }
+
+    @Test
+    void testCaseInsensitiveModeUsesPadSpaceSemantics() {
+        Assertions.assertThat(ObjectUtils.compare("a", "a ", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isZero();
+        Assertions.assertThat(
+                        ObjectUtils.compare("a ", "a  ", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isZero();
+        Assertions.assertThat(ObjectUtils.compare("é", "É ", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isZero();
+        Assertions.assertThat(ObjectUtils.compare("a", "ab", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isLessThan(0);
+        Assertions.assertThat(
+                        ObjectUtils.compare("a", "a\u0001", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isGreaterThan(0);
+    }
+
+    @Test
+    void testCaseInsensitiveModeRejectsUnsupportedCharacter() {
+        Assertions.assertThatThrownBy(
+                        () -> ObjectUtils.compare("a", "中", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("U+4E2D");
+        Assertions.assertThatThrownBy(
+                        () -> ObjectUtils.compare("a中", "b", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("U+4E2D");
+        Assertions.assertThatThrownBy(
+                        () -> ObjectUtils.compare("b", "a中", ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("U+4E2D");
+    }
+
+    @Test
+    void testBinaryModeComparesUtf8Bytes() {
+        Assertions.assertThat(
+                        ObjectUtils.compare("\uE000", "\uD83D\uDE00", ChunkKeyCompareMode.BINARY))
+                .isLessThan(0);
+        Assertions.assertThat(
+                        ObjectUtils.compare("\uE000", "\uD83D\uDE00", ChunkKeyCompareMode.DEFAULT))
+                .isGreaterThan(0);
+        Assertions.assertThat(ObjectUtils.compare("a", "a ", ChunkKeyCompareMode.BINARY))
+                .isLessThan(0);
+        Assertions.assertThat(ObjectUtils.compare("a ", "a", ChunkKeyCompareMode.BINARY))
+                .isGreaterThan(0);
+    }
+
+    @Test
+    void testNonStringComparisonIgnoresStringCompareMode() {
+        for (ChunkKeyCompareMode mode : ChunkKeyCompareMode.values()) {
+            Assertions.assertThat(ObjectUtils.compare(10, 2, mode)).isGreaterThan(0);
+            Assertions.assertThat(ObjectUtils.compare(2L, 10L, mode)).isLessThan(0);
+            Assertions.assertThat(
+                            ObjectUtils.compare(new BigDecimal("10"), new BigDecimal("2"), mode))
+                    .isGreaterThan(0);
+            Assertions.assertThat(
+                            ObjectUtils.compare(new byte[] {0x7f}, new byte[] {(byte) 0x80}, mode))
+                    .isLessThan(0);
+        }
+    }
 }

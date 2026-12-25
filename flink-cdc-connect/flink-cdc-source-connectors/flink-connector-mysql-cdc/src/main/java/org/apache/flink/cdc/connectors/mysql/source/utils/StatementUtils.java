@@ -18,6 +18,8 @@
 package org.apache.flink.cdc.connectors.mysql.source.utils;
 
 import org.apache.flink.cdc.connectors.mysql.source.config.ChunkKeyCompareMode;
+import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 
 import io.debezium.jdbc.JdbcConnection;
@@ -43,10 +45,12 @@ public class StatementUtils {
             JdbcConnection jdbc,
             TableId tableId,
             String columnName,
+            RowType splitKeyType,
             ChunkKeyCompareMode compareMode)
             throws SQLException {
+        validateChunkKeyCompareMode(jdbc, tableId, columnName, splitKeyType, compareMode);
         final String minMaxQuery;
-        if (compareMode == ChunkKeyCompareMode.BINARY) {
+        if (isBinaryComparison(splitKeyType, compareMode)) {
             minMaxQuery =
                     String.format(
                             "SELECT CAST(MIN(BINARY %s) AS CHAR), CAST(MAX(BINARY %s) AS CHAR) FROM %s",
@@ -114,10 +118,11 @@ public class StatementUtils {
             TableId tableId,
             String columnName,
             Object excludedLowerBound,
+            RowType splitKeyType,
             ChunkKeyCompareMode compareMode)
             throws SQLException {
         final String minQuery;
-        if (compareMode == ChunkKeyCompareMode.BINARY) {
+        if (isBinaryComparison(splitKeyType, compareMode)) {
             minQuery =
                     String.format(
                             "SELECT CAST(MIN(BINARY %s) AS CHAR) FROM %s WHERE BINARY %s > BINARY ?",
@@ -148,11 +153,12 @@ public class StatementUtils {
             String splitColumnName,
             int chunkSize,
             Object includedLowerBound,
+            RowType splitKeyType,
             ChunkKeyCompareMode compareMode)
             throws SQLException {
         String quotedColumn = quote(splitColumnName);
         String query;
-        if (compareMode == ChunkKeyCompareMode.BINARY) {
+        if (isBinaryComparison(splitKeyType, compareMode)) {
             query =
                     String.format(
                             "SELECT CAST(MAX(BINARY %s) AS CHAR) FROM ("
@@ -209,34 +215,33 @@ public class StatementUtils {
             int limitSize,
             boolean isScanningData,
             ChunkKeyCompareMode compareMode) {
-        final boolean isBinaryMode = compareMode == ChunkKeyCompareMode.BINARY;
         final String condition;
 
         if (isFirstSplit && isLastSplit) {
             condition = null;
         } else if (isFirstSplit) {
             final StringBuilder sql = new StringBuilder();
-            addPrimaryKeyColumnsToCondition(pkRowType, sql, " <= ?", isBinaryMode);
+            addPrimaryKeyColumnsToCondition(pkRowType, sql, " <= ?", compareMode);
             if (isScanningData) {
                 sql.append(" AND NOT (");
-                addPrimaryKeyColumnsToCondition(pkRowType, sql, " = ?", isBinaryMode);
+                addPrimaryKeyColumnsToCondition(pkRowType, sql, " = ?", compareMode);
                 sql.append(")");
             }
             condition = sql.toString();
         } else if (isLastSplit) {
             final StringBuilder sql = new StringBuilder();
-            addPrimaryKeyColumnsToCondition(pkRowType, sql, " >= ?", isBinaryMode);
+            addPrimaryKeyColumnsToCondition(pkRowType, sql, " >= ?", compareMode);
             condition = sql.toString();
         } else {
             final StringBuilder sql = new StringBuilder();
-            addPrimaryKeyColumnsToCondition(pkRowType, sql, " >= ?", isBinaryMode);
+            addPrimaryKeyColumnsToCondition(pkRowType, sql, " >= ?", compareMode);
             if (isScanningData) {
                 sql.append(" AND NOT (");
-                addPrimaryKeyColumnsToCondition(pkRowType, sql, " = ?", isBinaryMode);
+                addPrimaryKeyColumnsToCondition(pkRowType, sql, " = ?", compareMode);
                 sql.append(")");
             }
             sql.append(" AND ");
-            addPrimaryKeyColumnsToCondition(pkRowType, sql, " <= ?", isBinaryMode);
+            addPrimaryKeyColumnsToCondition(pkRowType, sql, " <= ?", compareMode);
             condition = sql.toString();
         }
 
@@ -296,6 +301,82 @@ public class StatementUtils {
         return "`" + dbOrTableName.replace("`", "``") + "`";
     }
 
+    /**
+     * Validates that the chunk key column can be compared with the requested string comparison
+     * mode. Non-character chunk keys are not affected by the string comparison mode.
+     */
+    public static void validateChunkKeyCompareMode(
+            JdbcConnection jdbc,
+            TableId tableId,
+            String columnName,
+            RowType splitKeyType,
+            ChunkKeyCompareMode compareMode)
+            throws SQLException {
+        if (!isCharacterKey(splitKeyType)
+                || compareMode == null
+                || compareMode == ChunkKeyCompareMode.DEFAULT) {
+            return;
+        }
+        String[] metadata =
+                jdbc.prepareQueryAndMap(
+                        "SELECT CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS"
+                                + " WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+                        ps -> {
+                            ps.setString(1, tableId.catalog());
+                            ps.setString(2, tableId.table());
+                            ps.setString(3, columnName);
+                        },
+                        rs -> {
+                            if (!rs.next()) {
+                                return null;
+                            }
+                            return new String[] {rs.getString(1), rs.getString(2)};
+                        });
+        if (metadata == null) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Cannot determine character set and collation for chunk key column %s.%s.%s.",
+                            tableId.catalog(), tableId.table(), columnName));
+        }
+        String characterSet = metadata[0];
+        String collation = metadata[1];
+        if (compareMode == ChunkKeyCompareMode.CASE_INSENSITIVE
+                && !"utf8mb4_general_ci".equalsIgnoreCase(collation)) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "ChunkKeyCompareMode.CASE_INSENSITIVE only supports utf8mb4_general_ci for string chunk key columns, but %s.%s.%s uses collation %s.",
+                            tableId.catalog(), tableId.table(), columnName, collation));
+        }
+        if (compareMode == ChunkKeyCompareMode.BINARY
+                && !isUtf8CompatibleCharacterSet(characterSet)) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "ChunkKeyCompareMode.BINARY compares string chunk keys by UTF-8 bytes and only supports utf8mb4, utf8mb3, utf8 and ascii character sets, but %s.%s.%s uses character set %s.",
+                            tableId.catalog(), tableId.table(), columnName, characterSet));
+        }
+    }
+
+    private static boolean isBinaryComparison(
+            RowType splitKeyType, ChunkKeyCompareMode compareMode) {
+        return compareMode == ChunkKeyCompareMode.BINARY && isCharacterKey(splitKeyType);
+    }
+
+    private static boolean isCharacterKey(RowType splitKeyType) {
+        return splitKeyType.getFieldCount() == 1 && isCharacterType(splitKeyType.getTypeAt(0));
+    }
+
+    private static boolean isCharacterType(LogicalType logicalType) {
+        LogicalTypeRoot typeRoot = logicalType.getTypeRoot();
+        return typeRoot == LogicalTypeRoot.CHAR || typeRoot == LogicalTypeRoot.VARCHAR;
+    }
+
+    private static boolean isUtf8CompatibleCharacterSet(String characterSet) {
+        return "utf8mb4".equalsIgnoreCase(characterSet)
+                || "utf8mb3".equalsIgnoreCase(characterSet)
+                || "utf8".equalsIgnoreCase(characterSet)
+                || "ascii".equalsIgnoreCase(characterSet);
+    }
+
     public static String quote(TableId tableId) {
         return tableId.toQuotedString('`');
     }
@@ -309,19 +390,24 @@ public class StatementUtils {
     }
 
     private static void addPrimaryKeyColumnsToCondition(
-            RowType pkRowType, StringBuilder sql, String predicate, boolean isBinaryMode) {
-        for (Iterator<String> fieldNamesIt = pkRowType.getFieldNames().iterator();
-                fieldNamesIt.hasNext(); ) {
+            RowType pkRowType,
+            StringBuilder sql,
+            String predicate,
+            ChunkKeyCompareMode compareMode) {
+        for (int i = 0; i < pkRowType.getFieldCount(); i++) {
+            boolean isBinaryMode =
+                    compareMode == ChunkKeyCompareMode.BINARY
+                            && isCharacterType(pkRowType.getTypeAt(i));
             if (isBinaryMode) {
                 sql.append("BINARY ");
             }
-            sql.append(quote(fieldNamesIt.next()));
+            sql.append(quote(pkRowType.getFieldNames().get(i)));
             if (isBinaryMode) {
                 sql.append(predicate.replace("?", "BINARY ?"));
             } else {
                 sql.append(predicate);
             }
-            if (fieldNamesIt.hasNext()) {
+            if (i + 1 < pkRowType.getFieldCount()) {
                 sql.append(" AND ");
             }
         }

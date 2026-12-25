@@ -18,6 +18,7 @@
 package org.apache.flink.cdc.connectors.mysql.source.utils;
 
 import org.apache.flink.cdc.connectors.mysql.source.config.ChunkKeyCompareMode;
+import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.connectors.mysql.source.split.FinishedSnapshotSplitInfo;
 import org.apache.flink.table.types.logical.RowType;
 
@@ -230,6 +231,20 @@ public class SplitKeyUtils {
         }
 
         return null;
+    }
+
+    /**
+     * Returns whether the given binlog position is after the high watermark of the split that
+     * contains the given chunk key.
+     */
+    public static boolean isAfterSplitHighWatermark(
+            List<FinishedSnapshotSplitInfo> sortedSplits,
+            Object[] chunkKey,
+            ChunkKeyCompareMode compareMode,
+            BinlogOffset position) {
+        FinishedSnapshotSplitInfo matchedSplit =
+                findSplitByKeyBinary(sortedSplits, chunkKey, compareMode);
+        return matchedSplit != null && position.isAfter(matchedSplit.getHighWatermark());
     }
 
     /** Describes the relative position of a key to a split range. */

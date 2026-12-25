@@ -23,15 +23,18 @@ public enum ChunkKeyCompareMode {
     DEFAULT("default"),
 
     /**
-     * Use case-insensitive comparison in Java ({@link String#compareToIgnoreCase}) to align with
-     * MySQL's case-insensitive collations (e.g., utf8mb4_general_ci). No SQL changes are needed.
+     * Emulate MySQL's utf8mb4_general_ci comparison (accent-insensitive, case-insensitive and PAD
+     * SPACE). Only utf8mb4_general_ci and characters in U+0000 to U+00FF are supported; other
+     * collations or characters fail with an {@link IllegalArgumentException}. No SQL changes are
+     * needed.
      */
     CASE_INSENSITIVE("case-insensitive"),
 
     /**
-     * Force binary (byte-level) comparison in both MySQL SQL queries and Java ({@link
-     * String#compareTo}). This makes the comparison semantics consistent regardless of the table's
-     * collation, but may impact index usage during chunk splitting.
+     * Use binary comparison for character chunk keys only. MySQL SQL predicates add {@code BINARY}
+     * and Java compares UTF-8 bytes. Only utf8mb4, utf8mb3, utf8 and ascii character sets are
+     * supported; other character sets fail with an {@link IllegalArgumentException}. Numeric chunk
+     * keys are unaffected. This may impact index usage during chunk splitting.
      */
     BINARY("binary");
 

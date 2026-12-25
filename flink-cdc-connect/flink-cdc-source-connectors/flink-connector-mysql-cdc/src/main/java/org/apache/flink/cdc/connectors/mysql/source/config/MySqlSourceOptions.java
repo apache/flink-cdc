@@ -274,11 +274,11 @@ public class MySqlSourceOptions {
                     .defaultValue("default")
                     .withDescription(
                             "The compare mode for string chunk key during incremental snapshot. Supported values are: "
-                                    + "'default' (uses Java String.compareTo), "
-                                    + "'case-insensitive' (uses Java String.compareToIgnoreCase to align with MySQL case-insensitive collations), "
-                                    + "'binary' (forces binary comparison in both MySQL SQL and Java). "
-                                    + "The 'case-insensitive' mode is recommended for tables using utf8mb4_general_ci or similar case-insensitive collations. "
-                                    + "The 'binary' mode ensures consistent byte-level ordering but may impact query performance during chunk splitting.");
+                                    + "'default' (uses Java String.compareTo for backward compatibility), "
+                                    + "'case-insensitive' (emulates MySQL utf8mb4_general_ci including PAD SPACE; only utf8mb4_general_ci and characters in U+0000 to U+00FF are supported), "
+                                    + "'binary' (uses BINARY in SQL and UTF-8 byte ordering in Java for character chunk keys; numeric chunk keys are unaffected; only utf8mb4, utf8mb3, utf8 and ascii character sets are supported). "
+                                    + "Unsupported collations, character sets or characters fail with IllegalArgumentException. "
+                                    + "The 'binary' mode may impact query performance during chunk splitting.");
 
     @Experimental
     public static final ConfigOption<Boolean> SCAN_INCREMENTAL_CLOSE_IDLE_READER_ENABLED =

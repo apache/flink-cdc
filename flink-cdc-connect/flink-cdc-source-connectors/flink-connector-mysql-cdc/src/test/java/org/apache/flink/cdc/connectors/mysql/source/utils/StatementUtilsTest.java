@@ -17,6 +17,13 @@
 
 package org.apache.flink.cdc.connectors.mysql.source.utils;
 
+import org.apache.flink.cdc.connectors.mysql.source.config.ChunkKeyCompareMode;
+import org.apache.flink.table.types.logical.IntType;
+import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.VarCharType;
+
+import io.debezium.relational.TableId;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
@@ -92,6 +99,60 @@ class StatementUtilsTest {
         StatementUtils.setSafeObject(psProxy, 4, null);
         assertThat(invocationDetails.get("methodName")).isEqualTo("setObject");
         assertThat(invocationDetails.get("value")).isNull();
+    }
+
+    @Test
+    void testBuildSplitScanQueryAppliesBinaryOnlyToStringChunkKey() {
+        TableId tableId = new TableId("db", null, "tbl");
+        RowType intKey = rowType(new IntType());
+        RowType stringKey = rowType(new VarCharType(32));
+        String intSql =
+                StatementUtils.buildSplitScanQuery(
+                        tableId, intKey, false, false, ChunkKeyCompareMode.BINARY);
+        String stringSql =
+                StatementUtils.buildSplitScanQuery(
+                        tableId, stringKey, false, false, ChunkKeyCompareMode.BINARY);
+        String defaultStringSql =
+                StatementUtils.buildSplitScanQuery(
+                        tableId, stringKey, false, false, ChunkKeyCompareMode.DEFAULT);
+
+        assertThat(intSql)
+                .doesNotContain("BINARY")
+                .contains("`id` >= ? AND NOT (`id` = ?) AND `id` <= ?");
+        assertThat(stringSql)
+                .contains(
+                        "BINARY `id` >= BINARY ?",
+                        "AND NOT (BINARY `id` = BINARY ?)",
+                        "BINARY `id` <= BINARY ?");
+        assertThat(defaultStringSql).doesNotContain("BINARY");
+        assertThat(
+                        StatementUtils.buildSplitScanQuery(
+                                tableId,
+                                stringKey,
+                                false,
+                                false,
+                                ChunkKeyCompareMode.CASE_INSENSITIVE))
+                .isEqualTo(defaultStringSql);
+    }
+
+    @Test
+    void testBuildSplitScanQueryAppliesBinaryPerCharacterField() {
+        TableId tableId = new TableId("db", null, "tbl");
+        RowType mixedKey =
+                RowType.of(
+                        new LogicalType[] {new IntType(), new VarCharType(32)},
+                        new String[] {"id", "name"});
+
+        String sql =
+                StatementUtils.buildSplitScanQuery(
+                        tableId, mixedKey, false, false, ChunkKeyCompareMode.BINARY);
+
+        assertThat(sql).contains("`id` >= ? AND BINARY `name` >= BINARY ?");
+        assertThat(sql).doesNotContain("BINARY `id`");
+    }
+
+    private static RowType rowType(LogicalType type) {
+        return RowType.of(new LogicalType[] {type}, new String[] {"id"});
     }
 
     private PreparedStatement createPreparedStatementProxy(Map<String, Object> invocationDetails) {

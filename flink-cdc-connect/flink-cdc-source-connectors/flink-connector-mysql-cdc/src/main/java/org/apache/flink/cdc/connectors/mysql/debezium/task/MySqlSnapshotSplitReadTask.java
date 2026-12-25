@@ -237,10 +237,16 @@ public class MySqlSnapshotSplitReadTask
             MySqlSnapshotContext snapshotContext,
             EventDispatcher.SnapshotReceiver<MySqlPartition> snapshotReceiver,
             Table table)
-            throws InterruptedException {
+            throws InterruptedException, SQLException {
 
         long exportStart = clock.currentTimeInMillis();
         LOG.info("Exporting data from split '{}' of table {}", snapshotSplit.splitId(), table.id());
+        StatementUtils.validateChunkKeyCompareMode(
+                jdbcConnection,
+                snapshotSplit.getTableId(),
+                snapshotSplit.getSplitKeyType().getFieldNames().get(0),
+                snapshotSplit.getSplitKeyType(),
+                sourceConfig.getChunkKeyCompareMode());
 
         final String selectSql =
                 StatementUtils.buildSplitScanQuery(
