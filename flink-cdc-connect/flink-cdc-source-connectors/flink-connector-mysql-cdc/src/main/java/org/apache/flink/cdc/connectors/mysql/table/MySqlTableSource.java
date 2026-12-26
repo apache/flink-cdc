@@ -20,6 +20,7 @@ package org.apache.flink.cdc.connectors.mysql.table;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.cdc.connectors.mysql.source.MySqlSource;
+import org.apache.flink.cdc.connectors.mysql.source.config.ChunkKeyCompareMode;
 import org.apache.flink.cdc.debezium.DebeziumDeserializationSchema;
 import org.apache.flink.cdc.debezium.DebeziumSourceFunction;
 import org.apache.flink.cdc.debezium.table.MetadataConverter;
@@ -102,6 +103,7 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
     final boolean parseOnlineSchemaChanges;
     private final boolean useLegacyJsonFormat;
     private final boolean assignUnboundedChunkFirst;
+    private final ChunkKeyCompareMode chunkKeyCompareMode;
 
     private final boolean appendOnly;
 
@@ -149,7 +151,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
             boolean useLegacyJsonFormat,
             boolean assignUnboundedChunkFirst,
             boolean appendOnly,
-            double scanRateLimitRecordsPerSecond) {
+            double scanRateLimitRecordsPerSecond,
+            ChunkKeyCompareMode chunkKeyCompareMode) {
         this.physicalSchema = physicalSchema;
         this.port = port;
         this.hostname = checkNotNull(hostname);
@@ -183,6 +186,7 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
         this.skipSnapshotBackFill = skipSnapshotBackFill;
         this.useLegacyJsonFormat = useLegacyJsonFormat;
         this.assignUnboundedChunkFirst = assignUnboundedChunkFirst;
+        this.chunkKeyCompareMode = chunkKeyCompareMode;
         this.appendOnly = appendOnly;
         this.scanRateLimitRecordsPerSecond = scanRateLimitRecordsPerSecond;
     }
@@ -250,6 +254,7 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                             .useLegacyJsonFormat(useLegacyJsonFormat)
                             .assignUnboundedChunkFirst(assignUnboundedChunkFirst)
                             .scanRateLimitRecordsPerSecond(scanRateLimitRecordsPerSecond)
+                            .chunkKeyCompareMode(chunkKeyCompareMode)
                             .build();
             return SourceProvider.of(parallelSource);
         } else {
@@ -341,7 +346,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                         useLegacyJsonFormat,
                         assignUnboundedChunkFirst,
                         appendOnly,
-                        scanRateLimitRecordsPerSecond);
+                        scanRateLimitRecordsPerSecond,
+                        chunkKeyCompareMode);
         source.metadataKeys = metadataKeys;
         source.producedDataType = producedDataType;
         return source;
@@ -389,7 +395,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                 && useLegacyJsonFormat == that.useLegacyJsonFormat
                 && assignUnboundedChunkFirst == that.assignUnboundedChunkFirst
                 && Objects.equals(appendOnly, that.appendOnly)
-                && scanRateLimitRecordsPerSecond == that.scanRateLimitRecordsPerSecond;
+                && scanRateLimitRecordsPerSecond == that.scanRateLimitRecordsPerSecond
+                && Objects.equals(chunkKeyCompareMode, that.chunkKeyCompareMode);
     }
 
     @Override
@@ -428,7 +435,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                 useLegacyJsonFormat,
                 assignUnboundedChunkFirst,
                 appendOnly,
-                scanRateLimitRecordsPerSecond);
+                scanRateLimitRecordsPerSecond,
+                chunkKeyCompareMode);
     }
 
     @Override

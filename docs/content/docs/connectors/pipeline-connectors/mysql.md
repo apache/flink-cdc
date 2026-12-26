@@ -370,6 +370,18 @@ pipeline:
       </td>
     </tr>
     <tr>
+      <td>scan.incremental.snapshot.string-key.compare-mode</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">default</td>
+      <td>String</td>
+      <td>
+        The compare mode for string type chunk key during incremental snapshot phase. Available values are:
+        <li><code>default</code>: Use Java's default string comparison (case-sensitive, Unicode code point order). This may be inconsistent with MySQL's case-insensitive collations like <code>utf8mb4_general_ci</code>.</li>
+        <li><code>case-insensitive</code>: Emulate MySQL's <code>utf8mb4_general_ci</code> comparison (accent-insensitive, case-insensitive, PAD SPACE). Only <code>utf8mb4_general_ci</code> collation and characters in U+0000 to U+00FF are supported; unsupported collations or characters throw an <code>IllegalArgumentException</code> instead of producing an inconsistent order.</li>
+        <li><code>binary</code>: Use binary comparison for character chunk keys only (numeric chunk keys are unchanged). SQL predicates use <code>BINARY</code> and Java compares UTF-8 bytes, so only <code>utf8mb4</code>, <code>utf8mb3</code>, <code>utf8</code>, and <code>ascii</code> character sets are supported; other character sets throw an <code>IllegalArgumentException</code>. This mode may impact index usage during chunk splitting.</li>
+      </td>
+    </tr>
+    <tr>
       <td>metadata.list</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">(none)</td>

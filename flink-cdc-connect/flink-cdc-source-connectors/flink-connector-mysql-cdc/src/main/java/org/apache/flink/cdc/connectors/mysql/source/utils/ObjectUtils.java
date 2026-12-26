@@ -17,8 +17,11 @@
 
 package org.apache.flink.cdc.connectors.mysql.source.utils;
 
+import org.apache.flink.cdc.connectors.mysql.source.config.ChunkKeyCompareMode;
+
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 /** Utilities for operation on {@link Object}. */
@@ -83,14 +86,30 @@ public class ObjectUtils {
      */
     @SuppressWarnings("unchecked")
     public static int compare(Object obj1, Object obj2) {
+        return compare(obj1, obj2, ChunkKeyCompareMode.DEFAULT);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static int compare(Object obj1, Object obj2, ChunkKeyCompareMode compareMode) {
         if (obj1 instanceof byte[] && obj2 instanceof byte[]) {
             return Arrays.compareUnsigned((byte[]) obj1, (byte[]) obj2);
         }
+        if (obj1 instanceof String && obj2 instanceof String) {
+            if (compareMode == ChunkKeyCompareMode.CASE_INSENSITIVE) {
+                return MySqlGeneralCiCollation.compare((String) obj1, (String) obj2);
+            }
+            if (compareMode == ChunkKeyCompareMode.BINARY) {
+                return Arrays.compareUnsigned(
+                        ((String) obj1).getBytes(StandardCharsets.UTF_8),
+                        ((String) obj2).getBytes(StandardCharsets.UTF_8));
+            }
+            return ((String) obj1).compareTo((String) obj2);
+        }
         if (obj1 instanceof Comparable && obj1.getClass().equals(obj2.getClass())) {
             return ((Comparable) obj1).compareTo(obj2);
-        } else {
-            return obj1.toString().compareTo(obj2.toString());
         }
+        // The string comparison modes must not affect numeric or other non-string chunk keys.
+        return obj1.toString().compareTo(obj2.toString());
     }
 
     /**

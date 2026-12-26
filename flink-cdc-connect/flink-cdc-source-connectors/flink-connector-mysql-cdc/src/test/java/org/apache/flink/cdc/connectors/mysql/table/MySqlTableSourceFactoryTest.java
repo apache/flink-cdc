@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.mysql.table;
 
+import org.apache.flink.cdc.connectors.mysql.source.config.ChunkKeyCompareMode;
 import org.apache.flink.cdc.debezium.utils.ResolvedSchemaUtils;
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.Configuration;
@@ -132,7 +133,8 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
-                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue());
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
+                        ChunkKeyCompareMode.DEFAULT);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
 
@@ -184,7 +186,8 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
-                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue());
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
+                        ChunkKeyCompareMode.DEFAULT);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
 
@@ -232,7 +235,8 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
-                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue());
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
+                        ChunkKeyCompareMode.DEFAULT);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
 
@@ -278,7 +282,8 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
-                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue());
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
+                        ChunkKeyCompareMode.DEFAULT);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
 
@@ -341,7 +346,8 @@ class MySqlTableSourceFactoryTest {
                         true,
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
-                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue());
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
+                        ChunkKeyCompareMode.DEFAULT);
         Assertions.assertThat(actualSource)
                 .isEqualTo(expectedSource)
                 .isInstanceOf(MySqlTableSource.class);
@@ -402,7 +408,8 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
-                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue());
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
+                        ChunkKeyCompareMode.DEFAULT);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
 
@@ -446,7 +453,8 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
-                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue());
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
+                        ChunkKeyCompareMode.DEFAULT);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
 
@@ -491,7 +499,8 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
-                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue());
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
+                        ChunkKeyCompareMode.DEFAULT);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
 
@@ -537,7 +546,8 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
-                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue());
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
+                        ChunkKeyCompareMode.DEFAULT);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
 
@@ -581,7 +591,8 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
-                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue());
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
+                        ChunkKeyCompareMode.DEFAULT);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
 
@@ -630,7 +641,8 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
-                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue());
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
+                        ChunkKeyCompareMode.DEFAULT);
         expectedSource.producedDataType = SCHEMA_WITH_METADATA.toSourceRowDataType();
         expectedSource.metadataKeys = Arrays.asList("op_ts", "database_name");
 
@@ -847,7 +859,8 @@ class MySqlTableSourceFactoryTest {
                         true,
                         true,
                         false,
-                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue());
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
+                        ChunkKeyCompareMode.DEFAULT);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
 
