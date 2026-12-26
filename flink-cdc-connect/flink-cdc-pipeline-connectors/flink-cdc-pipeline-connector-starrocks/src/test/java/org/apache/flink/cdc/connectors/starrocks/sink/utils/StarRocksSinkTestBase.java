@@ -19,7 +19,8 @@ package org.apache.flink.cdc.connectors.starrocks.sink.utils;
 
 import org.apache.flink.cdc.common.configuration.Configuration;
 import org.apache.flink.cdc.common.event.TableId;
-import org.apache.flink.cdc.common.factories.Factory;
+import org.apache.flink.cdc.common.factories.FactoryHelper;
+import org.apache.flink.cdc.common.pipeline.PipelineOptions;
 import org.apache.flink.cdc.common.sink.DataSink;
 import org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSink;
 import org.apache.flink.cdc.connectors.starrocks.sink.StarRocksDataSinkFactory;
@@ -45,7 +46,6 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -112,33 +112,20 @@ public class StarRocksSinkTestBase extends TestLogger {
         LOG.info("Containers are stopped.");
     }
 
-    static class MockContext implements Factory.Context {
-
-        Configuration factoryConfiguration;
-
-        public MockContext(Configuration factoryConfiguration) {
-            this.factoryConfiguration = factoryConfiguration;
-        }
-
-        @Override
-        public Configuration getFactoryConfiguration() {
-            return factoryConfiguration;
-        }
-
-        @Override
-        public Configuration getPipelineConfiguration() {
-            return Configuration.fromMap(Collections.singletonMap("local-time-zone", "UTC"));
-        }
-
-        @Override
-        public ClassLoader getClassLoader() {
-            return null;
-        }
+    public static DataSink createStarRocksDataSink(Configuration factoryConfiguration) {
+        return createStarRocksDataSink(factoryConfiguration, "UTC");
     }
 
-    public static DataSink createStarRocksDataSink(Configuration factoryConfiguration) {
-        StarRocksDataSinkFactory factory = new StarRocksDataSinkFactory();
-        return factory.createDataSink(new MockContext(factoryConfiguration));
+    protected static DataSink createStarRocksDataSink(
+            Configuration factoryConfiguration, String localTimeZone) {
+        Configuration pipelineConfiguration =
+                new Configuration().set(PipelineOptions.PIPELINE_LOCAL_TIME_ZONE, localTimeZone);
+        return new StarRocksDataSinkFactory()
+                .createDataSink(
+                        new FactoryHelper.DefaultContext(
+                                factoryConfiguration,
+                                pipelineConfiguration,
+                                Thread.currentThread().getContextClassLoader()));
     }
 
     public static void executeSql(String sql) {

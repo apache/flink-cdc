@@ -251,6 +251,10 @@ pipeline:
 
 * 只支持主键表，因此源表必须有主键
 
+* 在 Transform 规则中配置 `primary-keys` 时，请避免使用值可能随更新而变化的 `TIMESTAMP` 或 `TIMESTAMP_LTZ` 列。
+  例如，源表主键为 `id`，目标表主键为 `(id, updated_at)` 时，即使只有 `updated_at` 的小数秒发生变化，也可能改变目标表主键。
+  如果上游针对这次变更只发送一条 `UPDATE` 事件，连接器会按新主键写入数据，旧行仍会保留。后续按新主键执行 `DELETE` 也无法删除旧行。
+
 * 暂不支持 exactly-once，连接器 通过 at-least-once 和主键表实现幂等写
 
 * 多表事务 Stream Load（`sink.transaction.multi-table.enabled`）仅支持 StarRocks 服务端版本 >= 4.0.17（4.0.x 系列）、>= 4.1.7（4.1.x 系列）或 >= 4.2.0。更低版本可能把失败的多表事务提交报告为成功，从而造成数据静默丢失，因此在这类服务端或集群不可达时启用该选项会导致任务提交直接失败。多表事务始终使用 transaction stream load，因此与 `sink.at-least-once.use-transaction-stream-load: false` 同时启用时，任务提交也会直接失败。启用后：
@@ -274,7 +278,19 @@ pipeline:
 * 对于数据同步，pipeline 连接器使用 [StarRocks Sink 连接器](https://github.com/StarRocks/starrocks-connector-for-apache-flink)
   将数据写入 StarRocks，具体可以参考 [Sink 文档](https://github.com/StarRocks/starrocks-connector-for-apache-flink/blob/main/docs/content/connector-sink.md)。
 
+### 主键包含时间戳时的升级注意事项
+
+如果主键中包含 `TIMESTAMP` 或 `TIMESTAMP_LTZ` 列，请在升级前检查源数据是否包含小数秒。
+旧版连接器只写入整秒。例如，源表主键中的 `2024-01-01 12:00:00.123456` 在目标表中可能存为 `2024-01-01 12:00:00`。
+
+升级连接器不会改写已有主键。如果目标表保留小数秒，升级后按完整时间戳删除数据时可能无法匹配旧行，执行 upsert 时也可能额外插入一行。
+恢复增量写入前，请对照源表核对并修正受影响的主键。必要时，可将源表的最新全量快照同步到新表。
+
 ## 数据类型映射
+
+连接器按 `TIMESTAMP` 和 `TIMESTAMP_LTZ` 声明的精度写入小数秒，实际存储精度取决于目标表。
+例如，StarRocks 3.5.10 的 `DATETIME` 列最多保留 6 位小数（微秒），会将 `.123456789` 截断为 `.123456`。
+
 <div class="wy-table-responsive">
 <table class="colwidths-auto docutils">
     <thead>
@@ -338,12 +354,12 @@ pipeline:
     <tr>
       <td>TIMESTAMP</td>
       <td>DATETIME</td>
-      <td></td>
+      <td>保留原始日期和本地时间，不进行时区转换。</td>
     </tr>
     <tr>
       <td>TIMESTAMP_LTZ</td>
       <td>DATETIME</td>
-      <td></td>
+      <td>按 Pipeline 配置项 <code>local-time-zone</code> 指定的时区将时间点转换为本地时间。</td>
     </tr>
     <tr>
       <td>CHAR(n)，且 n * unicode-char.max-bytes <= 255，并且不是主键列</td>

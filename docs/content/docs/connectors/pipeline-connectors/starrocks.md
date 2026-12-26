@@ -259,6 +259,11 @@ pipeline:
 
 * Only support StarRocks primary key table, so the source table must have primary keys.
 
+* When setting `primary-keys` in a transform rule, avoid `TIMESTAMP` or `TIMESTAMP_LTZ` columns that can change on update.
+  For example, if the source key is `id` and the target key is `(id, updated_at)`, even a change to the fractional
+  seconds of `updated_at` can change the target key. If the source sends a single `UPDATE` event for this change,
+  the sink writes the new row without deleting the old one. A later `DELETE` using the new key leaves the old row in StarRocks.
+
 * Not support exactly-once. The connector uses at-least-once + primary key table for idempotent writing.
 
 * Multi-table transaction stream load (`sink.transaction.multi-table.enabled`) is only supported on StarRocks server version >= 4.0.17 for 4.0.x, >= 4.1.7 for 4.1.x or >= 4.2.0. Earlier versions may report a failed multi-table commit as successful and lose data silently, so enabling it on such a server or on an unreachable cluster fails the pipeline submission. It always uses transaction stream load, so enabling it together with `sink.at-least-once.use-transaction-stream-load: false` also fails the pipeline submission. When enabled:
@@ -283,7 +288,23 @@ pipeline:
   to write data to StarRocks. You can see [sink documentation](https://github.com/StarRocks/starrocks-connector-for-apache-flink/blob/main/docs/content/connector-sink.md)
   for how it works. 
 
+### Upgrading tables with timestamps in the primary key
+
+If a `TIMESTAMP` or `TIMESTAMP_LTZ` column is part of the primary key, check whether the source values
+contain fractional seconds. Earlier versions of the connector wrote only whole seconds. For example,
+a source key of `2024-01-01 12:00:00.123456` may have been stored as `2024-01-01 12:00:00`.
+
+Upgrading the connector does not rewrite existing keys. If the target preserves fractional seconds,
+a delete using the full timestamp may miss the old row, and an upsert may insert a second row.
+Before resuming incremental writes, compare the affected keys with the source and reconcile any differences.
+If necessary, load a fresh snapshot from the source into a new table.
+
 ## Data Type Mapping
+
+The connector writes fractional seconds at the declared precision of `TIMESTAMP` and `TIMESTAMP_LTZ`.
+The stored precision depends on the target. In StarRocks 3.5.10, `DATETIME` truncates fractional seconds
+to microsecond precision. For example, `.123456789` becomes `.123456`.
+
 <div class="wy-table-responsive">
 <table class="colwidths-auto docutils">
     <thead>
@@ -347,12 +368,12 @@ pipeline:
     <tr>
       <td>TIMESTAMP</td>
       <td>DATETIME</td>
-      <td></td>
+      <td>Preserves the local date and time without time zone conversion.</td>
     </tr>
     <tr>
       <td>TIMESTAMP_LTZ</td>
       <td>DATETIME</td>
-      <td></td>
+      <td>Converts the instant to the time zone set by the pipeline option <code>local-time-zone</code>.</td>
     </tr>
     <tr>
       <td>CHAR(n) where n * unicode-char.max-bytes <= 255 and not primary key</td>
