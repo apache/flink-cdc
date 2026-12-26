@@ -23,6 +23,7 @@ import org.apache.flink.cdc.common.event.CreateTableEvent;
 import org.apache.flink.cdc.common.event.DropColumnEvent;
 import org.apache.flink.cdc.common.event.RenameColumnEvent;
 import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.pipeline.SchemaChangeBehavior;
 import org.apache.flink.cdc.common.schema.Column;
 import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.common.types.DataTypes;
@@ -30,9 +31,18 @@ import org.apache.flink.cdc.common.types.DataTypes;
 import org.apache.flink.shaded.guava31.com.google.common.collect.ImmutableMap;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.AbstractList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -281,6 +291,127 @@ class SchemaManagerTest {
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessage("Schema version %s does not exist for table \"%s\"", 0, CUSTOMERS);
         }
+    }
+
+    @Test
+    void testConcurrentSchemaSnapshot() throws Exception {
+        SchemaManager manager = new SchemaManager();
+        CountDownLatch encoding = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        List<Column> columns =
+                new AbstractList<Column>() {
+                    @Override
+                    public Column get(int index) {
+                        if (index == 0) {
+                            encoding.countDown();
+                            try {
+                                assertThat(resume.await(10, TimeUnit.SECONDS)).isTrue();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(e);
+                            }
+                        }
+                        return CUSTOMERS_SCHEMA.getColumns().get(index);
+                    }
+
+                    @Override
+                    public int size() {
+                        return CUSTOMERS_SCHEMA.getColumnCount();
+                    }
+                };
+        Schema first = Schema.newBuilder().setColumns(columns).primaryKey("id").build();
+
+        // Pause inside the first version's encoding, with the version iterator already open.
+        SchemaManager expected = new SchemaManager();
+        for (int version = 0; version < 3; version++) {
+            manager.registerNewEvolvedSchema(CUSTOMERS, version == 0 ? first : CUSTOMERS_SCHEMA);
+            manager.registerNewOriginalSchema(CUSTOMERS, CUSTOMERS_SCHEMA);
+            expected.registerNewEvolvedSchema(CUSTOMERS, CUSTOMERS_SCHEMA);
+            expected.registerNewOriginalSchema(CUSTOMERS, CUSTOMERS_SCHEMA);
+        }
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<byte[]> checkpoint =
+                    executor.submit(() -> SchemaManager.SERIALIZER.serialize(manager));
+            assertThat(encoding.await(10, TimeUnit.SECONDS)).isTrue();
+            executor.submit(
+                            () -> {
+                                manager.registerNewEvolvedSchema(CUSTOMERS, PRODUCTS_SCHEMA);
+                                manager.registerNewOriginalSchema(CUSTOMERS, PRODUCTS_SCHEMA);
+                                manager.registerNewOriginalSchema(PRODUCTS, PRODUCTS_SCHEMA);
+                                manager.registerNewEvolvedSchema(PRODUCTS, PRODUCTS_SCHEMA);
+                            })
+                    .get(10, TimeUnit.SECONDS);
+            resume.countDown();
+            SchemaManager restored =
+                    SchemaManager.SERIALIZER.deserialize(
+                            SchemaManager.SERIALIZER.getVersion(),
+                            checkpoint.get(10, TimeUnit.SECONDS));
+            // Equality compares both complete maps, including table IDs and version keys.
+            assertThat(restored).isEqualTo(expected);
+            assertThat(manager.getOriginalSchema(PRODUCTS, 0)).isEqualTo(PRODUCTS_SCHEMA);
+            assertThat(manager.getEvolvedSchema(PRODUCTS, 0)).isEqualTo(PRODUCTS_SCHEMA);
+            assertThat(manager.getEvolvedSchema(CUSTOMERS, 3)).isEqualTo(PRODUCTS_SCHEMA);
+            assertThat(manager.getOriginalSchema(CUSTOMERS, 3)).isEqualTo(PRODUCTS_SCHEMA);
+            assertThatThrownBy(() -> manager.getEvolvedSchema(CUSTOMERS, 0))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> manager.getOriginalSchema(CUSTOMERS, 0))
+                    .isInstanceOf(IllegalArgumentException.class);
+        } finally {
+            resume.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void testLegacySchemaSnapshot(int version) throws Exception {
+        // Synthetic single-map fixtures for PRODUCTS(id INT), schema version 0. Both legacy
+        // layouts omit column defaults. Only v1 encodes partition keys, here [id].
+        String fixture =
+                version == 0
+                        ? "AAAAAQAAAAEACFBST0RVQ1RTAAAAAQAAAAAAAAABAAAAAANpZAAAAAkBAAAAAAAAAAAAAA=="
+                        : "AAAAAQAAAAEACFBST0RVQ1RTAAAAAQAAAAAAAAABAAAAAANpZAAAAAkBAAAAAAAAAAABA2lkAAAAAAA=";
+        SchemaManager manager =
+                SchemaManager.SERIALIZER.deserialize(version, Base64.getDecoder().decode(fixture));
+        Schema.Builder builder = Schema.newBuilder().physicalColumn("id", DataTypes.INT());
+        if (version == 1) {
+            builder.partitionKey("id");
+        }
+        Schema initial = builder.build();
+        assertThat(manager.getBehavior()).isEqualTo(SchemaChangeBehavior.EVOLVE);
+        assertThat(manager.getOriginalSchema(PRODUCTS, 0)).isEqualTo(initial);
+        assertThat(manager.getEvolvedSchema(PRODUCTS, 0)).isEqualTo(initial);
+
+        // Restoring a single map must not alias the original and evolved version histories.
+        for (int i = 1; i <= 3; i++) {
+            manager.applyOriginalSchemaChange(addProductColumn("c" + i));
+            assertThat(manager.getLatestEvolvedSchema(PRODUCTS))
+                    .contains(manager.getEvolvedSchema(PRODUCTS, i - 1));
+            manager.applyEvolvedSchemaChange(addProductColumn("e" + i));
+        }
+        assertThatThrownBy(() -> manager.getOriginalSchema(PRODUCTS, 0))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> manager.getEvolvedSchema(PRODUCTS, 0))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(manager.getOriginalSchema(PRODUCTS, 3).getColumnNames())
+                .containsExactly("id", "c1", "c2", "c3");
+        assertThat(manager.getEvolvedSchema(PRODUCTS, 3).getColumnNames())
+                .containsExactly("id", "e1", "e2", "e3");
+        SchemaManager restored =
+                SchemaManager.SERIALIZER.deserialize(
+                        2, SchemaManager.SERIALIZER.serialize(manager));
+        assertThat(restored).isEqualTo(manager);
+        assertThat(restored.getBehavior()).isEqualTo(SchemaChangeBehavior.EVOLVE);
+    }
+
+    private static AddColumnEvent addProductColumn(String name) {
+        return new AddColumnEvent(
+                PRODUCTS,
+                List.of(
+                        new AddColumnEvent.ColumnWithPosition(
+                                Column.physicalColumn(name, DataTypes.INT()))));
     }
 
     @Test
