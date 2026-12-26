@@ -125,7 +125,7 @@ public class SqlServerUtils {
 
     public static Column getSplitColumn(Table table, @Nullable String chunkKeyColumn) {
         List<Column> primaryKeys = table.primaryKeyColumns();
-        if (primaryKeys.isEmpty()) {
+        if (primaryKeys.isEmpty() && chunkKeyColumn == null) {
             throw new ValidationException(
                     String.format(
                             "Incremental snapshot for tables requires primary key,"
@@ -134,18 +134,31 @@ public class SqlServerUtils {
         }
 
         if (chunkKeyColumn != null) {
-            Optional<Column> targetPkColumn =
-                    primaryKeys.stream()
+            List<Column> columns = table.columns();
+            Optional<Column> targetColumn =
+                    columns.stream()
                             .filter(col -> chunkKeyColumn.equals(col.name()))
                             .findFirst();
-            if (targetPkColumn.isPresent()) {
-                return targetPkColumn.get();
+            if (targetColumn.isPresent()) {
+                Column column = targetColumn.get();
+                if (column.isOptional()) {
+                    throw new ValidationException(
+                            String.format(
+                                    "Chunk key column '%s' is nullable in table %s. A nullable"
+                                            + " chunk key column can silently omit rows with NULL"
+                                            + " values from the snapshot, because the split range"
+                                            + " predicates never match NULL. Please configure a"
+                                            + " non-nullable column as the chunk key column.",
+                                    chunkKeyColumn,
+                                    table.id()));
+                }
+                return column;
             }
             throw new ValidationException(
                     String.format(
-                            "Chunk key column '%s' doesn't exist in the primary key [%s] of the table %s.",
+                            "Chunk key column '%s' doesn't exist in the columns [%s] of the table %s.",
                             chunkKeyColumn,
-                            primaryKeys.stream().map(Column::name).collect(Collectors.joining(",")),
+                            columns.stream().map(Column::name).collect(Collectors.joining(",")),
                             table.id()));
         }
 
