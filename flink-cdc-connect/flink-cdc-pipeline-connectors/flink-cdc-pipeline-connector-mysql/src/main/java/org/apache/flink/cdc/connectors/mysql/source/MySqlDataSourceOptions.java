@@ -332,6 +332,19 @@ public class MySqlDataSourceOptions {
                                     "Whether to assign the unbounded chunks first during snapshot reading phase. This might help reduce the risk of the TaskManager experiencing an out-of-memory (OOM) error when taking a snapshot of the largest unbounded chunk.  Defaults to false.");
 
     @Experimental
+    public static final ConfigOption<Boolean> SCAN_EMIT_CREATE_TABLE_EVENTS_IN_BATCH_ENABLED =
+            ConfigOptions.key("scan.emit.create-table-events.in-batch.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to emit CreateTableEvents of all captured tables up front before snapshot data records. "
+                                    + "Applies to startup modes with a snapshot phase: with the default startup.mode=initial, enabling this option makes the emitter fetch schemas of all captured tables once on the first snapshot split and emit them together before the first data record, while the default false keeps the original lazy per-table low-watermark JDBC fetch; with startup.mode=snapshot, all captured tables are emitted up front regardless of this option. "
+                                    + "The regular SchemaOperator buffers consecutive CreateTableEvents (for all connectors and options) and coordinates each contiguous batch (within a 100 ms window or before the next event; a longer source-side run may be split into multiple batches) with one FlushEvent and one list-based SchemaChangeRequest; the RPC timeout is scaled by event count (schema-operator.rpc-timeout * max(1, event count), saturated at Long.MAX_VALUE), and sink metadata is still applied per table. "
+                                    + "Pending CreateTableEvents are flushed by the next non-CreateTableEvent event, a 100 ms processing-time timer, checkpoint pre-barrier, endInput or finish; periodic checkpoints are recommended for idle streams, and prepareSnapshotPreBarrier waits synchronously for the batch. "
+                                    + "No effect on binlog-only startup modes (latest, earliest, timestamp) where schemas stay lazy per table; subsequent DDL and newly added tables during normal running stay lazy; after restore the first snapshot split processed re-fetches and emits all captured tables. "
+                                    + "With parallelism P > 1, each subtask owning a snapshot split fetches and emits all captured tables (up to P batches, P*T schema queries and duplicate CreateTableEvents skipped by the coordinator). Experimental option, defaults to false.");
+
+    @Experimental
     public static final ConfigOption<Boolean> SCAN_INCREMENTAL_SNAPSHOT_BACKFILL_SKIP =
             ConfigOptions.key("scan.incremental.snapshot.backfill.skip")
                     .booleanType()

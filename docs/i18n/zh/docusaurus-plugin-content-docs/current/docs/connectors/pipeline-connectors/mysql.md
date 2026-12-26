@@ -338,6 +338,20 @@ pipeline:
       </td>
     </tr>
     <tr>
+      <td>scan.emit.create-table-events.in-batch.enabled</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">false</td>
+      <td>Boolean</td>
+      <td>
+        是否在处理快照数据记录前一次性发送所有捕获表的 CreateTableEvent。<br>
+        适用于包含快照阶段的启动模式：默认 <code>startup.mode=initial</code> 下，开启本选项后，首次分配快照 split 时 emitter 会查询一次全部捕获表的 Schema，并在首条数据记录前连续发出全部 CreateTableEvent；默认关闭（false）时，<code>initial</code> 保持原有按低水位逐表通过 JDBC 懒发 Schema 的行为。<code>startup.mode=snapshot</code> 无论本选项是否开启，都会查询并提前发出全部捕获表。<br>
+        regular <code>SchemaOperator</code> 会缓冲连续的 CreateTableEvent（对所有 connector 和所有选项生效），并将每个连续批次（100 ms 窗口内或遇到下一个事件前；更长的源端连续事件可能被拆成多批）合并为一次 <code>FlushEvent</code> 和一次列表式 <code>SchemaChangeRequest</code>。RPC 超时按事件数放宽（<code>schema-operator.rpc-timeout * max(1, event count)</code>，在 <code>Long.MAX_VALUE</code> 饱和），sink 的元数据变更仍按表逐个调用 metadata applier。<br>
+        待处理的 CreateTableEvent 会在遇到下一个非 CreateTableEvent 事件、100 ms processing-time 定时器触发、checkpoint pre-barrier、<code>endInput</code> 或 <code>finish</code> 时刷出；空闲流建议启用周期性 checkpoint；<code>prepareSnapshotPreBarrier</code> 会同步等待整批完成。<br>
+        对仅 binlog 的启动模式（<code>latest</code>、<code>earliest</code>、<code>timestamp</code>）不生效，这些模式下表的 Schema 在首次变更时逐表按需发送；后续 DDL 及正常（未恢复）运行中新增表保持按需发送。恢复后处理的第一个快照 split（无论是恢复的还是新增表产生的）会重新全量查询并发出全部捕获表。<br>
+        并行度 P 大于 1 时，每个拥有快照 split 的 subtask 都会查询并发出全部捕获表，最多产生 P 个批次以及 P*T 次 Schema 查询（coordinator 会跳过冗余事件）。这是一项实验特性，默认为 false。
+      </td>
+    </tr>
+    <tr>
       <td>scan.incremental.snapshot.backfill.skip</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">false</td>

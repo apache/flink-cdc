@@ -403,55 +403,15 @@ public class SchemaCoordinator extends SchemaRegistry {
         SchemaChangeRequest request = requestBody.f0;
         CompletableFuture<CoordinationResponse> responseFuture = requestBody.f1;
 
-        SchemaChangeEvent originalEvent = request.getSchemaChangeEvent();
-
-        TableId originalTableId = originalEvent.tableId();
-        Schema currentUpstreamSchema =
-                schemaManager.getLatestOriginalSchema(originalTableId).orElse(null);
-
-        List<SchemaChangeEvent> deducedSchemaChangeEvents = new ArrayList<>();
-
-        // For redundant schema change events (possibly coming from duplicate emitted
-        // CreateTableEvents in snapshot stage), we just skip them.
-        if (!SchemaUtils.isSchemaChangeEventRedundant(currentUpstreamSchema, originalEvent)) {
-            schemaManager.applyOriginalSchemaChange(originalEvent);
-            deducedSchemaChangeEvents.addAll(deduceEvolvedSchemaChanges(originalEvent));
-        } else {
-            LOG.info(
-                    "Schema change event {} is redundant for current schema {}, just skip it.",
-                    originalEvent,
-                    currentUpstreamSchema);
-        }
-
+        List<SchemaChangeEvent> originalEvents = request.getSchemaChangeEvents();
         LOG.info(
-                "All sink subtask have flushed for table {}. Start to apply schema change request: \n\t{}\nthat extracts to:\n\t{}",
-                request.getTableId().toString(),
-                request,
-                deducedSchemaChangeEvents.stream()
-                        .map(SchemaChangeEvent::toString)
-                        .collect(Collectors.joining("\n\t")));
+                "All sink subtask have flushed for tables {}. Start to apply schema change request: \n\t{}",
+                originalEvents.stream()
+                        .map(event -> event.tableId().toString())
+                        .collect(Collectors.joining(", ")),
+                request);
 
-        if (SchemaChangeBehavior.EXCEPTION.equals(behavior)) {
-            if (deducedSchemaChangeEvents.stream()
-                    .anyMatch(evt -> !(evt instanceof CreateTableEvent))) {
-                SchemaChangeEvent unacceptableSchemaChangeEvent =
-                        deducedSchemaChangeEvents.stream()
-                                .filter(evt -> !(evt instanceof CreateTableEvent))
-                                .findAny()
-                                .get();
-                throw new SchemaEvolveException(
-                        unacceptableSchemaChangeEvent,
-                        "Unexpected schema change events occurred in EXCEPTION mode. Job will fail now.");
-            }
-        }
-
-        // Tries to apply it to external system
-        List<SchemaChangeEvent> appliedSchemaChangeEvents = new ArrayList<>();
-        for (SchemaChangeEvent event : deducedSchemaChangeEvents) {
-            if (applyAndUpdateEvolvedSchemaChange(event)) {
-                appliedSchemaChangeEvents.add(event);
-            }
-        }
+        List<SchemaChangeEvent> appliedSchemaChangeEvents = applySchemaChangeEvents(originalEvents);
 
         Map<TableId, Schema> refreshedEvolvedSchemas = new HashMap<>();
 
@@ -459,9 +419,11 @@ public class SchemaCoordinator extends SchemaRegistry {
         // local cache since it might have been altered by another SchemaOperator instance.
         // SchemaChangeEvents doesn't need to be emitted to downstream (since it might be broadcast
         // from other SchemaOperators) though.
-        for (TableId tableId : router.route(originalEvent.tableId())) {
-            refreshedEvolvedSchemas.put(
-                    tableId, schemaManager.getLatestEvolvedSchema(tableId).orElse(null));
+        for (SchemaChangeEvent originalEvent : originalEvents) {
+            for (TableId tableId : router.route(originalEvent.tableId())) {
+                refreshedEvolvedSchemas.put(
+                        tableId, schemaManager.getLatestEvolvedSchema(tableId).orElse(null));
+            }
         }
 
         pendingRequests.remove(sourceSubTaskId);
@@ -475,6 +437,48 @@ public class SchemaCoordinator extends SchemaRegistry {
         // client accidentally.
         responseFuture.complete(
                 wrap(new SchemaChangeResponse(appliedSchemaChangeEvents, refreshedEvolvedSchemas)));
+    }
+
+    private List<SchemaChangeEvent> applySchemaChangeEvents(
+            List<SchemaChangeEvent> originalEvents) {
+        List<SchemaChangeEvent> appliedSchemaChangeEvents = new ArrayList<>();
+        for (SchemaChangeEvent originalEvent : originalEvents) {
+            TableId originalTableId = originalEvent.tableId();
+            Schema currentUpstreamSchema =
+                    schemaManager.getLatestOriginalSchema(originalTableId).orElse(null);
+
+            // Redundant events may come from duplicate emitted CreateTableEvents in snapshot stage.
+            if (SchemaUtils.isSchemaChangeEventRedundant(currentUpstreamSchema, originalEvent)) {
+                LOG.info(
+                        "Schema change event {} is redundant for current schema {}, just skip it.",
+                        originalEvent,
+                        currentUpstreamSchema);
+                continue;
+            }
+            schemaManager.applyOriginalSchemaChange(originalEvent);
+            List<SchemaChangeEvent> deducedSchemaChangeEvents =
+                    deduceEvolvedSchemaChanges(originalEvent);
+            validateExceptionMode(deducedSchemaChangeEvents);
+            for (SchemaChangeEvent deducedEvent : deducedSchemaChangeEvents) {
+                if (applyAndUpdateEvolvedSchemaChange(deducedEvent)) {
+                    appliedSchemaChangeEvents.add(deducedEvent);
+                }
+            }
+        }
+        return appliedSchemaChangeEvents;
+    }
+
+    private void validateExceptionMode(List<SchemaChangeEvent> deducedSchemaChangeEvents) {
+        if (!SchemaChangeBehavior.EXCEPTION.equals(behavior)) {
+            return;
+        }
+        for (SchemaChangeEvent deducedEvent : deducedSchemaChangeEvents) {
+            if (!(deducedEvent instanceof CreateTableEvent)) {
+                throw new SchemaEvolveException(
+                        deducedEvent,
+                        "Unexpected schema change events occurred in EXCEPTION mode. Job will fail now.");
+            }
+        }
     }
 
     private boolean applyAndUpdateEvolvedSchemaChange(SchemaChangeEvent schemaChangeEvent) {

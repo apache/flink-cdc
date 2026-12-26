@@ -358,6 +358,20 @@ pipeline:
       </td>
     </tr>
     <tr>
+      <td>scan.emit.create-table-events.in-batch.enabled</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">false</td>
+      <td>Boolean</td>
+      <td>
+        Whether to emit CreateTableEvents of all captured tables up front before processing snapshot data records.<br>
+        Applies to startup modes with a snapshot phase: with the default <code>startup.mode=initial</code>, enabling this option makes the emitter fetch schemas of all captured tables once when the first snapshot split is assigned and emit them together before the first data record, while the default false keeps the original lazy per-table low-watermark JDBC fetch; with <code>startup.mode=snapshot</code>, all captured tables are emitted up front regardless of this option.<br>
+        The regular <code>SchemaOperator</code> buffers consecutive CreateTableEvents (for all connectors and options) and coordinates each contiguous batch (within a 100 ms window or before the next event; a longer source-side run may be split into multiple batches) with one <code>FlushEvent</code> and one list-based <code>SchemaChangeRequest</code>. The RPC timeout is scaled by event count (<code>schema-operator.rpc-timeout * max(1, event count)</code>, saturated at <code>Long.MAX_VALUE</code>), and sink metadata is still applied once per table.<br>
+        Pending CreateTableEvents are flushed by the next non-CreateTableEvent event, a 100 ms processing-time timer, checkpoint pre-barrier, <code>endInput</code> or <code>finish</code>. Enabling periodic checkpoints is recommended for idle streams; <code>prepareSnapshotPreBarrier</code> waits synchronously for the batch to finish.<br>
+        No effect on binlog-only startup modes (<code>latest</code>, <code>earliest</code>, <code>timestamp</code>), where schemas are emitted lazily per table; subsequent DDL and newly added tables during normal non-restored running stay lazy. After restore, the first snapshot split processed (restored or generated for a newly added table) re-fetches and emits all captured tables.<br>
+        With parallelism P > 1, each subtask owning a snapshot split fetches and emits all captured tables, producing up to P batches and P*T schema queries (redundant CreateTableEvents are skipped by the coordinator). Experimental option, defaults to false.
+      </td>
+    </tr>
+    <tr>
       <td>scan.incremental.snapshot.backfill.skip</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">false</td>
