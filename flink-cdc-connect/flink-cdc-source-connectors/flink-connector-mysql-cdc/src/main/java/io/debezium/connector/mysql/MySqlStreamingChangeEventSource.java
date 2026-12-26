@@ -44,6 +44,7 @@ import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
 import io.debezium.relational.TableId;
 import io.debezium.schema.SchemaChangeEvent;
+import io.debezium.schema.SchemaChangeEvent.SchemaChangeEventType;
 import io.debezium.util.Clock;
 import io.debezium.util.Metronome;
 import io.debezium.util.Strings;
@@ -80,8 +81,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static io.debezium.util.Strings.isNullOrEmpty;
+import static org.apache.flink.cdc.connectors.mysql.source.utils.StatementUtils.quote;
 
 /**
  * Copied from Debezium project(1.9.8.Final) to fix
@@ -101,6 +105,9 @@ import static io.debezium.util.Strings.isNullOrEmpty;
  * processing LinkedList rows in handleChange method. See FLINK-38846.
  *
  * <p>Line 1289-1300 : Unregister listeners to avoid client reuse interference. See FLINK-39315.
+ *
+ * <p>Resolve missing CREATE TABLE ... LIKE templates during binlog processing. Backported from
+ * Debezium DBZ-248 (debezium/debezium#7574) and debezium/dbz#3375.
  */
 public class MySqlStreamingChangeEventSource
         implements StreamingChangeEventSource<MySqlPartition, MySqlOffsetContext> {
@@ -109,6 +116,18 @@ public class MySqlStreamingChangeEventSource
             LoggerFactory.getLogger(MySqlStreamingChangeEventSource.class);
 
     private static final String KEEPALIVE_THREAD_NAME = "blc-keepalive";
+
+    private static final String RESOLVE_CREATE_TABLE_LIKE_SCHEMA =
+            "resolve.create.table.like.schema";
+
+    // DBZ-248: capture the database and table for both the new table and its template.
+    private static final Pattern CREATE_TABLE_LIKE_PATTERN =
+            Pattern.compile(
+                    "(?i)CREATE\\s+TABLE\\s+"
+                            + "(?:IF\\s+NOT\\s+EXISTS\\s+)?"
+                            + "(?:(`[^`]+`|[^.`\\s]+)\\.)?(`[^`]+`|[^.`\\s]+)"
+                            + "\\s+LIKE\\s+"
+                            + "(?:(`[^`]+`|[^.`\\s;]+)\\.)?(`[^`]+`|[^.\\s;]+)");
 
     private final EnumMap<EventType, BlockingConsumer<Event>> eventHandlers =
             new EnumMap<>(EventType.class);
@@ -133,6 +152,7 @@ public class MySqlStreamingChangeEventSource
     private final MySqlConnection connection;
     private final EventDispatcher<MySqlPartition, TableId> eventDispatcher;
     private final ErrorHandler errorHandler;
+    private final boolean resolveLikeTableSchema;
 
     @SingleThreadAccess("binlog client thread")
     private Instant eventTimestamp;
@@ -240,6 +260,7 @@ public class MySqlStreamingChangeEventSource
             }
         }
         Configuration configuration = connectorConfig.getConfig();
+        resolveLikeTableSchema = configuration.getBoolean(RESOLVE_CREATE_TABLE_LIKE_SCHEMA, false);
         client.setKeepAlive(configuration.getBoolean(MySqlConnectorConfig.KEEP_ALIVE));
         final long keepAliveInterval =
                 configuration.getLong(MySqlConnectorConfig.KEEP_ALIVE_INTERVAL_MS);
@@ -674,15 +695,22 @@ public class MySqlStreamingChangeEventSource
             }
         }
 
-        final List<SchemaChangeEvent> schemaChangeEvents =
+        Instant eventTime = clock.currentTimeAsInstant();
+        List<SchemaChangeEvent> schemaChangeEvents =
                 taskContext
                         .getSchema()
                         .parseStreamingDdl(
-                                partition,
-                                sql,
-                                command.getDatabase(),
-                                offsetContext,
-                                clock.currentTimeAsInstant());
+                                partition, sql, command.getDatabase(), offsetContext, eventTime);
+        if (resolveLikeTableSchema && hasNoTableChanges(schemaChangeEvents)) {
+            schemaChangeEvents =
+                    resolveCreateTableLikeAndRetry(
+                            partition,
+                            offsetContext,
+                            sql,
+                            command.getDatabase(),
+                            eventTime,
+                            schemaChangeEvents);
+        }
         try {
             for (SchemaChangeEvent schemaChangeEvent : schemaChangeEvents) {
                 if (taskContext.getSchema().skipSchemaChangeEvent(schemaChangeEvent)) {
@@ -707,6 +735,106 @@ public class MySqlStreamingChangeEventSource
         } catch (InterruptedException e) {
             LOGGER.info("Processing interrupted");
         }
+    }
+
+    static boolean hasNoTableChanges(List<SchemaChangeEvent> events) {
+        // When the reference table of CREATE TABLE ... LIKE is absent from the in-memory Tables
+        // cache, Debezium's DDL parser records no DdlChanges and parseStreamingDdl returns
+        // (see debezium/dbz#3375):
+        // - [] when database.history.store.only.captured.tables.ddl=true
+        // - [DATABASE] when database.history.store.only.captured.tables.ddl=false (default,
+        //   including Flink CDC incremental snapshot splits where only captured tables are loaded)
+        return events.isEmpty()
+                || (events.size() == 1
+                        && events.get(0).getType() == SchemaChangeEventType.DATABASE);
+    }
+
+    private List<SchemaChangeEvent> resolveCreateTableLikeAndRetry(
+            MySqlPartition partition,
+            MySqlOffsetContext offsetContext,
+            String sql,
+            String database,
+            Instant eventTime,
+            List<SchemaChangeEvent> originalEvents) {
+        TableId[] likeTables = extractLikeTables(sql, database);
+        if (likeTables == null) {
+            return originalEvents;
+        }
+        TableId newTableId = likeTables[0];
+        TableId refTableId = likeTables[1];
+        MySqlDatabaseSchema schema = taskContext.getSchema();
+        if (schema.tableFor(refTableId) != null
+                || schema.tableFor(newTableId) != null
+                || !connectorConfig
+                        .getTableFilters()
+                        .dataCollectionFilter()
+                        .isIncluded(newTableId)) {
+            return originalEvents;
+        }
+
+        LOGGER.info(
+                "Detected CREATE TABLE ... LIKE for {} referencing {}, attempting to resolve schema",
+                newTableId,
+                refTableId);
+        String refCreateDdl;
+        try {
+            refCreateDdl = fetchShowCreateTable(refTableId);
+        } catch (SQLException e) {
+            // Let the existing TABLE_MAP handler apply the configured policy if rows arrive.
+            LOGGER.warn("Cannot resolve CREATE TABLE {} LIKE {}", newTableId, refTableId, e);
+            return originalEvents;
+        }
+
+        String syntheticDdl =
+                refCreateDdl.replaceFirst(
+                        String.format(
+                                "(?i)^CREATE\\s+TABLE\\s+`?%s`?",
+                                Pattern.quote(refTableId.table())),
+                        Matcher.quoteReplacement("CREATE TABLE " + quote(newTableId.table())));
+        LOGGER.info(
+                "Resolved schema for {} via SHOW CREATE TABLE on {}, parsing synthetic DDL",
+                newTableId,
+                refTableId);
+        return schema.parseStreamingDdl(
+                partition, syntheticDdl, newTableId.catalog(), offsetContext, eventTime);
+    }
+
+    static TableId[] extractLikeTables(String sql, String currentDatabase) {
+        String stripped = sql.replaceFirst("(?s)^\\s*/\\*.*?\\*/\\s*", "");
+        Matcher matcher = CREATE_TABLE_LIKE_PATTERN.matcher(stripped);
+        if (!matcher.find()) {
+            return null;
+        }
+        TableId newTableId =
+                new TableId(
+                        unquote(matcher.group(1), currentDatabase),
+                        null,
+                        unquote(matcher.group(2), null));
+        TableId refTableId =
+                new TableId(
+                        unquote(matcher.group(3), currentDatabase),
+                        null,
+                        unquote(matcher.group(4), null));
+        return new TableId[] {newTableId, refTableId};
+    }
+
+    private static String unquote(String identifier, String fallback) {
+        return identifier == null ? fallback : identifier.replace("`", "");
+    }
+
+    private String fetchShowCreateTable(TableId tableId) throws SQLException {
+        // A live binlog connection does not prevent the separate JDBC session from timing out.
+        if (!connection.isValid()) {
+            connection.close();
+        }
+        String ddl =
+                connection.queryAndMap(
+                        "SHOW CREATE TABLE " + quote(tableId),
+                        rs -> rs.next() ? rs.getString(2) : null);
+        if (ddl == null) {
+            throw new SQLException("No SHOW CREATE TABLE result for " + tableId);
+        }
+        return ddl;
     }
 
     private void handleTransactionCompletion(
