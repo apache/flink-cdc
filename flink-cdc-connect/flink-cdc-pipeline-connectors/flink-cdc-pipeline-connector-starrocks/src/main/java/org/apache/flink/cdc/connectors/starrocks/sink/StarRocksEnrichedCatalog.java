@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.starrocks.sink;
 
+import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.util.Preconditions;
 import org.apache.flink.util.StringUtils;
 
@@ -32,6 +33,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.Optional;
+
+import static org.apache.flink.cdc.connectors.starrocks.sink.utils.StarRocksEscapingUtils.escape;
 
 /** An enriched {@code StarRocksCatalog} with more schema evolution abilities. */
 public class StarRocksEnrichedCatalog extends StarRocksCatalog {
@@ -125,7 +128,7 @@ public class StarRocksEnrichedCatalog extends StarRocksCatalog {
                                 .setOrdinalPosition(column.getOrdinalPosition())
                                 .setDataType(column.getDataType())
                                 .setNullable(column.isNullable())
-                                .setDefaultValue(existingDefault.get())
+                                .setDefaultValue(escape(existingDefault.get()))
                                 .setColumnSize(column.getColumnSize().orElse(null))
                                 .setDecimalDigits(column.getDecimalDigits().orElse(null))
                                 .setColumnComment(column.getColumnComment().orElse(null))
@@ -178,12 +181,12 @@ public class StarRocksEnrichedCatalog extends StarRocksCatalog {
                 "ALTER TABLE `%s`.`%s` MODIFY COLUMN %s", databaseName, tableName, columnStmt);
     }
 
-    private void executeUpdateStatement(String sql) throws StarRocksCatalogException {
+    @VisibleForTesting
+    void executeUpdateStatement(String sql) throws StarRocksCatalogException {
         try {
             Method m =
-                    getClass()
-                            .getSuperclass()
-                            .getDeclaredMethod("executeUpdateStatement", String.class);
+                    StarRocksCatalog.class.getDeclaredMethod(
+                            "executeUpdateStatement", String.class);
             m.setAccessible(true);
             m.invoke(this, sql);
         } catch (InvocationTargetException | NoSuchMethodException | IllegalAccessException e) {
@@ -191,8 +194,9 @@ public class StarRocksEnrichedCatalog extends StarRocksCatalog {
         }
     }
 
-    private Optional<String> getColumnDefaultValue(
-            String databaseName, String tableName, String columnName) {
+    @VisibleForTesting
+    Optional<String> getColumnDefaultValue(String databaseName, String tableName, String columnName)
+            throws StarRocksCatalogException {
         String querySql =
                 "SELECT `COLUMN_DEFAULT` FROM `information_schema`.`COLUMNS` "
                         + "WHERE `TABLE_SCHEMA`=? AND `TABLE_NAME`=? AND `COLUMN_NAME`=?";
@@ -203,24 +207,28 @@ public class StarRocksEnrichedCatalog extends StarRocksCatalog {
             statement.setObject(3, columnName);
             try (ResultSet resultSet = statement.executeQuery()) {
                 if (resultSet.next()) {
-                    String defaultValue = resultSet.getString("COLUMN_DEFAULT");
-                    return Optional.ofNullable(defaultValue);
+                    return Optional.ofNullable(resultSet.getString("COLUMN_DEFAULT"));
                 }
+                throw new StarRocksCatalogException(
+                        String.format(
+                                "Column `%s`.`%s`.`%s` does not exist.",
+                                databaseName, tableName, columnName));
             }
+        } catch (StarRocksCatalogException e) {
+            throw e;
         } catch (Exception e) {
-            LOG.warn(
-                    "Failed to get column default value for {}.{}.{}",
-                    databaseName,
-                    tableName,
-                    columnName,
+            throw new StarRocksCatalogException(
+                    String.format(
+                            "Failed to get column default value for `%s`.`%s`.`%s`.",
+                            databaseName, tableName, columnName),
                     e);
         }
-        return Optional.empty();
     }
 
-    private Connection getConnection() {
+    @VisibleForTesting
+    Connection getConnection() {
         try {
-            Method m = getClass().getSuperclass().getDeclaredMethod("getConnection");
+            Method m = StarRocksCatalog.class.getDeclaredMethod("getConnection");
             m.setAccessible(true);
             return (Connection) m.invoke(this);
         } catch (InvocationTargetException | NoSuchMethodException | IllegalAccessException e) {

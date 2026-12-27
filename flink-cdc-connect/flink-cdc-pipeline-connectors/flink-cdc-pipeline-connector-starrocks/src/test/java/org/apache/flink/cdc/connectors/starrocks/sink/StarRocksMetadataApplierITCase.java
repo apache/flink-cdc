@@ -64,7 +64,9 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.apache.flink.cdc.common.pipeline.PipelineOptions.DEFAULT_SCHEMA_OPERATOR_RPC_TIMEOUT;
@@ -924,27 +926,45 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
         Schema schema =
                 Schema.newBuilder()
                         .column(new PhysicalColumn("id", DataTypes.INT().notNull(), null))
-                        .column(new PhysicalColumn("number", DataTypes.DOUBLE(), null))
+                        .column(new PhysicalColumn("number", DataTypes.INT(), null, "0"))
                         .column(new PhysicalColumn("name", DataTypes.VARCHAR(17), null, "unknown"))
+                        .column(
+                                new PhysicalColumn(
+                                        "empty_default", DataTypes.VARCHAR(17), null, ""))
+                        .column(
+                                new PhysicalColumn(
+                                        "special_default", DataTypes.VARCHAR(17), null, "a\"b\\c"))
+                        .column(new PhysicalColumn("no_default", DataTypes.VARCHAR(17), null))
                         .primaryKey("id")
                         .build();
 
-        List<Event> events = new ArrayList<>();
-        events.add(new CreateTableEvent(tableId, schema));
-        events.add(
-                new AlterColumnTypeEvent(
-                        tableId, Collections.singletonMap("name", DataTypes.VARCHAR(19))));
+        Map<String, DataType> typeMapping = new LinkedHashMap<>();
+        typeMapping.put("number", DataTypes.BIGINT());
+        typeMapping.put("name", DataTypes.VARCHAR(19));
+        typeMapping.put("empty_default", DataTypes.VARCHAR(19));
+        typeMapping.put("special_default", DataTypes.VARCHAR(19));
+        typeMapping.put("no_default", DataTypes.VARCHAR(19));
 
-        runJobWithEvents(events);
-        waitAlterDone(tableId, 60000L);
+        for (Map.Entry<String, DataType> entry : typeMapping.entrySet()) {
+            runJobWithEvents(
+                    Arrays.asList(
+                            new CreateTableEvent(tableId, schema),
+                            new AlterColumnTypeEvent(
+                                    tableId,
+                                    Collections.singletonMap(entry.getKey(), entry.getValue()))));
+            waitAlterDone(tableId, 60000L);
+        }
 
         List<String> actual = inspectTableSchema(tableId);
 
         List<String> expected =
                 Arrays.asList(
                         "id | int | NO | true | null",
-                        "number | double | YES | false | null",
-                        "name | varchar(57) | YES | false | unknown");
+                        "number | bigint | YES | false | 0",
+                        "name | varchar(57) | YES | false | unknown",
+                        "empty_default | varchar(57) | YES | false | ",
+                        "special_default | varchar(57) | YES | false | a\"b\\c",
+                        "no_default | varchar(57) | YES | false | null");
 
         assertEqualsInOrder(expected, actual);
     }
