@@ -49,6 +49,7 @@ import org.apache.flink.util.jackson.JacksonMapperFactory;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.core.JsonGenerator;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
 
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -558,6 +559,35 @@ class CanalJsonSerializationSchemaTest {
         Assertions.assertThat(rows.get(1).getLong(0)).isEqualTo(1L);
         Assertions.assertThat(rows.get(1).getRow(1, 1).getLong(0)).isEqualTo(8L);
         Assertions.assertThat(rows.get(1).getLong(2)).isEqualTo(9L);
+    }
+
+    @Test
+    void testCompactBeforeImageWithNullNameCollisionInsideArray() throws Exception {
+        ObjectMapper mapper = JacksonMapperFactory.createObjectMapper();
+        ObjectNode before =
+                (ObjectNode) mapper.readTree("{\"id\":1,\"items\":[[7,{\"id\":null}]]}");
+        JsonNode after = mapper.readTree("{\"id\":1,\"items\":[[8,{\"id\":null}]]}");
+
+        Assertions.assertThat(CanalRowDataSerializationSchema.compactBeforeImage(before, after))
+                .isSameAs(before);
+    }
+
+    @Test
+    void testCompactBeforeImageWithWideRowAndNoNameCollision() {
+        ObjectMapper mapper = JacksonMapperFactory.createObjectMapper();
+        ObjectNode before = mapper.createObjectNode();
+        ObjectNode oldMap = before.putObject("attributes");
+        for (int i = 0; i < 1024; i++) {
+            before.put("col" + i, i);
+            oldMap.put("key" + i, i);
+        }
+        ObjectNode after = before.deepCopy();
+        ((ObjectNode) after.get("attributes")).put("key0", -1);
+
+        ObjectNode expected = mapper.createObjectNode();
+        expected.set("attributes", oldMap);
+        Assertions.assertThat(CanalRowDataSerializationSchema.compactBeforeImage(before, after))
+                .isEqualTo(expected);
     }
 
     private static SerializationSchema<Event> createStringSerializer(boolean ignoreNullFields)

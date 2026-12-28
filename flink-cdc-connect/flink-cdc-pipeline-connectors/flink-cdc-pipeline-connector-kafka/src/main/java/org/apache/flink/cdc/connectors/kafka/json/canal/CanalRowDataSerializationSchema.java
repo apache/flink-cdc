@@ -32,10 +32,10 @@ import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMap
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.node.ArrayNode;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
 
-import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
-import java.util.List;
 import java.util.Map.Entry;
+import java.util.Set;
 
 import static java.lang.String.format;
 
@@ -94,9 +94,9 @@ final class CanalRowDataSerializationSchema implements SerializationSchema<RowDa
         }
     }
 
-    private static ObjectNode compactBeforeImage(ObjectNode before, JsonNode after) {
+    static ObjectNode compactBeforeImage(ObjectNode before, JsonNode after) {
         ObjectNode compact = before.objectNode();
-        List<String> unchangedFields = new ArrayList<>();
+        Set<String> unchangedFields = new HashSet<>();
         Iterator<Entry<String, JsonNode>> fields = before.fields();
         while (fields.hasNext()) {
             Entry<String, JsonNode> field = fields.next();
@@ -108,11 +108,28 @@ final class CanalRowDataSerializationSchema implements SerializationSchema<RowDa
         }
         // Flink's Canal decoder searches recursively for before-image field names.
         // In a collision, use the full row so omitted columns are not restored as null.
-        for (String name : unchangedFields) {
-            if (compact.findValue(name) != null) {
-                return before;
-            }
+        if (!unchangedFields.isEmpty() && containsFieldName(compact, unchangedFields)) {
+            return before;
         }
         return compact;
+    }
+
+    private static boolean containsFieldName(JsonNode node, Set<String> names) {
+        if (node.isObject()) {
+            Iterator<Entry<String, JsonNode>> fields = node.fields();
+            while (fields.hasNext()) {
+                Entry<String, JsonNode> field = fields.next();
+                if (names.contains(field.getKey()) || containsFieldName(field.getValue(), names)) {
+                    return true;
+                }
+            }
+        } else if (node.isArray()) {
+            for (JsonNode element : node) {
+                if (containsFieldName(element, names)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 }
