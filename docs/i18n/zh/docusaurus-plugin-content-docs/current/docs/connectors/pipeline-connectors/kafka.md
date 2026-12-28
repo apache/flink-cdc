@@ -256,6 +256,9 @@ Pipeline 连接器配置项
 ```
 
 #### canal-json
+
+使用 `value.format: canal-json` 时，布尔选项 `canal-json.serialize.update.keep-changed-fields-only` 默认为 `false`，保留 UPDATE 的完整更新前镜像。设为 `true` 时，`old` 省略未变化的列；若变更的嵌套字段与被省略的顶层列同名，则该事件仍保留完整镜像，避免 Flink Canal JSON 解码器把该列读成空值。`data` 和 INSERT、DELETE、REPLACE 的行为保持不变。
+
 参考 [Canal | Apache Flink](https://nightlies.apache.org/flink/flink-docs-master/docs/connectors/table/formats/canal/#available-metadata)，canal-json 格式会包含 `old`、`data`、`type`、`database`、`table`、`pkNames` 几个元素，但是 `ts` 并不会包含在其中。\
 一个输出的示例是：
 ```json

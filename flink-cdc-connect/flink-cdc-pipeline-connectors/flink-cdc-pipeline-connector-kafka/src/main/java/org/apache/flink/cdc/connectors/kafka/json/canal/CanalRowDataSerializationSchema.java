@@ -29,14 +29,17 @@ import org.apache.flink.util.jackson.JacksonMapperFactory;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.core.JsonGenerator;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.node.ArrayNode;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map.Entry;
 
 import static java.lang.String.format;
 
-/** Serializes the envelope while retaining only changed fields in the old row. */
+/** Serializes Canal JSON with a compact UPDATE before image. */
 final class CanalRowDataSerializationSchema implements SerializationSchema<RowData> {
 
     private static final long serialVersionUID = 1L;
@@ -79,18 +82,37 @@ final class CanalRowDataSerializationSchema implements SerializationSchema<RowDa
             converter.convert(mapper, node, row);
             JsonNode old = node.get("old");
             if (old != null && !old.isNull()) {
-                JsonNode after = node.get("data").get(0);
-                Iterator<Entry<String, JsonNode>> fields = old.get(0).fields();
-                while (fields.hasNext()) {
-                    Entry<String, JsonNode> field = fields.next();
-                    if (field.getValue().equals(after.get(field.getKey()))) {
-                        fields.remove();
-                    }
-                }
+                ((ArrayNode) old)
+                        .set(
+                                0,
+                                compactBeforeImage(
+                                        (ObjectNode) old.get(0), node.get("data").get(0)));
             }
             return mapper.writeValueAsBytes(node);
         } catch (Throwable t) {
             throw new RuntimeException(format("Could not serialize row '%s'.", row), t);
         }
+    }
+
+    private static ObjectNode compactBeforeImage(ObjectNode before, JsonNode after) {
+        ObjectNode compact = before.objectNode();
+        List<String> unchangedFields = new ArrayList<>();
+        Iterator<Entry<String, JsonNode>> fields = before.fields();
+        while (fields.hasNext()) {
+            Entry<String, JsonNode> field = fields.next();
+            if (field.getValue().equals(after.get(field.getKey()))) {
+                unchangedFields.add(field.getKey());
+            } else {
+                compact.set(field.getKey(), field.getValue());
+            }
+        }
+        // Flink's Canal decoder searches recursively for before-image field names.
+        // In a collision, use the full row so omitted columns are not restored as null.
+        for (String name : unchangedFields) {
+            if (compact.findValue(name) != null) {
+                return before;
+            }
+        }
+        return compact;
     }
 }
