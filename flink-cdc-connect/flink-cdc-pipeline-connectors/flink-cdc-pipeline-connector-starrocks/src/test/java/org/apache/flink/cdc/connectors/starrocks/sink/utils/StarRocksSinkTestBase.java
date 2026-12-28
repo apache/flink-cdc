@@ -43,6 +43,7 @@ import org.testcontainers.lifecycle.Startables;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -190,6 +191,24 @@ public class StarRocksSinkTestBase extends TestLogger {
                 columns.add(rs.getString(i));
             }
             results.add(String.join(" | ", columns));
+        }
+        return results;
+    }
+
+    public List<String> inspectColumnComments(TableId tableId) throws SQLException {
+        List<String> results = new ArrayList<>();
+        String sql =
+                String.format(
+                        "SELECT COLUMN_NAME, COLUMN_COMMENT FROM information_schema.columns "
+                                + "WHERE TABLE_SCHEMA = '%s' AND TABLE_NAME = '%s' "
+                                + "ORDER BY ORDINAL_POSITION",
+                        tableId.getSchemaName(), tableId.getTableName());
+        try (Connection connection = STARROCKS_CONTAINER.createConnection("");
+                Statement statement = connection.createStatement();
+                ResultSet rs = statement.executeQuery(sql)) {
+            while (rs.next()) {
+                results.add(rs.getString("COLUMN_NAME") + " | " + rs.getString("COLUMN_COMMENT"));
+            }
         }
         return results;
     }
