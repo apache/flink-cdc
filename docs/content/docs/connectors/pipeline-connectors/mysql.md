@@ -175,14 +175,17 @@ pipeline:
       <td>optional</td>
       <td style="word-wrap: break-word;">(none)</td>
       <td>String</td>
-      <td>The chunk key column(s) used to split table snapshots into chunks.
-        By default, the chunk key is the first column of the primary key.
-        For tables <b>without a primary key</b>, this option is <b>required</b> and the specified column must be <code>NOT NULL</code>.
-        A non-primary-key column can be used, but this may lead to slower query performance.
+      <td>The column used to split each table snapshot into chunks. Defaults to the first column of the primary key.
+        For tables <b>without a primary key</b>, you must specify a <code>NOT NULL</code> column.
+        Using a column outside the primary key may slow down snapshot queries.
         <br>
-        Multiple tables can be assigned different chunk keys using the format <code>&lt;table-pattern&gt;:&lt;column&gt;</code>,
-        with entries separated by semicolons (<code>;</code>).
-        For example: <code>db1.table_[0-9]+:col1;db2.orders:col2</code>.
+        MySQL Pipeline requires the <code>table-pattern:column</code> format even for a single table.
+        For example, <code>db.orders:id</code> is valid. A bare column name such as <code>id</code> fails to parse.
+        Separate multiple entries with semicolons, as in <code>db1.table_[0-9]+:col1;db2.orders:col2</code>.
+        <br>
+        <b>Warning:</b> If you use a non-primary-key column as the chunk key, keep its value stable during the snapshot.
+        An update that moves a row across a split boundary can cause the old value to overwrite the new value downstream.
+        See the <a href="@@BASE_URL@@@@LOCALE_PREFIX@@docs/connectors/flink-sources/mysql-cdc/#warning">MySQL source example</a>.
       </td>
     </tr>
     <tr>
