@@ -21,6 +21,7 @@ import org.apache.flink.cdc.common.annotation.Experimental;
 import org.apache.flink.cdc.common.annotation.PublicEvolving;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.ConfigOptions;
+import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 
 import java.time.Duration;
 
@@ -274,23 +275,6 @@ public class PostgresDataSourceOptions {
                                     + "If set to true, the Table ID will be in the format (database, schema, table). "
                                     + "If set to false, the Table ID will be in the format (schema, table). Defaults to false.");
 
-    public static final ConfigOption<Boolean>
-            SCAN_PRE_EPOCH_TIMESTAMP_WALL_CLOCK_CONVERSION_ENABLED =
-                    ConfigOptions.key("scan.pre-epoch-timestamp.wall-clock-conversion.enabled")
-                            .booleanType()
-                            .defaultValue(false)
-                            .withDescription(
-                                    "Whether to convert the values of PostgreSQL \"timestamp without time zone\" columns which are "
-                                            + "before 1970-01-01 (the epoch) by keeping the date and time (wall clock) stored in the "
-                                            + "database.\n"
-                                            + "If set to true, such a value is not changed by the time zone of the JVM running the job. "
-                                            + "This matters in time zones which have historical offsets: with the JVM time zone set to "
-                                            + "Asia/Shanghai, the stored value \"1900-01-01 00:00:00.123\" would otherwise be read as "
-                                            + "\"1900-01-01 00:05:43.123\".\n"
-                                            + "If set to false (default), the previous conversion behavior is kept. Values which are "
-                                            + "not before 1970-01-01 are converted in the same way whatever the value of this option "
-                                            + "is, and this option never changes the data type of a column.");
-
     @Experimental
     public static final ConfigOption<Boolean> SCHEMA_CHANGE_ENABLED =
             ConfigOptions.key("schema-change.enabled")
@@ -310,4 +294,37 @@ public class PostgresDataSourceOptions {
                                     + "to discover tables that match the source `tables:` pattern but were not part of "
                                     + "the captured set at savepoint time. Mirrors the MySQL Pipeline connector option "
                                     + "of the same name.");
+
+    public static final ConfigOption<Double> SCAN_RATE_LIMIT_RECORDS_PER_SECOND =
+            ConfigOptions.key("scan.rate-limit.records-per-second")
+                    .doubleType()
+                    .defaultValue(-1d)
+                    .withDescription(
+                            "The maximum number of records emitted per second, the default value: -1, means no rate limiting.");
+
+    @Experimental
+    public static final ConfigOption<DebeziumChangelogMode> CHANGELOG_MODE =
+            ConfigOptions.key("changelog-mode")
+                    .enumType(DebeziumChangelogMode.class)
+                    .defaultValue(DebeziumChangelogMode.ALL)
+                    .withDescription(
+                            "The changelog mode used for encoding streaming changes.\n"
+                                    + "\"all\": Encodes changes as UPDATE events carrying both the before and the after image. This is the default mode and requires the table's REPLICA IDENTITY to be FULL.\n"
+                                    + "\"upsert\": Encodes changes as REPLACE events carrying only the after image, describing idempotent updates on a key. "
+                                    + "It can be used for tables with primary keys when REPLICA IDENTITY FULL is not an option. "
+                                    + "DELETE events carry the primary key and the old values that the table's replica identity provides. "
+                                    + "Without REPLICA IDENTITY FULL, PostgreSQL does not send the values of unchanged TOASTed columns. "
+                                    + "The source fails on such an event for string, JSON and binary (bytes mode) columns, "
+                                    + "while other types such as arrays are emitted as null.");
+
+    @Experimental
+    public static final ConfigOption<Boolean> SCAN_DELETE_NON_KEY_NULL_AS_DEFAULT_ENABLED =
+            ConfigOptions.key("scan.delete.non-key-null-as-default.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to fill null NOT NULL non-primary-key fields in upsert DELETE "
+                                    + "events with type-specific placeholders. Only supported with "
+                                    + "changelog-mode='upsert'. These placeholders are not historical values; "
+                                    + "the downstream pipeline must only depend on the primary key for deletes.");
 }

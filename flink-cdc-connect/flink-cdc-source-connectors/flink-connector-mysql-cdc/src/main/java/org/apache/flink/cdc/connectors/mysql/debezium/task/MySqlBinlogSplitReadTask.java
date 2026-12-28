@@ -90,12 +90,13 @@ public class MySqlBinlogSplitReadTask extends MySqlStreamingChangeEventSource {
     @Override
     protected void handleEvent(
             MySqlPartition partition, MySqlOffsetContext offsetContext, Event event) {
-        if (!eventFilter.test(event)) {
+        // The binlog client can deliver more events before the reader observes the failure.
+        if (errorHandler.getProducerThrowable() != null || !eventFilter.test(event)) {
             return;
         }
         super.handleEvent(partition, offsetContext, event);
         // check do we need to stop for read binlog for snapshot split.
-        if (isBoundedRead()) {
+        if (isBoundedRead() && errorHandler.getProducerThrowable() == null) {
             final BinlogOffset currentBinlogOffset =
                     RecordUtils.getBinlogPosition(offsetContext.getOffset());
             // reach the high watermark, the binlog reader should finished

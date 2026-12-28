@@ -107,6 +107,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
     private final boolean appendOnly;
     private final String snapshotFilter;
 
+    private final double scanRateLimitRecordsPerSecond;
+
     // --------------------------------------------------------------------------------------------
     // Mutable attributes
     // --------------------------------------------------------------------------------------------
@@ -149,6 +151,7 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
             boolean useLegacyJsonFormat,
             boolean assignUnboundedChunkFirst,
             boolean appendOnly,
+            double scanRateLimitRecordsPerSecond,
             @Nullable String snapshotFilter) {
         this.physicalSchema = physicalSchema;
         this.port = port;
@@ -184,6 +187,7 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
         this.useLegacyJsonFormat = useLegacyJsonFormat;
         this.assignUnboundedChunkFirst = assignUnboundedChunkFirst;
         this.appendOnly = appendOnly;
+        this.scanRateLimitRecordsPerSecond = scanRateLimitRecordsPerSecond;
         this.snapshotFilter = snapshotFilter;
     }
 
@@ -248,7 +252,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                             .skipSnapshotBackfill(skipSnapshotBackFill)
                             .parseOnLineSchemaChanges(parseOnlineSchemaChanges)
                             .useLegacyJsonFormat(useLegacyJsonFormat)
-                            .assignUnboundedChunkFirst(assignUnboundedChunkFirst);
+                            .assignUnboundedChunkFirst(assignUnboundedChunkFirst)
+                            .scanRateLimitRecordsPerSecond(scanRateLimitRecordsPerSecond);
             if (snapshotFilter != null) {
                 // Debezium already selected the tables using the original SQL regular expressions.
                 builder.snapshotFilters("\\.*.\\.*", snapshotFilter);
@@ -343,6 +348,7 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                         useLegacyJsonFormat,
                         assignUnboundedChunkFirst,
                         appendOnly,
+                        scanRateLimitRecordsPerSecond,
                         snapshotFilter);
         source.metadataKeys = metadataKeys;
         source.producedDataType = producedDataType;
@@ -391,6 +397,7 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                 && useLegacyJsonFormat == that.useLegacyJsonFormat
                 && assignUnboundedChunkFirst == that.assignUnboundedChunkFirst
                 && Objects.equals(appendOnly, that.appendOnly)
+                && scanRateLimitRecordsPerSecond == that.scanRateLimitRecordsPerSecond
                 && Objects.equals(snapshotFilter, that.snapshotFilter);
     }
 
@@ -430,6 +437,7 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                 useLegacyJsonFormat,
                 assignUnboundedChunkFirst,
                 appendOnly,
+                scanRateLimitRecordsPerSecond,
                 snapshotFilter);
     }
 

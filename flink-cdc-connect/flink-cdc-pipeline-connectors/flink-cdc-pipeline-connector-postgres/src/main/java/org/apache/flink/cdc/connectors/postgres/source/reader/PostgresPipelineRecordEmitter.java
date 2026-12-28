@@ -25,15 +25,18 @@ import org.apache.flink.cdc.connectors.base.source.meta.offset.OffsetFactory;
 import org.apache.flink.cdc.connectors.base.source.meta.split.SourceSplitState;
 import org.apache.flink.cdc.connectors.base.source.metrics.SourceReaderMetrics;
 import org.apache.flink.cdc.connectors.postgres.source.PostgresDialect;
+import org.apache.flink.cdc.connectors.postgres.source.PostgresEventDeserializer;
 import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConfig;
 import org.apache.flink.cdc.connectors.postgres.source.schema.PostgresSchemaRecord;
 import org.apache.flink.cdc.connectors.postgres.utils.PostgresSchemaUtils;
 import org.apache.flink.cdc.debezium.DebeziumDeserializationSchema;
 import org.apache.flink.cdc.debezium.event.DebeziumEventDeserializationSchema;
+import org.apache.flink.cdc.debezium.table.DebeziumChangelogMode;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
 
 import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
+import io.debezium.connector.postgresql.connection.ServerInfo.ReplicaIdentity;
 import io.debezium.data.Envelope;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
@@ -45,10 +48,13 @@ import org.apache.kafka.connect.source.SourceRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.sql.SQLException;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static io.debezium.connector.AbstractSourceInfo.SCHEMA_NAME_KEY;
 import static io.debezium.connector.AbstractSourceInfo.TABLE_NAME_KEY;
@@ -66,6 +72,8 @@ public class PostgresPipelineRecordEmitter<T> extends PostgresSourceRecordEmitte
     private final Set<TableId> alreadySendCreateTableTables;
     private final boolean includeDatabaseInTableId;
     private final Map<TableId, CreateTableEvent> createTableEventCache;
+    private final DebeziumChangelogMode changelogMode;
+    private final PostgresEventDeserializer postgresDeserializer;
 
     private TypeRegistry typeRegistry;
 
@@ -83,6 +91,9 @@ public class PostgresPipelineRecordEmitter<T> extends PostgresSourceRecordEmitte
                 sourceConfig);
         this.includeDatabaseInTableId = sourceConfig.isIncludeDatabaseInTableId();
         this.postgresDialect = postgresDialect;
+        this.postgresDeserializer = (PostgresEventDeserializer) debeziumDeserializationSchema;
+        this.changelogMode =
+                ((PostgresEventDeserializer) debeziumDeserializationSchema).getChangelogMode();
         this.alreadySendCreateTableTables = new HashSet<>();
         this.createTableEventCache =
                 ((DebeziumEventDeserializationSchema) debeziumDeserializationSchema)
@@ -98,7 +109,9 @@ public class PostgresPipelineRecordEmitter<T> extends PostgresSourceRecordEmitte
             sendCreateTableEventIfNeeded(tableId, output, splitState);
         } else if (isDataChangeRecord(element)) {
             handleDataChangeRecord(element, output, splitState);
-        } else if (isSchemaChangeEvent(element) && sourceConfig.isIncludeSchemaChanges()) {
+        } else if (isSchemaChangeEvent(element)
+                && (sourceConfig.isIncludeSchemaChanges()
+                        || changelogMode == DebeziumChangelogMode.UPSERT)) {
             handleSchemaChangeRecord(element, output, splitState);
         }
         super.processElement(element, output, splitState);
@@ -122,6 +135,15 @@ public class PostgresPipelineRecordEmitter<T> extends PostgresSourceRecordEmitte
                 splitState.toSourceSplit().getTableSchemas();
         PostgresSchemaRecord schemaRecord = (PostgresSchemaRecord) element;
         Table schemaAfter = schemaRecord.getTable();
+        refreshDeleteBeforeColumns(
+                schemaAfter.id(),
+                schemaAfter.primaryKeyColumnNames(),
+                schemaAfter.columns().stream()
+                        .map(io.debezium.relational.Column::name)
+                        .collect(Collectors.toList()));
+        if (!sourceConfig.isIncludeSchemaChanges()) {
+            return;
+        }
         Table schemaBefore = null;
         if (existedTableSchemas.containsKey(schemaAfter.id())) {
             schemaBefore = existedTableSchemas.get(schemaAfter.id()).getTable();
@@ -146,6 +168,17 @@ public class PostgresPipelineRecordEmitter<T> extends PostgresSourceRecordEmitte
                         alreadySendCreateTableTables.add(schemaAfter.id());
                     }
                 });
+        cacheCreateTableEvent(
+                schemaAfter.id(),
+                new CreateTableEvent(
+                        toCdcTableId(
+                                schemaAfter.id(),
+                                sourceConfig.getDatabaseList().get(0),
+                                includeDatabaseInTableId),
+                        PostgresSchemaUtils.toSchema(
+                                schemaAfter,
+                                sourceConfig.getDbzConnectorConfig(),
+                                getTypeRegistry())));
     }
 
     private void sendCreateTableEventIfNeeded(
@@ -155,12 +188,40 @@ public class PostgresPipelineRecordEmitter<T> extends PostgresSourceRecordEmitte
         }
 
         CreateTableEvent createTableEvent = getOrCreateCreateTableEvent(tableId, splitState);
+        refreshDeleteBeforeColumns(
+                tableId,
+                createTableEvent.getSchema().primaryKeys(),
+                createTableEvent.getSchema().getColumnNames());
         sendCreateTableEvent(createTableEvent, output);
         alreadySendCreateTableTables.add(tableId);
     }
 
     private void sendCreateTableEvent(CreateTableEvent createTableEvent, SourceOutput<T> output) {
         output.collect((T) createTableEvent);
+    }
+
+    private void refreshDeleteBeforeColumns(
+            TableId tableId, List<String> primaryKeys, List<String> columns) {
+        if (changelogMode != DebeziumChangelogMode.UPSERT) {
+            return;
+        }
+        try (PostgresConnection jdbc = postgresDialect.openJdbcConnection()) {
+            ReplicaIdentity identity = jdbc.readReplicaIdentityInfo(tableId);
+            Set<String> identityIndexColumns =
+                    identity == ReplicaIdentity.INDEX
+                            ? PostgresSchemaUtils.replicaIdentityColumns(jdbc, tableId)
+                            : Collections.emptySet();
+            postgresDeserializer.setDeleteBeforeColumns(
+                    tableId,
+                    PostgresSchemaUtils.deleteBeforeColumns(
+                            tableId, identity, primaryKeys, columns, identityIndexColumns));
+        } catch (SQLException e) {
+            throw new IllegalStateException(
+                    "Failed to read replica identity columns for PostgreSQL table '"
+                            + tableId
+                            + "'.",
+                    e);
+        }
     }
 
     private CreateTableEvent getOrCreateCreateTableEvent(

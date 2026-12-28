@@ -24,7 +24,6 @@ import org.apache.flink.cdc.connectors.mysql.source.assigners.MySqlSnapshotSplit
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfigFactory;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplit;
-import org.apache.flink.cdc.connectors.mysql.source.split.SourceRecords;
 import org.apache.flink.cdc.connectors.mysql.source.utils.hooks.SnapshotPhaseHooks;
 import org.apache.flink.cdc.connectors.mysql.testutils.RecordsFormatter;
 import org.apache.flink.cdc.connectors.mysql.testutils.UniqueDatabase;
@@ -45,7 +44,6 @@ import org.junit.jupiter.api.Test;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
@@ -667,22 +665,14 @@ class SnapshotSplitReaderTest extends MySqlSourceTestBase {
         SnapshotSplitReader snapshotSplitReader =
                 new SnapshotSplitReader(statefulTaskContext, 0, snapshotHooks);
 
-        List<SourceRecord> result = new ArrayList<>();
-        for (int i = 0; i < scanSplitsNum; i++) {
-            MySqlSplit sqlSplit = mySqlSplits.get(i);
-            if (snapshotSplitReader.isFinished()) {
-                snapshotSplitReader.submitSplit(sqlSplit);
-            }
-            Iterator<SourceRecords> res;
-            while ((res = snapshotSplitReader.pollSplitRecords()) != null) {
-                while (res.hasNext()) {
-                    SourceRecords sourceRecords = res.next();
-                    result.addAll(sourceRecords.getSourceRecordList());
-                }
-            }
+        List<SourceRecord> result;
+        try {
+            result =
+                    SnapshotSplitReaderTestUtils.readSnapshotSplits(
+                            snapshotSplitReader, mySqlSplits, scanSplitsNum);
+        } finally {
+            snapshotSplitReader.close();
         }
-
-        snapshotSplitReader.close();
 
         Assertions.assertThat(snapshotSplitReader.getExecutorService()).isNotNull();
         Assertions.assertThat(snapshotSplitReader.getExecutorService().isTerminated()).isTrue();

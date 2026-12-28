@@ -1,9 +1,9 @@
 ---
 title: "MongoDB"
-weight: 6
-type: docs
-aliases:
-- /connectors/flink-sources/mongodb-cdc
+slug: "/docs/connectors/flink-sources/mongodb-cdc"
+sidebar_position: 6
+hide_title: true
+displayed_sidebar: docs
 ---
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
@@ -26,16 +26,22 @@ under the License.
 
 # MongoDB CDC Connector
 
-The MongoDB CDC connector allows for reading snapshot data and incremental data from MongoDB. This document describes how to setup the MongoDB CDC connector to run SQL queries against MongoDB.
+The MongoDB CDC connector allows for reading snapshot data and incremental data from MongoDB. This document describes how to set up the MongoDB CDC connector to run SQL queries against MongoDB.
 
 Dependencies
 ------------
 
-In order to setup the MongoDB CDC connector, the following table provides dependency information for both projects using a build automation tool (such as Maven or SBT) and SQL Client with SQL JAR bundles.
+To set up the MongoDB CDC connector, the following table provides dependency information for both projects using a build automation tool (such as Maven or SBT) and SQL Client with SQL JAR bundles.
 
 ### Maven dependency
 
-{{< artifact flink-connector-mongodb-cdc >}}
+```xml
+<dependency>
+    <groupId>org.apache.flink</groupId>
+    <artifactId>flink-connector-mongodb-cdc</artifactId>
+    <version>@@VERSION@@</version>
+</dependency>
+```
 
 ### SQL Client JAR
 
@@ -309,7 +315,7 @@ Connector Options
       <td>optional</td>
       <td style="word-wrap: break-word;">false</td>
       <td>Boolean</td>
-      <td>Whether try to generate full-mode changelog based on pre- and post-images in MongoDB. Refer to <a href="#a-name-id-003-a">Full Changelog</a>  for more details. Supports MongoDB 6.0 and above only.</td>
+      <td>Whether try to generate full-mode changelog based on pre- and post-images in MongoDB. Refer to <a href="#full-changelog">Full Changelog</a>  for more details. Supports MongoDB 6.0 and above only.</td>
     </tr>
     <tr>
       <td>scan.incremental.snapshot.enabled</td>
@@ -434,6 +440,17 @@ Connector Options
       <td style="word-wrap: break-word;">PKCS12</td>
       <td>String</td>
       <td>The type of trust store file. This is optional and only needed if <code>mongodb.ssl.truststore</code> is configured. Defaults to PKCS12.</td>
+    </tr>
+    <tr>
+      <td>scan.rate-limit.records-per-second</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">-1</td>
+      <td>Double</td>
+      <td>
+        The maximum number of records emitted per second, the default value: -1, means no rate limiting.(only for flink2.x)<br>
+        This option only takes effect when `scan.incremental.snapshot.enabled` is `true`. The legacy non-incremental source does not support rate limiting, and configuring this option with incremental snapshot disabled fails validation.<br>
+        WARNING: Incremental/binlog phase: Rate limiting can cause the connector to fall behind the upstream change stream, risking binlog/WAL purging before the connector catches up (data loss for MySQL, replication slot issues for PostgreSQL).
+      </td>
     </tr>
     </tbody>
 </table>
@@ -632,7 +649,7 @@ $ ./bin/flink run \
       --from-savepoint /tmp/flink-savepoints/savepoint-cca7bc-bb1e257f0dab \
       ./FlinkCDCExample.jar
 ```
-**Note:** Please refer the doc [Restore the job from previous savepoint](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/deployment/cli/#command-line-interface) for more details.
+**Note:** Please refer to [Restore the job from previous savepoint](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/deployment/cli/#command-line-interface) for more details.
 
 ### DataStream Source
 
@@ -702,7 +719,7 @@ public class MongoDBIncrementalSourceExample {
 - If database regex is used, `readAnyDatabase` role is required.
 - The incremental snapshot feature only supports after MongoDB 4.0.
 
-### Full Changelog<a name="Full Changelog" id="003" ></a>
+### Full Changelog
 
 MongoDB 6.0 and above supports emitting change stream events containing document before and after the change was made (aka. pre- and post-images).
 
@@ -791,7 +808,7 @@ The following is the mapping of BSON type and Flink SQL type.
     <thead>
       <tr>
         <th class="text-left">BSON type<a href="https://docs.mongodb.com/manual/reference/bson-types/"></a></th>
-        <th class="text-left">Flink SQL type<a href="{% link dev/table/types.md %}"></a></th>
+        <th class="text-left">Flink SQL type</th>
       </tr>
     </thead>
     <tbody>
@@ -901,5 +918,3 @@ Reference
 - [Document Pre- and Post-Images](https://www.mongodb.com/docs/v6.0/changeStreams/#change-streams-with-document-pre--and-post-images)
 - [BSON Types](https://docs.mongodb.com/manual/reference/bson-types/)
 - [Flink DataTypes](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/dev/table/types/)
-
-{{< top >}}

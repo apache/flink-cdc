@@ -27,7 +27,7 @@ on:
         description: "Flink versions to test against."
         required: false
         type: string
-        default: "['1.20.3']"
+        default: "['1.20.6']"
       modules:
         description: "Flink CDC modules to test against."
         required: true
@@ -130,13 +130,11 @@ jobs:
           modules=$(./.github/workflows/modules.py test "${{ matrix.module }}")
           compile_modules=$(./.github/workflows/modules.py compile "${{ matrix.module }}")
 
-          build_maven_parameter="-DspecifiedMongoVersion=8.0.14"
-
-          if [ ! -z "${{ matrix.flink-version }}" ]; then
-            build_maven_parameter="${build_maven_parameter:+$build_maven_parameter }-DspecifiedFlinkVersion=${{ matrix.flink-version }}"
-          fi
-
-          build_maven_parameter="${build_maven_parameter:+$build_maven_parameter }${{ inputs.custom-maven-parameter }}"
+          # Use the same Flink line for the reactor build and the test runtime.
+          flink_version="${{ matrix.flink-version }}"
+          flink_line="${flink_version%.*}"
+          flink_parameters="-Dflink.major.version=$flink_line -Dflink.$flink_line.version=$flink_version ${{ inputs.custom-maven-parameter }}"
+          build_maven_parameter="$flink_parameters -DspecifiedFlinkVersion=$flink_version -DspecifiedMongoVersion=8.0.14"
 
           # Pipeline E2E stage filter: when matrix.stage is set, restrict surefire to the
           # matching subpackage. Stage1 hosts the YARN test; stage2/stage3 skip it via
@@ -149,7 +147,8 @@ jobs:
             fi
           fi
 
-          mvn --no-snapshot-updates -B -DskipTests ${{ inputs.custom-maven-parameter }} -pl $compile_modules -am install && mvn --no-snapshot-updates -B $build_maven_parameter -pl $modules -Duser.timezone=$jvm_timezone verify
+          mvn --no-snapshot-updates -B -DskipTests $flink_parameters -pl $compile_modules -am install
+          mvn --no-snapshot-updates -B $build_maven_parameter -pl $modules -Duser.timezone=$jvm_timezone verify
 
       - name: Print JVM thread dumps when cancelled
         if: ${{ failure() }}

@@ -20,6 +20,7 @@ package org.apache.flink.cdc.connectors.iceberg.sink.utils;
 import org.apache.flink.cdc.common.types.DataTypes;
 
 import org.apache.iceberg.expressions.Literal;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -135,5 +136,72 @@ public class IcebergTypeUtilsTest {
         Literal<?> result =
                 IcebergTypeUtils.parseDefaultValue("AUTO_DECREMENT()", DataTypes.BIGINT());
         assertThat(result).isNull();
+    }
+
+    @Test
+    void testSameTypeIgnoringFieldIds() {
+        assertThat(
+                        IcebergTypeUtils.sameTypeIgnoringFieldIds(
+                                Types.ListType.ofOptional(3, Types.StringType.get()),
+                                Types.ListType.ofOptional(7, Types.StringType.get())))
+                .isTrue();
+        assertThat(
+                        IcebergTypeUtils.sameTypeIgnoringFieldIds(
+                                Types.ListType.ofOptional(
+                                        3, Types.ListType.ofRequired(4, Types.IntegerType.get())),
+                                Types.ListType.ofOptional(
+                                        1, Types.ListType.ofRequired(2, Types.IntegerType.get()))))
+                .isTrue();
+        assertThat(
+                        IcebergTypeUtils.sameTypeIgnoringFieldIds(
+                                Types.MapType.ofOptional(
+                                        3, 4, Types.StringType.get(), Types.LongType.get()),
+                                Types.MapType.ofOptional(
+                                        1, 2, Types.StringType.get(), Types.LongType.get())))
+                .isTrue();
+        assertThat(
+                        IcebergTypeUtils.sameTypeIgnoringFieldIds(
+                                Types.StructType.of(
+                                        Types.NestedField.optional(
+                                                3, "a", Types.IntegerType.get(), "doc")),
+                                Types.StructType.of(
+                                        Types.NestedField.optional(
+                                                1, "a", Types.IntegerType.get()))))
+                .isTrue();
+    }
+
+    @Test
+    void testDifferentTypeIgnoringFieldIds() {
+        Types.ListType optionalStrings = Types.ListType.ofOptional(3, Types.StringType.get());
+        assertThat(
+                        IcebergTypeUtils.sameTypeIgnoringFieldIds(
+                                optionalStrings,
+                                Types.ListType.ofOptional(3, Types.IntegerType.get())))
+                .isFalse();
+        assertThat(
+                        IcebergTypeUtils.sameTypeIgnoringFieldIds(
+                                optionalStrings,
+                                Types.ListType.ofRequired(3, Types.StringType.get())))
+                .isFalse();
+        assertThat(
+                        IcebergTypeUtils.sameTypeIgnoringFieldIds(
+                                optionalStrings, Types.StringType.get()))
+                .isFalse();
+        assertThat(
+                        IcebergTypeUtils.sameTypeIgnoringFieldIds(
+                                Types.MapType.ofOptional(
+                                        3, 4, Types.StringType.get(), Types.LongType.get()),
+                                Types.MapType.ofRequired(
+                                        3, 4, Types.StringType.get(), Types.LongType.get())))
+                .isFalse();
+        assertThat(
+                        IcebergTypeUtils.sameTypeIgnoringFieldIds(
+                                Types.StructType.of(
+                                        Types.NestedField.optional(
+                                                1, "a", Types.IntegerType.get())),
+                                Types.StructType.of(
+                                        Types.NestedField.optional(
+                                                1, "b", Types.IntegerType.get()))))
+                .isFalse();
     }
 }

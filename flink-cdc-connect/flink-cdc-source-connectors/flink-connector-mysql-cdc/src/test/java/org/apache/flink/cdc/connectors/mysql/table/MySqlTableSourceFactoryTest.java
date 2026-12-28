@@ -67,6 +67,7 @@ import static org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceOpt
 import static org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceOptions.SCAN_INCREMENTAL_SNAPSHOT_CHUNK_SIZE;
 import static org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceOptions.SCAN_INCREMENTAL_SNAPSHOT_ENABLED;
 import static org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceOptions.SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST;
+import static org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceOptions.SCAN_RATE_LIMIT_RECORDS_PER_SECOND;
 import static org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceOptions.SCAN_SNAPSHOT_FETCH_SIZE;
 import static org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceOptions.USE_LEGACY_JSON_FORMAT;
 
@@ -142,6 +143,7 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
                         null);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
@@ -194,6 +196,7 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
                         null);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
@@ -242,6 +245,7 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
                         null);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
@@ -288,6 +292,7 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
                         null);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
@@ -311,6 +316,7 @@ class MySqlTableSourceFactoryTest {
         options.put("use.legacy.json.format", "true");
         options.put("scan.incremental.snapshot.enabled", "true");
         options.put("scan.snapshot.filter", "id > 200");
+        options.put(SCAN_RATE_LIMIT_RECORDS_PER_SECOND.key(), "100");
 
         DynamicTableSource actualSource = createTableSource(options);
         Properties dbzProperties = new Properties();
@@ -353,6 +359,7 @@ class MySqlTableSourceFactoryTest {
                         true,
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
+                        100d,
                         "id > 200");
         Assertions.assertThat(actualSource)
                 .isEqualTo(expectedSource)
@@ -414,6 +421,7 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
                         null);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
@@ -458,6 +466,7 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
                         null);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
@@ -503,6 +512,7 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
                         null);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
@@ -549,6 +559,7 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
                         null);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
@@ -593,6 +604,7 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
                         null);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }
@@ -642,11 +654,24 @@ class MySqlTableSourceFactoryTest {
                         USE_LEGACY_JSON_FORMAT.defaultValue(),
                         SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST.defaultValue(),
                         false,
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
                         null);
         expectedSource.producedDataType = SCHEMA_WITH_METADATA.toSourceRowDataType();
         expectedSource.metadataKeys = Arrays.asList("op_ts", "database_name");
 
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
+    }
+
+    @Test
+    void testRateLimitRequiresIncrementalSnapshot() {
+        Map<String, String> properties = getAllOptions();
+        properties.put("scan.incremental.snapshot.enabled", "false");
+        properties.put("scan.rate-limit.records-per-second", "100");
+
+        Assertions.assertThatThrownBy(() -> createTableSource(properties))
+                .hasStackTraceContaining(
+                        "Option 'scan.rate-limit.records-per-second' requires option "
+                                + "'scan.incremental.snapshot.enabled'");
     }
 
     @Test
@@ -858,6 +883,7 @@ class MySqlTableSourceFactoryTest {
                         true,
                         true,
                         false,
+                        SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue(),
                         null);
         Assertions.assertThat(actualSource).isEqualTo(expectedSource);
     }

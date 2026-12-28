@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.starrocks.sink;
 
+import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.util.Preconditions;
 import org.apache.flink.util.StringUtils;
 
@@ -28,7 +29,13 @@ import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.Objects;
 import java.util.Optional;
+
+import static org.apache.flink.cdc.connectors.starrocks.sink.utils.StarRocksEscapingUtils.escape;
 
 /** An enriched {@code StarRocksCatalog} with more schema evolution abilities. */
 public class StarRocksEnrichedCatalog extends StarRocksCatalog {
@@ -112,7 +119,11 @@ public class StarRocksEnrichedCatalog extends StarRocksCatalog {
         Preconditions.checkArgument(
                 !StringUtils.isNullOrWhitespaceOnly(column.getColumnName()),
                 "column name cannot be null or empty.");
-        String alterSql = buildAlterColumnTypeSql(databaseName, tableName, buildColumnStmt(column));
+        ExistingColumnAttributes existing =
+                getColumnAttributes(databaseName, tableName, column.getColumnName());
+        StarRocksColumn columnToAlter = restoreExistingAttributes(column, existing);
+        String alterSql =
+                buildAlterColumnTypeSql(databaseName, tableName, buildColumnStmt(columnToAlter));
         try {
             long startTimeMillis = System.currentTimeMillis();
             executeUpdateStatement(alterSql);
@@ -158,16 +169,62 @@ public class StarRocksEnrichedCatalog extends StarRocksCatalog {
                 "ALTER TABLE `%s`.`%s` MODIFY COLUMN %s", databaseName, tableName, columnStmt);
     }
 
-    private void executeUpdateStatement(String sql) throws StarRocksCatalogException {
+    @VisibleForTesting
+    void executeUpdateStatement(String sql) throws StarRocksCatalogException {
         try {
             Method m =
-                    getClass()
-                            .getSuperclass()
-                            .getDeclaredMethod("executeUpdateStatement", String.class);
+                    StarRocksCatalog.class.getDeclaredMethod(
+                            "executeUpdateStatement", String.class);
             m.setAccessible(true);
             m.invoke(this, sql);
         } catch (InvocationTargetException | NoSuchMethodException | IllegalAccessException e) {
             throw new RuntimeException(e);
+        }
+    }
+
+    @VisibleForTesting
+    ExistingColumnAttributes getColumnAttributes(
+            String databaseName, String tableName, String columnName)
+            throws StarRocksCatalogException {
+        String querySql =
+                "SELECT `COLUMN_DEFAULT`, `COLUMN_COMMENT` FROM `information_schema`.`COLUMNS` "
+                        + "WHERE `TABLE_SCHEMA`=? AND `TABLE_NAME`=? "
+                        + "AND LOWER(`COLUMN_NAME`)=LOWER(?)";
+        try (Connection connection = getConnection();
+                PreparedStatement statement = connection.prepareStatement(querySql)) {
+            statement.setObject(1, databaseName);
+            statement.setObject(2, tableName);
+            statement.setObject(3, columnName);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                if (resultSet.next()) {
+                    return new ExistingColumnAttributes(
+                            Optional.ofNullable(resultSet.getString("COLUMN_DEFAULT")),
+                            Optional.ofNullable(resultSet.getString("COLUMN_COMMENT")));
+                }
+                throw new StarRocksCatalogException(
+                        String.format(
+                                "Column `%s`.`%s`.`%s` does not exist.",
+                                databaseName, tableName, columnName));
+            }
+        } catch (StarRocksCatalogException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new StarRocksCatalogException(
+                    String.format(
+                            "Failed to get column attributes for `%s`.`%s`.`%s`.",
+                            databaseName, tableName, columnName),
+                    e);
+        }
+    }
+
+    @VisibleForTesting
+    Connection getConnection() {
+        try {
+            Method m = StarRocksCatalog.class.getDeclaredMethod("getConnection");
+            m.setAccessible(true);
+            return (Connection) m.invoke(this);
+        } catch (InvocationTargetException | NoSuchMethodException | IllegalAccessException e) {
+            throw new RuntimeException("Failed to get connection from StarRocksCatalog", e);
         }
     }
 
@@ -178,6 +235,33 @@ public class StarRocksEnrichedCatalog extends StarRocksCatalog {
         Preconditions.checkArgument(
                 !StringUtils.isNullOrWhitespaceOnly(tableName),
                 "Table name cannot be null or empty.");
+    }
+
+    private static StarRocksColumn restoreExistingAttributes(
+            StarRocksColumn column, ExistingColumnAttributes existing) {
+        boolean restoreDefault =
+                column.getDefaultValue().isEmpty() && existing.getDefaultValue().isPresent();
+        boolean restoreComment =
+                column.getColumnComment().isEmpty() && existing.getComment().isPresent();
+        if (!restoreDefault && !restoreComment) {
+            return column;
+        }
+        return new StarRocksColumn.Builder()
+                .setColumnName(column.getColumnName())
+                .setOrdinalPosition(column.getOrdinalPosition())
+                .setDataType(column.getDataType())
+                .setNullable(column.isNullable())
+                .setDefaultValue(
+                        restoreDefault
+                                ? escape(existing.getDefaultValue().get())
+                                : column.getDefaultValue().orElse(null))
+                .setColumnSize(column.getColumnSize().orElse(null))
+                .setDecimalDigits(column.getDecimalDigits().orElse(null))
+                .setColumnComment(
+                        restoreComment
+                                ? escape(existing.getComment().get())
+                                : column.getColumnComment().orElse(null))
+                .build();
     }
 
     private String buildColumnStmt(StarRocksColumn column) {
@@ -217,6 +301,25 @@ public class StarRocksEnrichedCatalog extends StarRocksCatalog {
                 return String.format("%s(%d)", dataType, columnSize.get());
             default:
                 return dataType;
+        }
+    }
+
+    @VisibleForTesting
+    static final class ExistingColumnAttributes {
+        private final Optional<String> defaultValue;
+        private final Optional<String> comment;
+
+        ExistingColumnAttributes(Optional<String> defaultValue, Optional<String> comment) {
+            this.defaultValue = Objects.requireNonNull(defaultValue);
+            this.comment = Objects.requireNonNull(comment);
+        }
+
+        Optional<String> getDefaultValue() {
+            return defaultValue;
+        }
+
+        Optional<String> getComment() {
+            return comment;
         }
     }
 }

@@ -419,16 +419,25 @@ public class SnapshotSplitReader implements DebeziumReader<SourceRecords, MySqlS
             if (statefulTaskContext != null) {
                 statefulTaskContext.close();
             }
-            if (executorService != null) {
-                executorService.shutdown();
-                if (!executorService.awaitTermination(READER_CLOSE_TIMEOUT, TimeUnit.SECONDS)) {
-                    LOG.warn(
-                            "Failed to close the snapshot split reader in {} seconds.",
-                            READER_CLOSE_TIMEOUT);
-                }
-            }
+        } catch (InterruptedException e) {
+            LOG.error("Close snapshot reader interrupted", e);
+            Thread.currentThread().interrupt();
         } catch (Exception e) {
             LOG.error("Close snapshot reader error", e);
+        } finally {
+            if (executorService != null) {
+                executorService.shutdown();
+                try {
+                    if (!executorService.awaitTermination(READER_CLOSE_TIMEOUT, TimeUnit.SECONDS)) {
+                        LOG.warn(
+                                "Failed to close the snapshot split reader in {} seconds.",
+                                READER_CLOSE_TIMEOUT);
+                    }
+                } catch (InterruptedException e) {
+                    LOG.warn("Interrupted while closing the snapshot split reader.", e);
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
     }
 

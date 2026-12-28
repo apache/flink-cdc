@@ -121,6 +121,28 @@ public class StarRocksDataSinkOptions {
                     .withDescription(
                             "Whether to use transaction stream load for at-least-once when it's available.");
 
+    public static final ConfigOption<Boolean> SINK_MULTI_TABLE_TRANSACTION_ENABLED =
+            ConfigOptions.key("sink.transaction.multi-table.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to enable multi-table transaction stream load. When enabled, all tables "
+                                    + "written by the same sink subtask within the same flush cycle share one "
+                                    + "StarRocks transaction label, so they become visible atomically. Requires "
+                                    + "StarRocks server version >= 4.0.17 for 4.0.x, >= 4.1.7 for 4.1.x or "
+                                    + ">= 4.2.0, and all target tables must be in the same "
+                                    + "database. Only at-least-once semantics is supported. It always uses "
+                                    + "transaction stream load, so 'sink.at-least-once.use-transaction-stream-load' "
+                                    + "must not be set to false.");
+
+    public static final ConfigOption<Long> SINK_MULTI_TABLE_TRANSACTION_BUFFER_SIZE =
+            ConfigOptions.key("sink.transaction.multi-table.buffer-size")
+                    .longType()
+                    .defaultValue(134217728L)
+                    .withDescription(
+                            "Global buffer size in bytes for multi-table transaction mode. A flush is triggered "
+                                    + "when the buffered bytes reach this threshold.");
+
     public static final ConfigOption<Integer> SINK_METRIC_HISTOGRAM_WINDOW_SIZE =
             ConfigOptions.key("sink.metric.histogram-window-size")
                     .intType()

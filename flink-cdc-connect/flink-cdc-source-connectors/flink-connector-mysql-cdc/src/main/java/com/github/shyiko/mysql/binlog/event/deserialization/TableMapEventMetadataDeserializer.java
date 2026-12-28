@@ -104,7 +104,6 @@ public class TableMapEventMetadataDeserializer {
                     break;
                 case ENUM_AND_SET_COLUMN_CHARSET:
                     result.setEnumAndSetColumnCharsets(readIntegers(inputStream));
-                    result.setVisibility(readBooleanList(inputStream, nColumns));
                     break;
                 case VISIBILITY:
                     result.setVisibility(readBooleanList(inputStream, nColumns));

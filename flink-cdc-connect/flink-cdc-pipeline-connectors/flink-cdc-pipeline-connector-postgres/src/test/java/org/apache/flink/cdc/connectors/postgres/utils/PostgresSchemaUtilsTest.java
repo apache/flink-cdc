@@ -19,9 +19,17 @@ package org.apache.flink.cdc.connectors.postgres.utils;
 
 import org.apache.flink.cdc.common.event.TableId;
 
+import io.debezium.connector.postgresql.connection.ServerInfo.ReplicaIdentity;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link PostgresSchemaUtils}. */
 class PostgresSchemaUtilsTest {
@@ -33,6 +41,11 @@ class PostgresSchemaUtilsTest {
     @Test
     void testQuote() {
         assertThat(PostgresSchemaUtils.quote("my_table")).isEqualTo("\"my_table\"");
+    }
+
+    @Test
+    void testQuoteEscapesDoubleQuotes() {
+        assertThat(PostgresSchemaUtils.quote("my\"table")).isEqualTo("\"my\"\"table\"");
     }
 
     @Test
@@ -130,5 +143,75 @@ class PostgresSchemaUtilsTest {
         TableId roundTripped = PostgresSchemaUtils.toCdcTableId(dbzId, "my_namespace", true);
 
         assertThat(roundTripped).isEqualTo(original);
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Tests for deleteBeforeColumns
+    // --------------------------------------------------------------------------------------------
+
+    private static final io.debezium.relational.TableId ORDERS =
+            new io.debezium.relational.TableId(null, "public", "orders");
+    private static final List<String> PRIMARY_KEYS = Arrays.asList("id", "tenant");
+    private static final List<String> COLUMNS = Arrays.asList("id", "tenant", "amount", "note");
+
+    @Test
+    void testDeleteBeforeColumnsWithFullIdentity() {
+        assertThat(
+                        PostgresSchemaUtils.deleteBeforeColumns(
+                                ORDERS,
+                                ReplicaIdentity.FULL,
+                                PRIMARY_KEYS,
+                                COLUMNS,
+                                Collections.emptySet()))
+                .containsExactlyInAnyOrderElementsOf(COLUMNS);
+    }
+
+    @Test
+    void testDeleteBeforeColumnsWithDefaultIdentity() {
+        assertThat(
+                        PostgresSchemaUtils.deleteBeforeColumns(
+                                ORDERS,
+                                ReplicaIdentity.DEFAULT,
+                                PRIMARY_KEYS,
+                                COLUMNS,
+                                Collections.emptySet()))
+                .containsExactlyInAnyOrder("id", "tenant");
+    }
+
+    @Test
+    void testDeleteBeforeColumnsWithIndexCoveringPrimaryKey() {
+        Set<String> indexColumns = new HashSet<>(Arrays.asList("id", "tenant", "amount"));
+        assertThat(
+                        PostgresSchemaUtils.deleteBeforeColumns(
+                                ORDERS, ReplicaIdentity.INDEX, PRIMARY_KEYS, COLUMNS, indexColumns))
+                .containsExactlyInAnyOrder("id", "tenant", "amount");
+    }
+
+    @Test
+    void testDeleteBeforeColumnsRejectsIndexNotCoveringPrimaryKey() {
+        Set<String> indexColumns = new HashSet<>(Arrays.asList("tenant", "amount"));
+        assertThatThrownBy(
+                        () ->
+                                PostgresSchemaUtils.deleteBeforeColumns(
+                                        ORDERS,
+                                        ReplicaIdentity.INDEX,
+                                        PRIMARY_KEYS,
+                                        COLUMNS,
+                                        indexColumns))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContainingAll(
+                        "public.orders", "does not cover all primary key columns", "id");
+    }
+
+    @Test
+    void testDeleteBeforeColumnsWithNothingIdentity() {
+        assertThat(
+                        PostgresSchemaUtils.deleteBeforeColumns(
+                                ORDERS,
+                                ReplicaIdentity.NOTHING,
+                                PRIMARY_KEYS,
+                                COLUMNS,
+                                Collections.emptySet()))
+                .isEmpty();
     }
 }

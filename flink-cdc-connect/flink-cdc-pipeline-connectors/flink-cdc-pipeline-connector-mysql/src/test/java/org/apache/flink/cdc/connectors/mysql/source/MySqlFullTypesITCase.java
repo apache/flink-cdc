@@ -18,6 +18,7 @@
 package org.apache.flink.cdc.connectors.mysql.source;
 
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.cdc.common.data.ArrayData;
 import org.apache.flink.cdc.common.data.DateData;
 import org.apache.flink.cdc.common.data.DecimalData;
 import org.apache.flink.cdc.common.data.LocalZonedTimestampData;
@@ -54,8 +55,12 @@ import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 
 import static javax.xml.bind.DatatypeConverter.parseHexBinary;
@@ -139,6 +144,16 @@ class MySqlFullTypesITCase extends MySqlSourceTestBase {
         // Set `useLegacyJsonFormat` as true, so the json string will have whitespace before
         // value and after comma in json format be formatted with legacy format.
         testJsonDataType(fullTypesMySql8Database, true);
+    }
+
+    @Test
+    void testMysql57SetDataTypes() throws Throwable {
+        testSetDataType(fullTypesMySql57Database);
+    }
+
+    @Test
+    void testMySql8SetDataTypes() throws Throwable {
+        testSetDataType(fullTypesMySql8Database);
     }
 
     @Test
@@ -623,6 +638,60 @@ class MySqlFullTypesITCase extends MySqlSourceTestBase {
             Assertions.assertThat(RecordDataTestUtils.recordFields(streamRecord, JSON_TYPES))
                     .containsExactly(expectedStreamRecord);
         }
+    }
+
+    private void testSetDataType(UniqueDatabase database) throws Exception {
+        database.createAndInitialize();
+        CloseableIterator<Event> iterator =
+                env.fromSource(
+                                getFlinkSourceProvider(new String[] {"set_types"}, database, false)
+                                        .getSource(),
+                                WatermarkStrategy.noWatermarks(),
+                                "Event-Source")
+                        .executeAndCollect();
+
+        List<Event> snapshotResults =
+                MySqSourceTestUtils.fetchResultsAndCreateTableEvent(iterator, 3).f0;
+        Map<Integer, List<String>> snapshotSets = new HashMap<>();
+        for (Event event : snapshotResults) {
+            RecordData record = ((DataChangeEvent) event).after();
+            snapshotSets.put(record.getInt(0), toStringList(record, 1));
+        }
+        Assertions.assertThat(snapshotSets)
+                .containsOnly(
+                        Assertions.entry(11, Collections.singletonList("a")),
+                        Assertions.entry(12, Arrays.asList("a", "")),
+                        Assertions.entry(13, null));
+
+        try (Connection connection = database.getJdbcConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("INSERT INTO set_types VALUES (21, 1), (22, 3), (23, NULL);");
+        }
+
+        List<Event> streamResults =
+                MySqSourceTestUtils.fetchResultsAndCreateTableEvent(iterator, 3).f0;
+        Map<Integer, List<String>> streamSets = new HashMap<>();
+        for (Event event : streamResults) {
+            RecordData record = ((DataChangeEvent) event).after();
+            streamSets.put(record.getInt(0), toStringList(record, 1));
+        }
+        Assertions.assertThat(streamSets)
+                .containsOnly(
+                        Assertions.entry(21, Collections.singletonList("a")),
+                        Assertions.entry(22, Arrays.asList("a", "")),
+                        Assertions.entry(23, null));
+    }
+
+    private static List<String> toStringList(RecordData record, int pos) {
+        if (record.isNullAt(pos)) {
+            return null;
+        }
+        ArrayData array = record.getArray(pos);
+        List<String> elements = new ArrayList<>();
+        for (int i = 0; i < array.size(); i++) {
+            elements.add(array.getString(i).toString());
+        }
+        return elements;
     }
 
     private Instant toInstant(String ts) {

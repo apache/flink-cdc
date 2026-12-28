@@ -81,6 +81,8 @@ public class MySqlSourceConfigFactory implements Serializable {
     private boolean treatTinyInt1AsBoolean = true;
     private boolean useLegacyJsonFormat = true;
     private boolean assignUnboundedChunkFirst = false;
+    private double scanRateLimitRecordsPerSecond =
+            MySqlSourceOptions.SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue();
     private final Map<String, String> snapshotFilters = new LinkedHashMap<>();
 
     public MySqlSourceConfigFactory hostname(String hostname) {
@@ -356,6 +358,12 @@ public class MySqlSourceConfigFactory implements Serializable {
         return this;
     }
 
+    public MySqlSourceConfigFactory scanRateLimitRecordsPerSecond(
+            double scanRateLimitRecordsPerSecond) {
+        this.scanRateLimitRecordsPerSecond = scanRateLimitRecordsPerSecond;
+        return this;
+    }
+
     /**
      * When reading a table snapshot, the rows of captured tables will be filtered using the
      * specified SQL WHERE clause during the snapshot query. Binlog events, including snapshot
@@ -495,6 +503,7 @@ public class MySqlSourceConfigFactory implements Serializable {
                 useLegacyJsonFormat,
                 assignUnboundedChunkFirst,
                 releaseSnapshotMetadataEnabled,
+                scanRateLimitRecordsPerSecond,
                 snapshotFilters);
     }
 }

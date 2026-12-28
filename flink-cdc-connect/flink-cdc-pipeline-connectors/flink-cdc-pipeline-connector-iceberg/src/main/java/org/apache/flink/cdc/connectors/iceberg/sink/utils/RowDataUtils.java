@@ -19,37 +19,84 @@ package org.apache.flink.cdc.connectors.iceberg.sink.utils;
 
 import org.apache.flink.cdc.common.data.RecordData;
 import org.apache.flink.cdc.common.event.DataChangeEvent;
+import org.apache.flink.cdc.common.schema.Schema;
+import org.apache.flink.cdc.common.types.DataType;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.types.RowKind;
 
+import javax.annotation.Nullable;
+
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 
 /** Utils for convertion of {@link RowData} and {@link DataChangeEvent}. */
 public class RowDataUtils {
 
     /**
-     * Convert a {@link DataChangeEvent} to one or two {@link RowData}.
+     * Convert a {@link DataChangeEvent} to zero, one or two {@link RowData}.
      *
-     * <p>An {@code UPDATE} is split into a {@code DELETE} built from the before-image followed by
-     * an {@code INSERT} built from the after-image, rather than a single after-image row. Iceberg
+     * <p>For tables with equality fields, an {@code UPDATE} is split into a {@code DELETE} built
+     * from the before-image followed by an {@code INSERT} built from the after-image. Iceberg
      * derives both the equality-delete key and the delete's target partition from the row passed to
      * the writer; collapsing an UPDATE to just the after-image (as before) means a partition key
      * change is never deleted from its old partition, leaving a stale duplicate behind.
+     *
+     * <p>Append-only writers do not interpret {@link RowKind#DELETE}. For tables without equality
+     * fields, only the after-image of an update is appended, and deletes are ignored.
      */
     public static List<RowData> convertDataChangeEventToRowData(
-            DataChangeEvent dataChangeEvent, List<RecordData.FieldGetter> fieldGetters) {
+            DataChangeEvent dataChangeEvent,
+            List<RecordData.FieldGetter> fieldGetters,
+            boolean supportsEqualityDeletes) {
+        return convertDataChangeEventToRowData(
+                dataChangeEvent, fieldGetters, supportsEqualityDeletes, null);
+    }
+
+    /**
+     * Like {@link #convertDataChangeEventToRowData(DataChangeEvent, List, boolean)}, but the
+     * before-image {@code DELETE} of an {@code UPDATE} is skipped when none of the columns read by
+     * {@code deleteKeyGetters} changed. The upsert {@code INSERT} already deletes the after-image
+     * key in the after-image partition, which is then exactly the row being replaced.
+     *
+     * <p>{@code deleteKeyGetters} must cover every equality field and every partition source column
+     * of the target table: the upsert delete only covers the new key, and equality deletes are
+     * partition-scoped. Pass {@code null} to always emit the {@code DELETE}.
+     */
+    public static List<RowData> convertDataChangeEventToRowData(
+            DataChangeEvent dataChangeEvent,
+            List<RecordData.FieldGetter> fieldGetters,
+            boolean supportsEqualityDeletes,
+            @Nullable RecordData.FieldGetter[] deleteKeyGetters) {
         switch (dataChangeEvent.op()) {
             case INSERT:
             case REPLACE:
                 return Collections.singletonList(
                         toRowData(dataChangeEvent.after(), fieldGetters, RowKind.INSERT));
             case DELETE:
+                if (!supportsEqualityDeletes) {
+                    return Collections.emptyList();
+                }
                 return Collections.singletonList(
                         toRowData(dataChangeEvent.before(), fieldGetters, RowKind.DELETE));
             case UPDATE:
+                if (!supportsEqualityDeletes) {
+                    return Collections.singletonList(
+                            toRowData(dataChangeEvent.after(), fieldGetters, RowKind.INSERT));
+                }
+                if (deleteKeyGetters != null
+                        && !anyFieldChanged(
+                                dataChangeEvent.before(),
+                                dataChangeEvent.after(),
+                                deleteKeyGetters)) {
+                    return Collections.singletonList(
+                            toRowData(dataChangeEvent.after(), fieldGetters, RowKind.INSERT));
+                }
                 return Arrays.asList(
                         toRowData(dataChangeEvent.before(), fieldGetters, RowKind.DELETE),
                         toRowData(dataChangeEvent.after(), fieldGetters, RowKind.INSERT));
@@ -66,5 +113,34 @@ public class RowDataUtils {
             genericRowData.setField(i, fieldGetters.get(i).getFieldOrNull(recordData));
         }
         return genericRowData;
+    }
+
+    /**
+     * Creates getters for the columns at the given positions that return CDC internal values, so
+     * that comparing them avoids the conversions done by the Iceberg field getters. Returns {@code
+     * null} if a position is outside {@code schema}.
+     */
+    @Nullable
+    public static RecordData.FieldGetter[] createDeleteKeyGetters(
+            Schema schema, Collection<Integer> positions) {
+        List<DataType> types = schema.getColumnDataTypes();
+        List<RecordData.FieldGetter> getters = new ArrayList<>();
+        for (int pos : new LinkedHashSet<>(positions)) {
+            if (pos < 0 || pos >= types.size()) {
+                return null;
+            }
+            getters.add(RecordData.createFieldGetter(types.get(pos), pos));
+        }
+        return getters.toArray(new RecordData.FieldGetter[0]);
+    }
+
+    private static boolean anyFieldChanged(
+            RecordData before, RecordData after, RecordData.FieldGetter[] getters) {
+        for (RecordData.FieldGetter getter : getters) {
+            if (!Objects.deepEquals(getter.getFieldOrNull(before), getter.getFieldOrNull(after))) {
+                return true;
+            }
+        }
+        return false;
     }
 }

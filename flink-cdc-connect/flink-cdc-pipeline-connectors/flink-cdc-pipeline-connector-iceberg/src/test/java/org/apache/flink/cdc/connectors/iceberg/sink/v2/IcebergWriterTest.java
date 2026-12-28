@@ -19,6 +19,7 @@ package org.apache.flink.cdc.connectors.iceberg.sink.v2;
 
 import org.apache.flink.api.connector.sink2.Committer;
 import org.apache.flink.cdc.common.data.DecimalData;
+import org.apache.flink.cdc.common.data.GenericArrayData;
 import org.apache.flink.cdc.common.data.LocalZonedTimestampData;
 import org.apache.flink.cdc.common.data.RecordData;
 import org.apache.flink.cdc.common.data.TimestampData;
@@ -26,9 +27,11 @@ import org.apache.flink.cdc.common.data.ZonedTimestampData;
 import org.apache.flink.cdc.common.data.binary.BinaryRecordData;
 import org.apache.flink.cdc.common.data.binary.BinaryStringData;
 import org.apache.flink.cdc.common.event.AddColumnEvent;
+import org.apache.flink.cdc.common.event.AlterColumnTypeEvent;
 import org.apache.flink.cdc.common.event.CreateTableEvent;
 import org.apache.flink.cdc.common.event.DataChangeEvent;
 import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.schema.Column;
 import org.apache.flink.cdc.common.schema.PhysicalColumn;
 import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.common.types.DataType;
@@ -44,6 +47,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Snapshot;
@@ -60,6 +64,8 @@ import org.apache.iceberg.types.Types;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
 import java.math.BigDecimal;
@@ -70,6 +76,7 @@ import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -649,15 +656,13 @@ public class IcebergWriterTest {
                 generator.generate(new Object[] {1L, BinaryStringData.fromString("b")});
 
         icebergWriter.write(DataChangeEvent.insertEvent(tableId, recordA), null);
-        // flush resets the factory cache but keeps the writer running, so the update
-        // lands in the same writer as the insert and uses a position delete.
+        // Flush keeps the active writer and its factory, so the update uses a position delete.
         icebergWriter.flush(false);
         icebergWriter.write(DataChangeEvent.updateEvent(tableId, recordA, recordB), null);
 
         Collection<WriteResultWrapper> writeResults = icebergWriter.prepareCommit();
 
-        // Both writes went through the same writer (batchIndex 0) since flush only
-        // cleared the factory. Position delete handles dedup within the snapshot.
+        // Both writes use the same writer (batchIndex 0) and deduplicate within the snapshot.
         List<Integer> batchIndexes =
                 writeResults.stream()
                         .map(WriteResultWrapper::getBatchIndex)
@@ -1645,6 +1650,685 @@ public class IcebergWriterTest {
         // region=north partition holding the original row.
         List<String> result = fetchTableContent(catalog, tableId, null);
         Assertions.assertThat(result).containsExactly("1, east");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void testAppendOnlyUpdatesAndDeletes(boolean partitioned, boolean cdcHasPrimaryKey)
+            throws Exception {
+        Map<String, String> catalogOptions = new HashMap<>();
+        catalogOptions.put("type", "hadoop");
+        catalogOptions.put(
+                "warehouse",
+                new File(temporaryFolder.toFile(), UUID.randomUUID().toString()).toString());
+        catalogOptions.put("cache-enabled", "false");
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        TableId tableId = TableId.parse("test.iceberg_table");
+        Schema.Builder schemaBuilder =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.BIGINT().notNull())
+                        .physicalColumn("region", DataTypes.STRING().notNull());
+        if (partitioned) {
+            schemaBuilder.partitionKey("region");
+        }
+        Schema targetSchema = schemaBuilder.build();
+        IcebergMetadataApplier metadataApplier = new IcebergMetadataApplier(catalogOptions);
+        metadataApplier.applySchemaChange(new CreateTableEvent(tableId, targetSchema));
+        Assertions.assertThat(
+                        catalog.loadTable(TableIdentifier.parse(tableId.identifier()))
+                                .schema()
+                                .identifierFieldIds())
+                .isEmpty();
+
+        // An existing append-only target must stay append-only even if the CDC schema has a PK.
+        Schema cdcSchema =
+                cdcHasPrimaryKey
+                        ? Schema.newBuilder()
+                                .setColumns(targetSchema.getColumns())
+                                .partitionKey(targetSchema.partitionKeys())
+                                .primaryKey("id")
+                                .build()
+                        : targetSchema;
+        BinaryRecordDataGenerator generator =
+                new BinaryRecordDataGenerator(
+                        targetSchema.getColumnDataTypes().toArray(new DataType[0]));
+        RecordData north =
+                generator.generate(new Object[] {1L, BinaryStringData.fromString("north")});
+        RecordData east =
+                generator.generate(new Object[] {1L, BinaryStringData.fromString("east")});
+        RecordData south =
+                generator.generate(new Object[] {1L, BinaryStringData.fromString("south")});
+
+        try (IcebergWriter writer =
+                        new IcebergWriter(
+                                catalogOptions,
+                                1,
+                                1,
+                                ZoneId.of("UTC"),
+                                0,
+                                UUID.randomUUID().toString(),
+                                UUID.randomUUID().toString(),
+                                new HashMap<>());
+                IcebergCommitter committer =
+                        new IcebergCommitter(catalogOptions, new HashMap<>())) {
+            writer.write(new CreateTableEvent(tableId, cdcSchema), null);
+            writer.write(DataChangeEvent.insertEvent(tableId, north), null);
+            writer.write(DataChangeEvent.updateEvent(tableId, north, east), null);
+            committer.commit(
+                    writer.prepareCommit().stream()
+                            .map(MockCommitRequestImpl::new)
+                            .collect(Collectors.toList()));
+            Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                    .containsExactlyInAnyOrder("1, north", "1, east");
+
+            // A delete-only checkpoint must neither append the old row nor create a writer.
+            writer.write(DataChangeEvent.deleteEvent(tableId, north), null);
+            Assertions.assertThat(writer.prepareCommit()).isEmpty();
+            Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                    .containsExactlyInAnyOrder("1, north", "1, east");
+
+            // The capability must also be correct after checkpoint cache invalidation.
+            writer.write(DataChangeEvent.updateEvent(tableId, east, south), null);
+            committer.commit(
+                    writer.prepareCommit().stream()
+                            .map(MockCommitRequestImpl::new)
+                            .collect(Collectors.toList()));
+            Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                    .containsExactlyInAnyOrder("1, north", "1, east", "1, south");
+
+            // An ignored delete caches a factory without a writer. Schema changes must still
+            // invalidate that factory so subsequent inserts use the new physical schema.
+            writer.write(DataChangeEvent.deleteEvent(tableId, south), null);
+            AddColumnEvent addColumn =
+                    new AddColumnEvent(
+                            tableId,
+                            Arrays.asList(
+                                    new AddColumnEvent.ColumnWithPosition(
+                                            new PhysicalColumn(
+                                                    "extra", DataTypes.STRING(), null))));
+            metadataApplier.applySchemaChange(addColumn);
+            writer.write(addColumn, null);
+            Schema evolvedSchema = SchemaUtils.applySchemaChangeEvent(cdcSchema, addColumn);
+            BinaryRecordDataGenerator evolvedGenerator =
+                    new BinaryRecordDataGenerator(
+                            evolvedSchema.getColumnDataTypes().toArray(new DataType[0]));
+            RecordData west =
+                    evolvedGenerator.generate(
+                            new Object[] {
+                                1L,
+                                BinaryStringData.fromString("west"),
+                                BinaryStringData.fromString("added")
+                            });
+            writer.write(DataChangeEvent.insertEvent(tableId, west), null);
+            committer.commit(
+                    writer.prepareCommit().stream()
+                            .map(MockCommitRequestImpl::new)
+                            .collect(Collectors.toList()));
+            Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                    .containsExactlyInAnyOrder(
+                            "1, north, null", "1, east, null", "1, south, null", "1, west, added");
+        }
+    }
+
+    @Test
+    public void testSamePartitionUpdatesWithinAndAcrossCheckpoints() throws Exception {
+        assertSamePartitionUpdatesLeaveOnlyLatestRow(true);
+    }
+
+    @Test
+    public void testUnpartitionedUpdatesWithinAndAcrossCheckpoints() throws Exception {
+        assertSamePartitionUpdatesLeaveOnlyLatestRow(false);
+    }
+
+    @Test
+    public void testPartitionedUpdateChangingKeyDeletesOldKey() throws Exception {
+        assertUpdateChangingKeyDeletesOldKey(true);
+    }
+
+    @Test
+    public void testUnpartitionedUpdateChangingKeyDeletesOldKey() throws Exception {
+        assertUpdateChangingKeyDeletesOldKey(false);
+    }
+
+    private void assertUpdateChangingKeyDeletesOldKey(boolean partitioned) throws Exception {
+        Map<String, String> catalogOptions = new HashMap<>();
+        catalogOptions.put("type", "hadoop");
+        catalogOptions.put(
+                "warehouse",
+                new File(temporaryFolder.toFile(), UUID.randomUUID().toString()).toString());
+        catalogOptions.put("cache-enabled", "false");
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        IcebergWriter icebergWriter =
+                new IcebergWriter(
+                        catalogOptions,
+                        1,
+                        1,
+                        ZoneId.systemDefault(),
+                        0,
+                        UUID.randomUUID().toString(),
+                        UUID.randomUUID().toString(),
+                        new HashMap<>());
+
+        TableId tableId = TableId.parse("test.iceberg_table");
+        Schema.Builder schemaBuilder =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.BIGINT().notNull())
+                        .physicalColumn("region", DataTypes.VARCHAR(100).notNull())
+                        .primaryKey("id");
+        if (partitioned) {
+            schemaBuilder.partitionKey("region");
+        }
+        Schema schema = schemaBuilder.build();
+        CreateTableEvent createTableEvent = new CreateTableEvent(tableId, schema);
+        icebergMetadataApplier.applySchemaChange(createTableEvent);
+        icebergWriter.write(createTableEvent, null);
+
+        BinaryRecordDataGenerator generator =
+                new BinaryRecordDataGenerator(schema.getColumnDataTypes().toArray(new DataType[0]));
+        RecordData oldKey =
+                generator.generate(new Object[] {1L, BinaryStringData.fromString("north")});
+        RecordData newKey =
+                generator.generate(new Object[] {2L, BinaryStringData.fromString("north")});
+        IcebergCommitter committer = new IcebergCommitter(catalogOptions, new HashMap<>());
+
+        icebergWriter.write(DataChangeEvent.insertEvent(tableId, oldKey), null);
+        commit(committer, icebergWriter.prepareCommit());
+
+        // The upsert delete only covers the new key, so the old key needs an explicit delete.
+        icebergWriter.write(DataChangeEvent.updateEvent(tableId, oldKey, newKey), null);
+        Collection<WriteResultWrapper> writeResults = icebergWriter.prepareCommit();
+        Assertions.assertThat(countEqualityDeleteRecords(writeResults)).isEqualTo(2);
+        commit(committer, writeResults);
+        committer.close();
+
+        Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                .containsExactly("2, north");
+    }
+
+    @Test
+    void testWriteArrayColumnsFromCreateTableAndAddColumn() throws Exception {
+        Map<String, String> catalogOptions = new HashMap<>();
+        catalogOptions.put("type", "hadoop");
+        catalogOptions.put(
+                "warehouse",
+                new File(temporaryFolder.toFile(), UUID.randomUUID().toString()).toString());
+        catalogOptions.put("cache-enabled", "false");
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        IcebergWriter icebergWriter =
+                new IcebergWriter(
+                        catalogOptions,
+                        1,
+                        1,
+                        ZoneId.systemDefault(),
+                        0,
+                        UUID.randomUUID().toString(),
+                        UUID.randomUUID().toString(),
+                        new HashMap<>());
+
+        // MySQL SET columns are mapped to ARRAY<STRING> by the MySQL pipeline source.
+        TableId tableId = TableId.parse("test.items");
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.BIGINT().notNull())
+                        .physicalColumn("tags", DataTypes.ARRAY(DataTypes.STRING()))
+                        .physicalColumn("scores", DataTypes.ARRAY(DataTypes.INT()))
+                        .primaryKey("id")
+                        .build();
+        CreateTableEvent createTableEvent = new CreateTableEvent(tableId, schema);
+        icebergMetadataApplier.applySchemaChange(createTableEvent);
+        icebergWriter.write(createTableEvent, null);
+
+        BinaryRecordDataGenerator generator =
+                new BinaryRecordDataGenerator(schema.getColumnDataTypes().toArray(new DataType[0]));
+        icebergWriter.write(
+                DataChangeEvent.insertEvent(
+                        tableId,
+                        generator.generate(
+                                new Object[] {
+                                    1L,
+                                    new GenericArrayData(
+                                            new Object[] {
+                                                BinaryStringData.fromString("a"),
+                                                BinaryStringData.fromString("b")
+                                            }),
+                                    new GenericArrayData(new int[] {1, 2})
+                                })),
+                null);
+        icebergWriter.write(
+                DataChangeEvent.insertEvent(
+                        tableId, generator.generate(new Object[] {2L, null, null})),
+                null);
+
+        AddColumnEvent addColumnEvent =
+                new AddColumnEvent(
+                        tableId,
+                        Collections.singletonList(
+                                AddColumnEvent.last(
+                                        Column.physicalColumn(
+                                                "flags", DataTypes.ARRAY(DataTypes.STRING())))));
+        icebergMetadataApplier.applySchemaChange(addColumnEvent);
+        icebergWriter.write(addColumnEvent, null);
+        Schema evolvedSchema = SchemaUtils.applySchemaChangeEvent(schema, addColumnEvent);
+        generator =
+                new BinaryRecordDataGenerator(
+                        evolvedSchema.getColumnDataTypes().toArray(new DataType[0]));
+        icebergWriter.write(
+                DataChangeEvent.insertEvent(
+                        tableId,
+                        generator.generate(
+                                new Object[] {
+                                    3L,
+                                    new GenericArrayData(
+                                            new Object[] {BinaryStringData.fromString("c")}),
+                                    new GenericArrayData(new int[] {3}),
+                                    new GenericArrayData(
+                                            new Object[] {BinaryStringData.fromString("x"), null})
+                                })),
+                null);
+
+        IcebergCommitter committer = new IcebergCommitter(catalogOptions, new HashMap<>());
+        commit(committer, icebergWriter.prepareCommit());
+        committer.close();
+
+        Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                .containsExactlyInAnyOrder(
+                        "1, [a, b], [1, 2], null", "2, null, null, null", "3, [c], [3], [x, null]");
+    }
+
+    @Test
+    void testWriteAfterAddingArrayColumn() throws Exception {
+        Map<String, String> catalogOptions = new HashMap<>();
+        catalogOptions.put("type", "hadoop");
+        catalogOptions.put(
+                "warehouse",
+                new File(temporaryFolder.toFile(), UUID.randomUUID().toString()).toString());
+        catalogOptions.put("cache-enabled", "false");
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        IcebergWriter icebergWriter =
+                new IcebergWriter(
+                        catalogOptions,
+                        1,
+                        1,
+                        ZoneId.systemDefault(),
+                        0,
+                        UUID.randomUUID().toString(),
+                        UUID.randomUUID().toString(),
+                        new HashMap<>());
+
+        TableId tableId = TableId.parse("test.users");
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.BIGINT().notNull())
+                        .physicalColumn("name", DataTypes.STRING())
+                        .primaryKey("id")
+                        .build();
+        CreateTableEvent createTableEvent = new CreateTableEvent(tableId, schema);
+        icebergMetadataApplier.applySchemaChange(createTableEvent);
+        icebergWriter.write(createTableEvent, null);
+
+        // ALTER TABLE users ADD COLUMN roles SET('admin','editor') arrives as ARRAY<STRING>.
+        AddColumnEvent addColumnEvent =
+                new AddColumnEvent(
+                        tableId,
+                        Collections.singletonList(
+                                AddColumnEvent.last(
+                                        Column.physicalColumn(
+                                                "roles", DataTypes.ARRAY(DataTypes.STRING())))));
+        icebergMetadataApplier.applySchemaChange(addColumnEvent);
+        icebergWriter.write(addColumnEvent, null);
+        Schema evolvedSchema = SchemaUtils.applySchemaChangeEvent(schema, addColumnEvent);
+        BinaryRecordDataGenerator generator =
+                new BinaryRecordDataGenerator(
+                        evolvedSchema.getColumnDataTypes().toArray(new DataType[0]));
+        icebergWriter.write(
+                DataChangeEvent.insertEvent(
+                        tableId,
+                        generator.generate(
+                                new Object[] {
+                                    1L,
+                                    BinaryStringData.fromString("alice"),
+                                    new GenericArrayData(
+                                            new Object[] {
+                                                BinaryStringData.fromString("admin"),
+                                                BinaryStringData.fromString("editor")
+                                            })
+                                })),
+                null);
+
+        IcebergCommitter committer = new IcebergCommitter(catalogOptions, new HashMap<>());
+        commit(committer, icebergWriter.prepareCommit());
+        committer.close();
+
+        Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                .containsExactly("1, alice, [admin, editor]");
+    }
+
+    @Test
+    void testWriteArrayColumnAfterAlterToSameType() throws Exception {
+        Map<String, String> catalogOptions = new HashMap<>();
+        catalogOptions.put("type", "hadoop");
+        catalogOptions.put(
+                "warehouse",
+                new File(temporaryFolder.toFile(), UUID.randomUUID().toString()).toString());
+        catalogOptions.put("cache-enabled", "false");
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        IcebergWriter icebergWriter =
+                new IcebergWriter(
+                        catalogOptions,
+                        1,
+                        1,
+                        ZoneId.systemDefault(),
+                        0,
+                        UUID.randomUUID().toString(),
+                        UUID.randomUUID().toString(),
+                        new HashMap<>());
+
+        TableId tableId = TableId.parse("test.items");
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.BIGINT().notNull())
+                        .physicalColumn("tags", DataTypes.ARRAY(DataTypes.STRING()))
+                        .primaryKey("id")
+                        .build();
+        CreateTableEvent createTableEvent = new CreateTableEvent(tableId, schema);
+        icebergMetadataApplier.applySchemaChange(createTableEvent);
+        icebergWriter.write(createTableEvent, null);
+        BinaryRecordDataGenerator generator =
+                new BinaryRecordDataGenerator(schema.getColumnDataTypes().toArray(new DataType[0]));
+        icebergWriter.write(
+                DataChangeEvent.insertEvent(
+                        tableId,
+                        generator.generate(
+                                new Object[] {
+                                    1L,
+                                    new GenericArrayData(
+                                            new Object[] {BinaryStringData.fromString("a")})
+                                })),
+                null);
+        IcebergCommitter committer = new IcebergCommitter(catalogOptions, new HashMap<>());
+        commit(committer, icebergWriter.prepareCommit());
+
+        // ALTER TABLE items MODIFY tags SET('a', 'b', 'c') keeps the CDC type ARRAY<STRING>.
+        AlterColumnTypeEvent alterColumnTypeEvent =
+                new AlterColumnTypeEvent(
+                        tableId,
+                        Collections.singletonMap("tags", DataTypes.ARRAY(DataTypes.STRING())));
+        icebergMetadataApplier.applySchemaChange(alterColumnTypeEvent);
+        icebergWriter.write(alterColumnTypeEvent, null);
+        icebergWriter.write(
+                DataChangeEvent.insertEvent(
+                        tableId,
+                        generator.generate(
+                                new Object[] {
+                                    2L,
+                                    new GenericArrayData(
+                                            new Object[] {
+                                                BinaryStringData.fromString("b"),
+                                                BinaryStringData.fromString("c")
+                                            })
+                                })),
+                null);
+        commit(committer, icebergWriter.prepareCommit());
+        committer.close();
+
+        Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                .containsExactlyInAnyOrder("1, [a]", "2, [b, c]");
+    }
+
+    @Test
+    void testWriteArrayColumnAfterElementPromotion() throws Exception {
+        Map<String, String> catalogOptions = new HashMap<>();
+        catalogOptions.put("type", "hadoop");
+        catalogOptions.put(
+                "warehouse",
+                new File(temporaryFolder.toFile(), UUID.randomUUID().toString()).toString());
+        catalogOptions.put("cache-enabled", "false");
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        IcebergWriter icebergWriter =
+                new IcebergWriter(
+                        catalogOptions,
+                        1,
+                        1,
+                        ZoneId.systemDefault(),
+                        0,
+                        UUID.randomUUID().toString(),
+                        UUID.randomUUID().toString(),
+                        new HashMap<>());
+
+        TableId tableId = TableId.parse("test.items");
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.BIGINT().notNull())
+                        .physicalColumn("scores", DataTypes.ARRAY(DataTypes.INT().notNull()))
+                        .primaryKey("id")
+                        .build();
+        CreateTableEvent createTableEvent = new CreateTableEvent(tableId, schema);
+        icebergMetadataApplier.applySchemaChange(createTableEvent);
+        icebergWriter.write(createTableEvent, null);
+        BinaryRecordDataGenerator generator =
+                new BinaryRecordDataGenerator(schema.getColumnDataTypes().toArray(new DataType[0]));
+        icebergWriter.write(
+                DataChangeEvent.insertEvent(
+                        tableId,
+                        generator.generate(
+                                new Object[] {1L, new GenericArrayData(new int[] {1, 2})})),
+                null);
+        IcebergCommitter committer = new IcebergCommitter(catalogOptions, new HashMap<>());
+        commit(committer, icebergWriter.prepareCommit());
+
+        AlterColumnTypeEvent alterColumnTypeEvent =
+                new AlterColumnTypeEvent(
+                        tableId,
+                        Collections.singletonMap("scores", DataTypes.ARRAY(DataTypes.BIGINT())));
+        icebergMetadataApplier.applySchemaChange(alterColumnTypeEvent);
+        icebergWriter.write(alterColumnTypeEvent, null);
+        Schema evolvedSchema = SchemaUtils.applySchemaChangeEvent(schema, alterColumnTypeEvent);
+        generator =
+                new BinaryRecordDataGenerator(
+                        evolvedSchema.getColumnDataTypes().toArray(new DataType[0]));
+        icebergWriter.write(
+                DataChangeEvent.insertEvent(
+                        tableId,
+                        generator.generate(
+                                new Object[] {
+                                    2L, new GenericArrayData(new Object[] {3000000000L, null})
+                                })),
+                null);
+        commit(committer, icebergWriter.prepareCommit());
+        committer.close();
+
+        Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                .containsExactlyInAnyOrder("1, [1, 2]", "2, [3000000000, null]");
+    }
+
+    @Test
+    void testWriteNullAfterColumnBecomesNullable() throws Exception {
+        Map<String, String> catalogOptions = new HashMap<>();
+        catalogOptions.put("type", "hadoop");
+        catalogOptions.put(
+                "warehouse",
+                new File(temporaryFolder.toFile(), UUID.randomUUID().toString()).toString());
+        catalogOptions.put("cache-enabled", "false");
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        IcebergWriter icebergWriter =
+                new IcebergWriter(
+                        catalogOptions,
+                        1,
+                        1,
+                        ZoneId.systemDefault(),
+                        0,
+                        UUID.randomUUID().toString(),
+                        UUID.randomUUID().toString(),
+                        new HashMap<>());
+
+        TableId tableId = TableId.parse("test.users");
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.BIGINT().notNull())
+                        .physicalColumn("name", DataTypes.VARCHAR(255).notNull())
+                        .primaryKey("id")
+                        .build();
+        CreateTableEvent createTableEvent = new CreateTableEvent(tableId, schema);
+        icebergMetadataApplier.applySchemaChange(createTableEvent);
+        icebergWriter.write(createTableEvent, null);
+
+        BinaryRecordDataGenerator generator =
+                new BinaryRecordDataGenerator(schema.getColumnDataTypes().toArray(new DataType[0]));
+        icebergWriter.write(
+                DataChangeEvent.insertEvent(
+                        tableId,
+                        generator.generate(
+                                new Object[] {1L, BinaryStringData.fromString("alice")})),
+                null);
+        IcebergCommitter committer = new IcebergCommitter(catalogOptions, new HashMap<>());
+        commit(committer, icebergWriter.prepareCommit());
+
+        // ALTER TABLE users MODIFY name VARCHAR(255) NULL
+        AlterColumnTypeEvent alterColumnTypeEvent =
+                new AlterColumnTypeEvent(
+                        tableId, Collections.singletonMap("name", DataTypes.VARCHAR(255)));
+        icebergMetadataApplier.applySchemaChange(alterColumnTypeEvent);
+        icebergWriter.write(alterColumnTypeEvent, null);
+        Assertions.assertThat(
+                        catalog.loadTable(TableIdentifier.of("test", "users"))
+                                .schema()
+                                .findField("name")
+                                .isOptional())
+                .isTrue();
+
+        Schema evolvedSchema = SchemaUtils.applySchemaChangeEvent(schema, alterColumnTypeEvent);
+        generator =
+                new BinaryRecordDataGenerator(
+                        evolvedSchema.getColumnDataTypes().toArray(new DataType[0]));
+        icebergWriter.write(
+                DataChangeEvent.insertEvent(tableId, generator.generate(new Object[] {2L, null})),
+                null);
+        commit(committer, icebergWriter.prepareCommit());
+        committer.close();
+
+        Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                .containsExactlyInAnyOrder("1, alice", "2, null");
+    }
+
+    private void assertSamePartitionUpdatesLeaveOnlyLatestRow(boolean partitioned)
+            throws Exception {
+        Map<String, String> catalogOptions = new HashMap<>();
+        catalogOptions.put("type", "hadoop");
+        catalogOptions.put(
+                "warehouse",
+                new File(temporaryFolder.toFile(), UUID.randomUUID().toString()).toString());
+        catalogOptions.put("cache-enabled", "false");
+        Catalog catalog =
+                CatalogUtil.buildIcebergCatalog(
+                        "cdc-iceberg-catalog", catalogOptions, new Configuration());
+        IcebergMetadataApplier icebergMetadataApplier = new IcebergMetadataApplier(catalogOptions);
+        IcebergWriter icebergWriter =
+                new IcebergWriter(
+                        catalogOptions,
+                        1,
+                        1,
+                        ZoneId.systemDefault(),
+                        0,
+                        UUID.randomUUID().toString(),
+                        UUID.randomUUID().toString(),
+                        new HashMap<>());
+
+        TableId tableId = TableId.parse("test.iceberg_table");
+        Schema.Builder schemaBuilder =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.BIGINT().notNull())
+                        .physicalColumn("region", DataTypes.VARCHAR(100).notNull())
+                        .physicalColumn("name", DataTypes.VARCHAR(100))
+                        .primaryKey("id");
+        if (partitioned) {
+            schemaBuilder.partitionKey("region");
+        }
+        Schema schema = schemaBuilder.build();
+        CreateTableEvent createTableEvent = new CreateTableEvent(tableId, schema);
+        icebergMetadataApplier.applySchemaChange(createTableEvent);
+        icebergWriter.write(createTableEvent, null);
+
+        BinaryRecordDataGenerator generator =
+                new BinaryRecordDataGenerator(schema.getColumnDataTypes().toArray(new DataType[0]));
+        RecordData[] versions = new RecordData[4];
+        String[] names = {"a", "b", "c", "d"};
+        for (int i = 0; i < names.length; i++) {
+            versions[i] =
+                    generator.generate(
+                            new Object[] {
+                                1L,
+                                BinaryStringData.fromString("north"),
+                                BinaryStringData.fromString(names[i])
+                            });
+        }
+        RecordData other =
+                generator.generate(
+                        new Object[] {
+                            2L,
+                            BinaryStringData.fromString("north"),
+                            BinaryStringData.fromString("x")
+                        });
+        IcebergCommitter committer = new IcebergCommitter(catalogOptions, new HashMap<>());
+
+        // Checkpoint 1: insert, then update the same key twice before committing.
+        icebergWriter.write(DataChangeEvent.insertEvent(tableId, versions[0]), null);
+        icebergWriter.write(DataChangeEvent.insertEvent(tableId, other), null);
+        icebergWriter.write(DataChangeEvent.updateEvent(tableId, versions[0], versions[1]), null);
+        icebergWriter.write(DataChangeEvent.updateEvent(tableId, versions[1], versions[2]), null);
+        commit(committer, icebergWriter.prepareCommit());
+        Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                .containsExactlyInAnyOrder("1, north, c", "2, north, x");
+
+        // Checkpoint 2: update a row that only exists in an already committed data file. The
+        // upsert delete of the after-image key already covers it, so no second delete is written.
+        icebergWriter.write(DataChangeEvent.updateEvent(tableId, versions[2], versions[3]), null);
+        Collection<WriteResultWrapper> writeResults = icebergWriter.prepareCommit();
+        Assertions.assertThat(countEqualityDeleteRecords(writeResults)).isEqualTo(1);
+        commit(committer, writeResults);
+        Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                .containsExactlyInAnyOrder("1, north, d", "2, north, x");
+
+        // Checkpoint 3: delete after the updates.
+        icebergWriter.write(DataChangeEvent.deleteEvent(tableId, versions[3]), null);
+        commit(committer, icebergWriter.prepareCommit());
+        committer.close();
+        Assertions.assertThat(fetchTableContent(catalog, tableId, null))
+                .containsExactly("2, north, x");
+    }
+
+    private static void commit(
+            IcebergCommitter committer, Collection<WriteResultWrapper> writeResults)
+            throws Exception {
+        committer.commit(
+                writeResults.stream().map(MockCommitRequestImpl::new).collect(Collectors.toList()));
+    }
+
+    private static long countEqualityDeleteRecords(Collection<WriteResultWrapper> writeResults) {
+        return writeResults.stream()
+                .flatMap(result -> Arrays.stream(result.getWriteResult().deleteFiles()))
+                .filter(file -> file.content() == FileContent.EQUALITY_DELETES)
+                .mapToLong(DeleteFile::recordCount)
+                .sum();
     }
 
     private static long countSnapshots(Table table) {

@@ -323,6 +323,12 @@ public class MySqlSourceBuilder<T> {
         return this;
     }
 
+    public MySqlSourceBuilder<T> scanRateLimitRecordsPerSecond(
+            double scanRateLimitRecordsPerSecond) {
+        this.configFactory.scanRateLimitRecordsPerSecond(scanRateLimitRecordsPerSecond);
+        return this;
+    }
+
     /**
      * When reading a table snapshot, the rows of captured tables will be filtered using the
      * specified SQL WHERE clause during the snapshot query. Binlog events, including snapshot

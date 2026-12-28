@@ -88,6 +88,8 @@ public class MySqlSourceConfig implements Serializable {
     private final MySqlConnectorConfig dbzMySqlConfig;
     private final boolean treatTinyInt1AsBoolean;
 
+    private final double scanRateLimitRecordsPerSecond;
+
     MySqlSourceConfig(
             String hostname,
             int port,
@@ -121,6 +123,7 @@ public class MySqlSourceConfig implements Serializable {
             boolean useLegacyJsonFormat,
             boolean assignUnboundedChunkFirst,
             boolean releaseSnapshotMetadataEnabled,
+            double scanRateLimitRecordsPerSecond,
             Map<String, String> snapshotFilters) {
         this.hostname = checkNotNull(hostname);
         this.port = port;
@@ -170,6 +173,7 @@ public class MySqlSourceConfig implements Serializable {
         this.useLegacyJsonFormat = useLegacyJsonFormat;
         this.assignUnboundedChunkFirst = assignUnboundedChunkFirst;
         this.releaseSnapshotMetadataEnabled = releaseSnapshotMetadataEnabled;
+        this.scanRateLimitRecordsPerSecond = scanRateLimitRecordsPerSecond;
         this.snapshotFilters = Collections.unmodifiableMap(new LinkedHashMap<>(snapshotFilters));
     }
 
@@ -315,6 +319,10 @@ public class MySqlSourceConfig implements Serializable {
 
     public boolean isTreatTinyInt1AsBoolean() {
         return treatTinyInt1AsBoolean;
+    }
+
+    public double getScanRateLimitRecordsPerSecond() {
+        return scanRateLimitRecordsPerSecond;
     }
 
     @Nullable
