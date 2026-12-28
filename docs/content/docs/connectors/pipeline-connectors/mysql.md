@@ -432,6 +432,10 @@ The filters do not apply to binlog events, including events between the low and 
 
 When `scan.incremental.snapshot.backfill.skip` is `true`, the snapshot contains the rows matched by the SELECT queries, and changes made during the snapshot are emitted later as unfiltered binlog events. Subsequent binlog events are always captured for all rows, regardless of the filters.
 
+In `initial` mode, suppose the snapshot filter is `amount >= 100`. A row with `amount = 50` is absent from the snapshot. If its amount later changes to 80 and the row is then deleted, downstream consumers receive an `UPDATE` and a `DELETE` without ever receiving an `INSERT` for that row.
+
+Keep snapshot filters unchanged when restoring an unfinished snapshot from a checkpoint or savepoint. Changing them during recovery is unsupported. Completed splits retain the previous selection, while remaining splits may use the new filters. Start a fresh snapshot to apply new filters consistently.
+
 For example, to read only orders placed after 2024-01-01 from `mydb.orders` and only active users from `mydb.users`:
 
 ```yaml

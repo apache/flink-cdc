@@ -20,6 +20,7 @@ package org.apache.flink.cdc.connectors.mysql.table;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.cdc.connectors.mysql.source.MySqlSource;
+import org.apache.flink.cdc.connectors.mysql.source.MySqlSourceBuilder;
 import org.apache.flink.cdc.debezium.DebeziumDeserializationSchema;
 import org.apache.flink.cdc.debezium.DebeziumSourceFunction;
 import org.apache.flink.cdc.debezium.table.MetadataConverter;
@@ -214,7 +215,7 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                         .setAppendOnly(appendOnly)
                         .build();
         if (enableParallelRead) {
-            MySqlSource<RowData> parallelSource =
+            MySqlSourceBuilder<RowData> builder =
                     MySqlSource.<RowData>builder()
                             .hostname(hostname)
                             .port(port)
@@ -247,12 +248,12 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                             .skipSnapshotBackfill(skipSnapshotBackFill)
                             .parseOnLineSchemaChanges(parseOnlineSchemaChanges)
                             .useLegacyJsonFormat(useLegacyJsonFormat)
-                            .assignUnboundedChunkFirst(assignUnboundedChunkFirst)
-                            .snapshotFilters(
-                                    escapeDot(database) + "." + escapeDot(tableName),
-                                    snapshotFilter)
-                            .build();
-            return SourceProvider.of(parallelSource);
+                            .assignUnboundedChunkFirst(assignUnboundedChunkFirst);
+            if (snapshotFilter != null) {
+                // Debezium already selected the tables using the original SQL regular expressions.
+                builder.snapshotFilters("\\.*.\\.*", snapshotFilter);
+            }
+            return SourceProvider.of(builder.build());
         } else {
             org.apache.flink.cdc.connectors.mysql.MySqlSource.Builder<RowData> builder =
                     org.apache.flink.cdc.connectors.mysql.MySqlSource.<RowData>builder()
@@ -453,9 +454,5 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
             }
         }
         return newDbzProperties;
-    }
-
-    private String escapeDot(String str) {
-        return str.replace(".", "\\.");
     }
 }

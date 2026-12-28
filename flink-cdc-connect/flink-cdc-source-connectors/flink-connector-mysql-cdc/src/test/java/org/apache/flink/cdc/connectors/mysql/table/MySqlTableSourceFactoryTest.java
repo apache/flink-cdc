@@ -17,6 +17,9 @@
 
 package org.apache.flink.cdc.connectors.mysql.table;
 
+import org.apache.flink.api.common.typeinfo.TypeInformation;
+import org.apache.flink.cdc.connectors.mysql.source.MySqlSource;
+import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.debezium.utils.ResolvedSchemaUtils;
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.Configuration;
@@ -29,11 +32,19 @@ import org.apache.flink.table.catalog.ResolvedCatalogTable;
 import org.apache.flink.table.catalog.ResolvedSchema;
 import org.apache.flink.table.catalog.UniqueConstraint;
 import org.apache.flink.table.connector.source.DynamicTableSource;
+import org.apache.flink.table.connector.source.ScanTableSource;
+import org.apache.flink.table.connector.source.SourceProvider;
+import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.factories.Factory;
 import org.apache.flink.table.factories.FactoryUtil;
+import org.apache.flink.table.types.DataType;
 
+import io.debezium.relational.TableId;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import java.time.Duration;
 import java.time.ZoneId;
@@ -897,5 +908,50 @@ class MySqlTableSourceFactoryTest {
 
     private static DynamicTableSource createTableSource(Map<String, String> options) {
         return createTableSource(SCHEMA, options);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "   "})
+    void testBlankSnapshotFilter(String filter) {
+        Map<String, String> options = getAllOptions();
+        options.put("scan.snapshot.filter", filter);
+        options.put("scan.incremental.snapshot.enabled", "true");
+        Assertions.assertThatThrownBy(() -> createTableSource(options))
+                .hasStackTraceContaining("scan.snapshot.filter")
+                .hasStackTraceContaining("blank");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSnapshotFilterPreservesTablePatterns(boolean filtered) {
+        checkTablePattern("orders\\.2024", "orders.2024", filtered);
+        checkTablePattern("orders(\\.bak)?", "orders.bak", filtered);
+        checkTablePattern("orders(\\.bak)?", "orders", filtered);
+    }
+
+    private void checkTablePattern(String pattern, String table, boolean filtered) {
+        Map<String, String> options = getAllOptions();
+        options.put("table-name", pattern);
+        options.put("scan.incremental.snapshot.enabled", "true");
+        if (filtered) {
+            options.put("scan.snapshot.filter", "id > 1");
+        }
+        ScanTableSource source = (ScanTableSource) createTableSource(options);
+        ScanTableSource.ScanContext context = Mockito.mock(ScanTableSource.ScanContext.class);
+        Mockito.doReturn(TypeInformation.of(RowData.class))
+                .when(context)
+                .createTypeInformation(Mockito.any(DataType.class));
+        SourceProvider provider = (SourceProvider) source.getScanRuntimeProvider(context);
+        MySqlSourceConfig config =
+                ((MySqlSource<?>) provider.createSource()).getConfigFactory().createConfig(0);
+        TableId id = new TableId(MY_DATABASE, null, table);
+        Assertions.assertThat(config.getTableFilter().test(id)).isTrue();
+        Assertions.assertThat(
+                        config.getTableFilter().test(new TableId(MY_DATABASE, null, "ordersXbak")))
+                .isFalse();
+        if (!filtered) {
+            Assertions.assertThat(config.getSnapshotFilters()).isEmpty();
+        }
+        Assertions.assertThat(config.getSnapshotFilter(id)).isEqualTo(filtered ? "id > 1" : null);
     }
 }

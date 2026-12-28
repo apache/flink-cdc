@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.mysql.source.assigners;
 
+import org.apache.flink.cdc.connectors.mysql.schema.MySqlSchema;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfigFactory;
 import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
@@ -24,10 +25,15 @@ import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
 import io.debezium.config.Configuration;
 import io.debezium.jdbc.JdbcConfiguration;
 import io.debezium.jdbc.JdbcConnection;
+import io.debezium.relational.Column;
+import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
+import io.debezium.relational.history.TableChanges;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.lang.reflect.Field;
 import java.sql.SQLException;
 import java.time.ZoneId;
 import java.util.Collections;
@@ -140,5 +146,45 @@ class MySqlChunkSplitterTest {
         // when queryNextChunkMax returns null, nextChunkEnd should also return null
         // instead of propagating the null further and causing errors
         Assertions.assertThat(result).isNull();
+    }
+
+    @Test
+    void testUnfilteredSplitPlanningUsesOnlyMinMaxAndTableStatus() throws Exception {
+        MySqlSourceConfig config =
+                new MySqlSourceConfigFactory()
+                        .hostname("localhost")
+                        .username("user")
+                        .password("password")
+                        .databaseList("db")
+                        .tableList("db.orders")
+                        .serverTimeZone("UTC")
+                        .createConfig(0);
+        TableId tableId = TableId.parse("db.orders");
+        Table table =
+                Table.editor()
+                        .tableId(tableId)
+                        .addColumn(Column.editor().name("id").type("INT").create())
+                        .setPrimaryKeyNames("id")
+                        .create();
+        MySqlSchema schema = Mockito.mock(MySqlSchema.class);
+        JdbcConnection jdbc = Mockito.mock(JdbcConnection.class);
+        Mockito.when(schema.getTableSchema(null, jdbc, tableId))
+                .thenReturn(
+                        new TableChanges.TableChange(TableChanges.TableChangeType.CREATE, table));
+        String minMax = "SELECT MIN(`id`), MAX(`id`) FROM `db`.`orders`";
+        String status = "SHOW TABLE STATUS LIKE 'orders';";
+        Mockito.when(jdbc.queryAndMap(Mockito.eq(minMax), Mockito.any()))
+                .thenReturn(new Object[] {1, 10});
+        Mockito.when(jdbc.queryAndMap(Mockito.eq(status), Mockito.any())).thenReturn(10L);
+
+        MySqlChunkSplitter splitter = new MySqlChunkSplitter(schema, config);
+        Field connection = MySqlChunkSplitter.class.getDeclaredField("jdbcConnection");
+        connection.setAccessible(true);
+        connection.set(splitter, jdbc);
+        Assertions.assertThat(splitter.splitChunks(null, tableId)).hasSize(1);
+        Mockito.verify(jdbc).queryAndMap(Mockito.eq(minMax), Mockito.any());
+        Mockito.verify(jdbc).execute("USE `db`;");
+        Mockito.verify(jdbc).queryAndMap(Mockito.eq(status), Mockito.any());
+        Mockito.verifyNoMoreInteractions(jdbc);
     }
 }

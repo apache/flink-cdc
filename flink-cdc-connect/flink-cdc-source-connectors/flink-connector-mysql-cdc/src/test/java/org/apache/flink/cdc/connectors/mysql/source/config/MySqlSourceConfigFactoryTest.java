@@ -17,7 +17,7 @@
 
 package org.apache.flink.cdc.connectors.mysql.source.config;
 
-import org.apache.flink.cdc.connectors.mysql.source.utils.SnapshotFilterUtils;
+import org.apache.flink.cdc.connectors.mysql.source.MySqlSource;
 
 import io.debezium.relational.TableId;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -59,17 +59,12 @@ class MySqlSourceConfigFactoryTest {
         assertThat(specificFirst.isReleaseSnapshotMetadataEnabled())
                 .isEqualTo(releaseSnapshotMetadataEnabled);
         TableId tableId = TableId.parse("db.order_1");
-        assertThat(SnapshotFilterUtils.getSnapshotFilter(broadFirst.getSnapshotFilters(), tableId))
-                .isEqualTo("id > 100");
-        assertThat(
-                        SnapshotFilterUtils.getSnapshotFilter(
-                                specificFirst.getSnapshotFilters(), tableId))
-                .isEqualTo("id > 200");
+        assertThat(broadFirst.getSnapshotFilter(tableId)).isEqualTo("id > 100");
+        assertThat(specificFirst.getSnapshotFilter(tableId)).isEqualTo("id > 200");
 
         // Creating a config snapshots the rules instead of retaining the mutable factory map.
         factory.snapshotFilters("db.order_[0-9]+", "id > 300");
-        assertThat(SnapshotFilterUtils.getSnapshotFilter(broadFirst.getSnapshotFilters(), tableId))
-                .isEqualTo("id > 100");
+        assertThat(broadFirst.getSnapshotFilter(tableId)).isEqualTo("id > 100");
         assertThatThrownBy(() -> broadFirst.getSnapshotFilters().put("db.other", "id > 400"))
                 .isInstanceOf(UnsupportedOperationException.class);
     }
@@ -82,5 +77,13 @@ class MySqlSourceConfigFactoryTest {
                 .databaseList("db")
                 .tableList("db.order_1")
                 .serverTimeZone("UTC");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "   "})
+    void testBlankSnapshotFilter(String filter) {
+        assertThatThrownBy(() -> MySqlSource.builder().snapshotFilters("db.orders", filter))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("blank");
     }
 }

@@ -542,8 +542,8 @@ class MySqlSourceITCase extends MySqlSourceTestBase {
     void testSnapshotFilters(String tableName, String chunkColumnName) throws Exception {
         customDatabase.createAndInitialize();
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-        env.setParallelism(DEFAULT_PARALLELISM);
-        env.enableCheckpointing(5000L);
+        env.setParallelism(1);
+        env.enableCheckpointing(1000L);
         RestartStrategyUtils.configureFixedDelayRestartStrategy(env, 1, 0);
 
         // Filter user with `id > 200`
@@ -573,21 +573,66 @@ class MySqlSourceITCase extends MySqlSourceTestBase {
         iterator.setJobClient(jobClient);
         JobID jobId = jobClient.getJobID();
 
-        // Trigger failover once some snapshot records has been sent by sleeping source
-        if (iterator.hasNext()) {
+        try {
+            // With two rows per split, four checkpointed rows span multiple finished splits.
+            List<String> rows = new ArrayList<>(fetchRowData(iterator, 4));
             triggerFailover(
                     FailoverType.JM,
                     jobId,
                     miniClusterResource.get().getMiniCluster(),
                     () -> sleepMs(100));
+            rows.addAll(fetchRowData(iterator, expectedSnapshotData.length - rows.size()));
+            assertThat(rows).containsExactlyInAnyOrder(expectedSnapshotData);
+            assertThat(hasNextData(iterator)).isFalse();
+        } finally {
+            jobClient.cancel().get();
         }
+    }
 
-        // Check all snapshot records are sent with exactly-once semantics
-        assertEqualsInAnyOrder(
-                Arrays.asList(expectedSnapshotData),
-                fetchRowData(iterator, expectedSnapshotData.length));
-        Assertions.assertThat(hasNextData(iterator)).isFalse();
-        jobClient.cancel().get();
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testChangesAfterSnapshot(boolean filtered) throws Exception {
+        customDatabase.createAndInitialize();
+        TestTable table = new TestTable(customDatabase, "customers", TestTableSchemas.CUSTOMERS);
+        String tableId = table.getTableId();
+        try (MySqlConnection connection = getConnection()) {
+            connection.execute("DELETE FROM " + tableId + " WHERE id NOT IN (101, 102)");
+            StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+            env.setParallelism(1);
+            MySqlSourceBuilder<RowData> builder =
+                    MySqlSource.<RowData>builder()
+                            .hostname(customDatabase.getHost())
+                            .port(customDatabase.getDatabasePort())
+                            .username(customDatabase.getUsername())
+                            .password(customDatabase.getPassword())
+                            .serverTimeZone("UTC")
+                            .databaseList(customDatabase.getDatabaseName())
+                            .tableList(tableId)
+                            .deserializer(table.getDeserializer())
+                            .startupOptions(StartupOptions.initial());
+            if (filtered) {
+                builder.snapshotFilters(tableId, "id > 101");
+            }
+            try (CloseableIterator<RowData> iterator =
+                    env.fromSource(builder.build(), WatermarkStrategy.noWatermarks(), "Customers")
+                            .executeAndCollect()) {
+                List<String> expected = new ArrayList<>();
+                expected.add("+I[102, user_2, Shanghai, 123567891234]");
+                if (!filtered) {
+                    expected.add("+I[101, user_1, Shanghai, 123567891234]");
+                }
+                assertThat(fetchRowData(iterator, expected.size(), table::stringify))
+                        .containsExactlyInAnyOrderElementsOf(expected);
+                connection.execute(
+                        "UPDATE " + tableId + " SET address = 'Paris' WHERE id = 101",
+                        "DELETE FROM " + tableId + " WHERE id = 101");
+                assertThat(fetchRowData(iterator, 3, table::stringify))
+                        .containsExactly(
+                                "-U[101, user_1, Shanghai, 123567891234]",
+                                "+U[101, user_1, Paris, 123567891234]",
+                                "-D[101, user_1, Paris, 123567891234]");
+            }
+        }
     }
 
     @ParameterizedTest
@@ -1332,34 +1377,40 @@ class MySqlSourceITCase extends MySqlSourceTestBase {
                                         MySqlDeserializationConverterFactory.instance())
                                 .build(),
                         1000L);
-        return MySqlSource.<RowData>builder()
-                .hostname(MYSQL_CONTAINER.getHost())
-                .port(MYSQL_CONTAINER.getDatabasePort())
-                .databaseList(customDatabase.getDatabaseName())
-                .tableList(getTableId(tableName))
-                .username(customDatabase.getUsername())
-                .password(customDatabase.getPassword())
-                .serverTimeZone("UTC")
-                .serverId(getServerId())
-                .splitSize(8096)
-                .splitMetaGroupSize(1000)
-                .distributionFactorUpper(1000.0d)
-                .distributionFactorLower(0.05d)
-                .fetchSize(1024)
-                .connectTimeout(Duration.ofSeconds(30))
-                .connectMaxRetries(3)
-                .connectionPoolSize(20)
-                .debeziumProperties(new Properties())
-                .startupOptions(StartupOptions.initial())
-                .deserializer(deserializer)
-                .scanNewlyAddedTableEnabled(false)
-                .jdbcProperties(new Properties())
-                .heartbeatInterval(Duration.ofSeconds(30))
-                .chunkKeyColumn(
-                        new ObjectPath(customDatabase.getDatabaseName(), tableName),
-                        chunkColumnName)
-                .snapshotFilters(customDatabase.getDatabaseName() + "." + tableName, snapshotFilter)
-                .build();
+        MySqlSourceBuilder<RowData> builder =
+                MySqlSource.<RowData>builder()
+                        .hostname(MYSQL_CONTAINER.getHost())
+                        .port(MYSQL_CONTAINER.getDatabasePort())
+                        .databaseList(customDatabase.getDatabaseName())
+                        .tableList(getTableId(tableName))
+                        .username(customDatabase.getUsername())
+                        .password(customDatabase.getPassword())
+                        .serverTimeZone("UTC")
+                        .serverId(getServerId())
+                        .splitMetaGroupSize(1000)
+                        .distributionFactorLower(0.05d)
+                        .fetchSize(1024)
+                        .connectTimeout(Duration.ofSeconds(30))
+                        .connectMaxRetries(3)
+                        .connectionPoolSize(20)
+                        .debeziumProperties(new Properties())
+                        .startupOptions(StartupOptions.initial())
+                        .deserializer(deserializer)
+                        .scanNewlyAddedTableEnabled(false)
+                        .jdbcProperties(new Properties())
+                        .heartbeatInterval(Duration.ofSeconds(30))
+                        .chunkKeyColumn(
+                                new ObjectPath(customDatabase.getDatabaseName(), tableName),
+                                chunkColumnName);
+        if (snapshotFilter == null) {
+            builder.splitSize(8096).distributionFactorUpper(1000.0d);
+        } else {
+            builder.splitSize(2)
+                    .distributionFactorUpper(1.0d)
+                    .snapshotFilters(
+                            customDatabase.getDatabaseName() + "." + tableName, snapshotFilter);
+        }
+        return builder.build();
     }
 
     private void testMySqlParallelSource(

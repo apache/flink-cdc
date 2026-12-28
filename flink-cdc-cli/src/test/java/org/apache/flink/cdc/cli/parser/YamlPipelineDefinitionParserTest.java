@@ -702,7 +702,7 @@ class YamlPipelineDefinitionParserTest {
                             Configuration.fromMap(
                                     ImmutableMap.<String, Object>builder()
                                             .put("host", "localhost")
-                                            .put("port", 3306)
+                                            .put("port", "3306")
                                             .put("username", "admin")
                                             .put("password", "pass")
                                             .put(
@@ -711,7 +711,7 @@ class YamlPipelineDefinitionParserTest {
                                             .put(
                                                     "chunk-column",
                                                     "app_order_.*:id,web_order:product_id")
-                                            .put("capture-new-tables", true)
+                                            .put("capture-new-tables", "true")
                                             .put(
                                                     "scan.snapshot.filters",
                                                     ImmutableList.of(
@@ -859,7 +859,7 @@ class YamlPipelineDefinitionParserTest {
                             Configuration.fromMap(
                                     ImmutableMap.<String, Object>builder()
                                             .put("host", "localhost")
-                                            .put("port", 3306)
+                                            .put("port", "3306")
                                             .put("username", "admin")
                                             .put("password", "pass")
                                             .put(
@@ -868,7 +868,7 @@ class YamlPipelineDefinitionParserTest {
                                             .put(
                                                     "chunk-column",
                                                     "app_order_.*:id,web_order:product_id")
-                                            .put("capture-new-tables", true)
+                                            .put("capture-new-tables", "true")
                                             .put(
                                                     "scan.snapshot.filters",
                                                     ImmutableList.of(
@@ -956,7 +956,7 @@ class YamlPipelineDefinitionParserTest {
                             Configuration.fromMap(
                                     ImmutableMap.<String, Object>builder()
                                             .put("host", "localhost")
-                                            .put("port", 3306)
+                                            .put("port", "3306")
                                             .put("username", "admin")
                                             .put("password", "pass")
                                             .put(
@@ -1019,7 +1019,7 @@ class YamlPipelineDefinitionParserTest {
                             Configuration.fromMap(
                                     ImmutableMap.<String, Object>builder()
                                             .put("host", "localhost")
-                                            .put("port", 3306)
+                                            .put("port", "3306")
                                             .put("username", "admin")
                                             .put("password", "pass")
                                             .put(
@@ -1028,7 +1028,7 @@ class YamlPipelineDefinitionParserTest {
                                             .put(
                                                     "chunk-column",
                                                     "app_order_.*:id,web_order:product_id")
-                                            .put("capture-new-tables", true)
+                                            .put("capture-new-tables", "true")
                                             .build())),
                     new SinkDef(
                             "kafka",
@@ -1205,9 +1205,9 @@ class YamlPipelineDefinitionParserTest {
                             Configuration.fromMap(
                                     ImmutableMap.<String, Object>builder()
                                             .put("hostname", "localhost")
-                                            .put("port", 3306)
+                                            .put("port", "3306")
                                             .put("username", "root")
-                                            .put("password", 123456)
+                                            .put("password", "123456")
                                             .put("tables", "mydb.\\.*")
                                             .put("server-id", "5400-5404")
                                             .put("server-time-zone", "UTC")
@@ -1274,5 +1274,19 @@ class YamlPipelineDefinitionParserTest {
                 + name
                 + "\n"
                 + (udfBody.isEmpty() ? "" : "      " + udfBody);
+    }
+
+    @Test
+    void testScalarSourceOptionsRemainStrings() throws Exception {
+        SourceDef source =
+                new YamlPipelineDefinitionParser()
+                        .parse(
+                                "source:\n  type: mysql\n  name: 123\n  port: 3306\n  enabled: true\nsink:\n  type: values\n",
+                                new Configuration())
+                        .getSource();
+        assertThat(source.getName()).contains("123");
+        assertThat(source.getConfig())
+                .isEqualTo(
+                        Configuration.fromMap(ImmutableMap.of("port", "3306", "enabled", "true")));
     }
 }

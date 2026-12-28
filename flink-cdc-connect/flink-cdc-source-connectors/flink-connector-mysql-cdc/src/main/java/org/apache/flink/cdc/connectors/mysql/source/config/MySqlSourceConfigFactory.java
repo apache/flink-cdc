@@ -362,6 +362,9 @@ public class MySqlSourceConfigFactory implements Serializable {
      * backfill, are not filtered. The first matching table pattern in insertion order wins.
      */
     public MySqlSourceConfigFactory snapshotFilters(String table, String filter) {
+        if (filter == null || filter.isBlank()) {
+            throw new IllegalArgumentException("Snapshot filter must not be null or blank.");
+        }
         this.snapshotFilters.put(table, filter);
         return this;
     }
@@ -377,7 +380,7 @@ public class MySqlSourceConfigFactory implements Serializable {
      * pattern does not change its position.
      */
     public MySqlSourceConfigFactory snapshotFilters(Map<String, String> snapshotFilters) {
-        this.snapshotFilters.putAll(snapshotFilters);
+        snapshotFilters.forEach(this::snapshotFilters);
         return this;
     }
 

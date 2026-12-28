@@ -127,7 +127,7 @@ public class MySqlTableSourceFactory implements DynamicTableSourceFactory {
                     MySqlSourceOptions.CONNECT_TIMEOUT, connectTimeout, Duration.ofMillis(250));
         }
 
-        validateSnapshotFilterWithParallelRead(snapshotFilter, enableParallelRead);
+        validateSnapshotFilter(snapshotFilter, enableParallelRead);
 
         OptionUtils.printOptions(IDENTIFIER, config.toMap());
 
@@ -394,16 +394,18 @@ public class MySqlTableSourceFactory implements DynamicTableSourceFactory {
                         distributionFactorLower));
     }
 
-    /**
-     * Checks that snapshot filter is only used when parallel read is enabled.
-     *
-     * @param snapshotFilter The snapshot filter expression
-     * @param enableParallelRead Whether parallel read is enabled
-     * @throws ValidationException If snapshot filter is set but parallel read is disabled
-     */
-    private void validateSnapshotFilterWithParallelRead(
+    private void validateSnapshotFilter(
             @Nullable String snapshotFilter, boolean enableParallelRead) {
-        if (snapshotFilter != null && !snapshotFilter.isEmpty() && !enableParallelRead) {
+        if (snapshotFilter == null) {
+            return;
+        }
+        if (snapshotFilter.isBlank()) {
+            throw new ValidationException(
+                    "Option '"
+                            + MySqlSourceOptions.SCAN_SNAPSHOT_FILTER.key()
+                            + "' must not be blank.");
+        }
+        if (!enableParallelRead) {
             throw new ValidationException(
                     String.format(
                             "Option '%s' can only be used when '%s' is enabled. "

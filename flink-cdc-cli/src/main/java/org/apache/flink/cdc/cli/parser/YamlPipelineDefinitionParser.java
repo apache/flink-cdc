@@ -212,8 +212,18 @@ public class YamlPipelineDefinitionParser implements PipelineDefinitionParser {
     }
 
     private SourceDef toSourceDef(JsonNode sourceNode) {
-        Map<String, Object> sourceMap =
-                mapper.convertValue(sourceNode, new TypeReference<Map<String, Object>>() {});
+        Map<String, Object> sourceMap = new LinkedHashMap<>();
+        sourceNode
+                .fields()
+                .forEachRemaining(
+                        entry -> {
+                            JsonNode value = entry.getValue();
+                            sourceMap.put(
+                                    entry.getKey(),
+                                    value.isContainerNode()
+                                            ? mapper.convertValue(value, Object.class)
+                                            : mapper.convertValue(value, String.class));
+                        });
 
         // "type" field is required
         String type =

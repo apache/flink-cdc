@@ -25,24 +25,24 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** Unit test for {@link org.apache.flink.cdc.connectors.mysql.source.utils.SnapshotFilterUtils}. */
-class SnapshotFilterUtilsTest {
+/**
+ * Unit test for {@link org.apache.flink.cdc.connectors.mysql.source.utils.SnapshotFilterMatcher}.
+ */
+class SnapshotFilterMatcherTest {
 
     @Test
     void testGetSnapshotFilter() {
         Map<String, String> map = new HashMap<>();
         map.put("db.user", "id > 100");
         map.put("db.order_[0-9]+", "id > 200");
-        Assertions.assertThat(SnapshotFilterUtils.getSnapshotFilter(map, TableId.parse("db.user")))
+        SnapshotFilterMatcher mapMatcher = new SnapshotFilterMatcher(map);
+        Assertions.assertThat(mapMatcher.getSnapshotFilter(TableId.parse("db.user")))
                 .isEqualTo("id > 100");
-        Assertions.assertThat(
-                        SnapshotFilterUtils.getSnapshotFilter(map, TableId.parse("db.order_1")))
+        Assertions.assertThat(mapMatcher.getSnapshotFilter(TableId.parse("db.order_1")))
                 .isEqualTo("id > 200");
-        Assertions.assertThat(
-                        SnapshotFilterUtils.getSnapshotFilter(map, TableId.parse("db.order_2")))
+        Assertions.assertThat(mapMatcher.getSnapshotFilter(TableId.parse("db.order_2")))
                 .isEqualTo("id > 200");
-        Assertions.assertThat(SnapshotFilterUtils.getSnapshotFilter(map, TableId.parse("db.shop")))
-                .isNull();
+        Assertions.assertThat(mapMatcher.getSnapshotFilter(TableId.parse("db.shop"))).isNull();
     }
 
     @Test
@@ -52,16 +52,14 @@ class SnapshotFilterUtilsTest {
         map.put("db.table_a", "id > 100");
         map.put("db.table_b", "id > 200");
         map.put("db.table_c", "id > 300");
+        SnapshotFilterMatcher mapMatcher = new SnapshotFilterMatcher(map);
 
         // Verify each table matches its corresponding filter
-        Assertions.assertThat(
-                        SnapshotFilterUtils.getSnapshotFilter(map, TableId.parse("db.table_a")))
+        Assertions.assertThat(mapMatcher.getSnapshotFilter(TableId.parse("db.table_a")))
                 .isEqualTo("id > 100");
-        Assertions.assertThat(
-                        SnapshotFilterUtils.getSnapshotFilter(map, TableId.parse("db.table_b")))
+        Assertions.assertThat(mapMatcher.getSnapshotFilter(TableId.parse("db.table_b")))
                 .isEqualTo("id > 200");
-        Assertions.assertThat(
-                        SnapshotFilterUtils.getSnapshotFilter(map, TableId.parse("db.table_c")))
+        Assertions.assertThat(mapMatcher.getSnapshotFilter(TableId.parse("db.table_c")))
                 .isEqualTo("id > 300");
 
         // Test with regex patterns - non-overlapping patterns
@@ -69,17 +67,13 @@ class SnapshotFilterUtilsTest {
         regexMap.put("db.order_[0-9]+", "id > 100");
         regexMap.put("db.user_[0-9]+", "id > 200");
         regexMap.put("db.product_[0-9]+", "id > 300");
+        SnapshotFilterMatcher regexMapMatcher = new SnapshotFilterMatcher(regexMap);
 
-        Assertions.assertThat(
-                        SnapshotFilterUtils.getSnapshotFilter(
-                                regexMap, TableId.parse("db.order_1")))
+        Assertions.assertThat(regexMapMatcher.getSnapshotFilter(TableId.parse("db.order_1")))
                 .isEqualTo("id > 100");
-        Assertions.assertThat(
-                        SnapshotFilterUtils.getSnapshotFilter(regexMap, TableId.parse("db.user_2")))
+        Assertions.assertThat(regexMapMatcher.getSnapshotFilter(TableId.parse("db.user_2")))
                 .isEqualTo("id > 200");
-        Assertions.assertThat(
-                        SnapshotFilterUtils.getSnapshotFilter(
-                                regexMap, TableId.parse("db.product_3")))
+        Assertions.assertThat(regexMapMatcher.getSnapshotFilter(TableId.parse("db.product_3")))
                 .isEqualTo("id > 300");
 
         // Test with overlapping patterns - this is the critical case that reproduces the original
@@ -89,18 +83,16 @@ class SnapshotFilterUtilsTest {
         overlappingMap.put("db.order_[0-9]+", "id > 100"); // Broader pattern - matches order_1
         overlappingMap.put("db.order_1", "id > 200"); // More specific - also matches order_1
         overlappingMap.put("db.order_[1-9]", "id > 300"); // Also matches order_1
+        SnapshotFilterMatcher overlappingMapMatcher = new SnapshotFilterMatcher(overlappingMap);
 
         // All three patterns match db.order_1, but should consistently return the first one
-        Assertions.assertThat(
-                        SnapshotFilterUtils.getSnapshotFilter(
-                                overlappingMap, TableId.parse("db.order_1")))
+        Assertions.assertThat(overlappingMapMatcher.getSnapshotFilter(TableId.parse("db.order_1")))
                 .isEqualTo("id > 100"); // First pattern wins
 
         // Verify this is deterministic by calling multiple times
         for (int i = 0; i < 10; i++) {
             Assertions.assertThat(
-                            SnapshotFilterUtils.getSnapshotFilter(
-                                    overlappingMap, TableId.parse("db.order_1")))
+                            overlappingMapMatcher.getSnapshotFilter(TableId.parse("db.order_1")))
                     .isEqualTo("id > 100");
         }
     }
@@ -110,16 +102,16 @@ class SnapshotFilterUtilsTest {
         Map<String, String> broadFirst = new LinkedHashMap<>();
         broadFirst.put("db.order_[0-9]+", "id > 100");
         broadFirst.put("db.order_1", "id > 200");
+        SnapshotFilterMatcher broadFirstMatcher = new SnapshotFilterMatcher(broadFirst);
         Map<String, String> specificFirst = new LinkedHashMap<>();
         specificFirst.put("db.order_1", "id > 200");
         specificFirst.put("db.order_[0-9]+", "id > 100");
+        SnapshotFilterMatcher specificFirstMatcher = new SnapshotFilterMatcher(specificFirst);
         TableId tableId = TableId.parse("db.order_1");
 
-        Assertions.assertThat(SnapshotFilterUtils.getSnapshotFilter(broadFirst, tableId))
-                .isEqualTo("id > 100");
-        Assertions.assertThat(SnapshotFilterUtils.getSnapshotFilter(specificFirst, tableId))
+        Assertions.assertThat(broadFirstMatcher.getSnapshotFilter(tableId)).isEqualTo("id > 100");
+        Assertions.assertThat(specificFirstMatcher.getSnapshotFilter(tableId))
                 .isEqualTo("id > 200");
-        Assertions.assertThat(SnapshotFilterUtils.getSnapshotFilter(broadFirst, tableId))
-                .isEqualTo("id > 100");
+        Assertions.assertThat(broadFirstMatcher.getSnapshotFilter(tableId)).isEqualTo("id > 100");
     }
 }

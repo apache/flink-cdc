@@ -21,7 +21,6 @@ import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.Configuration;
 import org.apache.flink.cdc.common.factories.Factory;
 import org.apache.flink.cdc.connectors.mysql.factory.MySqlDataSourceFactory;
-import org.apache.flink.cdc.connectors.mysql.source.utils.SnapshotFilterUtils;
 import org.apache.flink.cdc.connectors.mysql.testutils.UniqueDatabase;
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.catalog.ObjectPath;
@@ -406,9 +405,7 @@ class MySqlDataSourceFactoryTest extends MySqlSourceTestBase {
                         filters.stream()
                                 .map(filter -> filter.get("table"))
                                 .collect(Collectors.toList()));
-        assertThat(
-                        SnapshotFilterUtils.getSnapshotFilter(
-                                configuredFilters, TableId.parse(specificPattern)))
+        assertThat(source.getSourceConfig().getSnapshotFilter(TableId.parse(specificPattern)))
                 .isEqualTo(specificFirst ? "id > 200" : "id > 100");
     }
 
@@ -538,6 +535,39 @@ class MySqlDataSourceFactoryTest extends MySqlSourceTestBase {
         @Override
         public ClassLoader getClassLoader() {
             return this.getClassLoader();
+        }
+    }
+
+    @Test
+    void testMalformedSnapshotFilters() {
+        inventoryDatabase.createAndInitialize();
+        Map<String, Object> options = new HashMap<>();
+        options.put(HOSTNAME.key(), MYSQL_CONTAINER.getHost());
+        options.put(PORT.key(), String.valueOf(MYSQL_CONTAINER.getDatabasePort()));
+        options.put(USERNAME.key(), TEST_USER);
+        options.put(PASSWORD.key(), TEST_PASSWORD);
+        options.put(TABLES.key(), inventoryDatabase.getDatabaseName() + ".customers");
+        Map<String, Object> nullFilter = new HashMap<>();
+        nullFilter.put("table", "db.t");
+        nullFilter.put("filter", null);
+        for (Object invalid :
+                new Object[] {
+                    Map.of("table", "db.t", "filter", false),
+                    Map.of("table", "db.t", "filter", 0),
+                    Map.of("table", true, "filter", "id > 1"),
+                    nullFilter,
+                    null,
+                    "db.t",
+                    List.of("bad")
+                }) {
+            options.put(
+                    SCAN_SNAPSHOT_FILTERS.key(),
+                    Arrays.asList(Map.of("table", "db.other", "filter", "id > 0"), invalid));
+            Factory.Context context = new MockContext(Configuration.fromMap(options));
+            assertThatThrownBy(() -> new MySqlDataSourceFactory().createDataSource(context))
+                    .isInstanceOf(ValidationException.class)
+                    .hasMessageContaining(SCAN_SNAPSHOT_FILTERS.key())
+                    .hasMessageContaining("index 1");
         }
     }
 }

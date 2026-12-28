@@ -26,7 +26,6 @@ import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSnapshotSplit;
 import org.apache.flink.cdc.connectors.mysql.source.utils.ChunkUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.ObjectUtils;
-import org.apache.flink.cdc.connectors.mysql.source.utils.SnapshotFilterUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.StatementUtils;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
@@ -152,9 +151,7 @@ public class MySqlChunkSplitter implements ChunkSplitter {
             splitType =
                     ChunkUtils.getChunkKeyColumnType(
                             splitColumn, sourceConfig.isTreatTinyInt1AsBoolean());
-            String filter =
-                    SnapshotFilterUtils.getSnapshotFilter(
-                            sourceConfig.getSnapshotFilters(), tableId);
+            String filter = sourceConfig.getSnapshotFilter(tableId);
             minMaxOfSplitColumn =
                     StatementUtils.queryMinMax(jdbcConnection, tableId, splitColumn.name(), filter);
             approximateRowCnt =
@@ -176,8 +173,7 @@ public class MySqlChunkSplitter implements ChunkSplitter {
                 nextChunkStart == ChunkSplitterState.ChunkBound.START_BOUND
                         ? "null"
                         : chunkStartVal.toString());
-        String filter =
-                SnapshotFilterUtils.getSnapshotFilter(sourceConfig.getSnapshotFilters(), tableId);
+        String filter = sourceConfig.getSnapshotFilter(tableId);
         // we start from [null, min + chunk_size) and avoid [null, min)
         Object chunkEnd =
                 nextChunkEnd(

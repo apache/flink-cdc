@@ -19,6 +19,7 @@ package org.apache.flink.cdc.connectors.mysql.source.config;
 
 import org.apache.flink.cdc.connectors.mysql.schema.Selectors;
 import org.apache.flink.cdc.connectors.mysql.source.MySqlSource;
+import org.apache.flink.cdc.connectors.mysql.source.utils.SnapshotFilterMatcher;
 import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
 import org.apache.flink.table.catalog.ObjectPath;
 
@@ -77,6 +78,7 @@ public class MySqlSourceConfig implements Serializable {
     private final boolean assignUnboundedChunkFirst;
     private final boolean releaseSnapshotMetadataEnabled;
     private final Map<String, String> snapshotFilters;
+    private transient SnapshotFilterMatcher snapshotFilterMatcher;
 
     // --------------------------------------------------------------------------------------------
     // Debezium Configurations
@@ -313,6 +315,17 @@ public class MySqlSourceConfig implements Serializable {
 
     public boolean isTreatTinyInt1AsBoolean() {
         return treatTinyInt1AsBoolean;
+    }
+
+    @Nullable
+    public String getSnapshotFilter(TableId tableId) {
+        if (snapshotFilters.isEmpty()) {
+            return null;
+        }
+        if (snapshotFilterMatcher == null) {
+            snapshotFilterMatcher = new SnapshotFilterMatcher(snapshotFilters);
+        }
+        return snapshotFilterMatcher.getSnapshotFilter(tableId);
     }
 
     public Map<String, String> getSnapshotFilters() {

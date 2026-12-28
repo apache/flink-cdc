@@ -53,6 +53,7 @@ import java.time.Duration;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -120,10 +121,14 @@ public class MySqlDataSourceFactory implements DataSourceFactory {
 
     @Override
     public DataSource createDataSource(Context context) {
+        final Configuration config = context.getFactoryConfiguration();
+        // Validate nested values before FactoryHelper converts the options to strings.
+        List<?> entries = config.get(SCAN_SNAPSHOT_FILTERS);
+        Map<String, String> snapshotFilters =
+                entries == null ? Collections.emptyMap() : parseAndValidateSnapshotFilters(entries);
         FactoryHelper.createFactoryHelper(this, context)
                 .validateExcept(PROPERTIES_PREFIX, DEBEZIUM_OPTIONS_PREFIX);
 
-        final Configuration config = context.getFactoryConfiguration();
         String hostname = config.get(HOSTNAME);
         int port = config.get(PORT);
 
@@ -293,12 +298,8 @@ public class MySqlDataSourceFactory implements DataSourceFactory {
             configFactory.chunkKeyColumn(chunkKeyColumnMap);
         }
 
-        List<Map<String, String>> snapshotFilters = config.get(SCAN_SNAPSHOT_FILTERS);
-        if (snapshotFilters != null && !snapshotFilters.isEmpty()) {
-            Map<String, String> snapshotFiltersMap =
-                    parseAndValidateSnapshotFilters(snapshotFilters);
-            LOG.info("Add snapshotFilters {}.", snapshotFiltersMap);
-            configFactory.snapshotFilters(snapshotFiltersMap);
+        if (!snapshotFilters.isEmpty()) {
+            configFactory.snapshotFilters(snapshotFilters);
         }
 
         String metadataList = config.get(METADATA_LIST);
@@ -306,62 +307,35 @@ public class MySqlDataSourceFactory implements DataSourceFactory {
         return new MySqlDataSource(configFactory, readableMetadataList);
     }
 
-    /**
-     * Parses and validates snapshot filters configuration.
-     *
-     * @param snapshotFilters List of filter entries, each containing 'table' and 'filter' keys
-     * @return LinkedHashMap preserving insertion order, mapping table patterns to filter
-     *     expressions
-     * @throws ValidationException If any entry is missing required keys or contains duplicate table
-     *     patterns
-     */
-    private Map<String, String> parseAndValidateSnapshotFilters(
-            List<Map<String, String>> snapshotFilters) {
+    private Map<String, String> parseAndValidateSnapshotFilters(List<?> snapshotFilters) {
         Map<String, String> result = new LinkedHashMap<>();
-
         for (int i = 0; i < snapshotFilters.size(); i++) {
-            Map<String, String> entry = snapshotFilters.get(i);
-
-            // Validate required keys
-            String table = entry.get(SNAPSHOT_FILTER_TABLE_KEY);
-            String filter = entry.get(SNAPSHOT_FILTER_FILTER_KEY);
-
-            if (table == null || table.trim().isEmpty()) {
+            String location = "Option '" + SCAN_SNAPSHOT_FILTERS.key() + "' at index " + i;
+            Object item = snapshotFilters.get(i);
+            if (!(item instanceof Map)) {
                 throw new ValidationException(
-                        String.format(
-                                "Snapshot filter entry at index %d is missing required key '%s'. "
-                                        + "Each entry must contain both '%s' and '%s' keys.",
-                                i,
-                                SNAPSHOT_FILTER_TABLE_KEY,
-                                SNAPSHOT_FILTER_TABLE_KEY,
-                                SNAPSHOT_FILTER_FILTER_KEY));
+                        location + " must be a map with 'table' and 'filter' keys.");
             }
-
-            if (filter == null || filter.trim().isEmpty()) {
+            Map<?, ?> entry = (Map<?, ?>) item;
+            String table = requiredString(entry, SNAPSHOT_FILTER_TABLE_KEY, location);
+            String filter = requiredString(entry, SNAPSHOT_FILTER_FILTER_KEY, location);
+            if (result.putIfAbsent(table, filter) != null) {
                 throw new ValidationException(
-                        String.format(
-                                "Snapshot filter entry at index %d is missing required key '%s'. "
-                                        + "Each entry must contain both '%s' and '%s' keys.",
-                                i,
-                                SNAPSHOT_FILTER_FILTER_KEY,
-                                SNAPSHOT_FILTER_TABLE_KEY,
-                                SNAPSHOT_FILTER_FILTER_KEY));
+                        location + ": Duplicate table pattern '" + table + "'.");
             }
-
-            // Check for duplicates
-            if (result.containsKey(table)) {
-                throw new ValidationException(
-                        String.format(
-                                "Duplicate table pattern '%s' found in snapshot filters at index %d. "
-                                        + "Each table pattern can only appear once. "
-                                        + "Previous definition: '%s', Current definition: '%s'.",
-                                table, i, result.get(table), filter));
-            }
-
-            result.put(table, filter);
         }
-
         return result;
+    }
+
+    private static String requiredString(Map<?, ?> entry, String key, String location) {
+        Object value = entry.get(key);
+        if (value == null) {
+            throw new ValidationException(location + " is missing required key '" + key + "'.");
+        }
+        if (!(value instanceof String) || ((String) value).isBlank()) {
+            throw new ValidationException(location + ": '" + key + "' must be a non-blank string.");
+        }
+        return (String) value;
     }
 
     private List<MySqlReadableMetadata> listReadableMetadata(String metadataList) {
