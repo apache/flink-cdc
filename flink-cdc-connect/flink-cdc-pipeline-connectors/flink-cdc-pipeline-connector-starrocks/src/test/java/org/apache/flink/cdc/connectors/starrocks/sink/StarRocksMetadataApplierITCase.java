@@ -917,7 +917,7 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
     }
 
     @Test
-    void testAlterColumnTypePreservesDefaultValue() throws Exception {
+    void testAlterColumnTypePreservesDefaultValueAndComment() throws Exception {
         TableId tableId =
                 TableId.tableId(
                         StarRocksContainer.STARROCKS_DATABASE_NAME,
@@ -926,15 +926,22 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
         Schema schema =
                 Schema.newBuilder()
                         .column(new PhysicalColumn("id", DataTypes.INT().notNull(), null))
-                        .column(new PhysicalColumn("number", DataTypes.INT(), null, "0"))
-                        .column(new PhysicalColumn("name", DataTypes.VARCHAR(17), null, "unknown"))
+                        .column(new PhysicalColumn("number", DataTypes.INT(), "num", "0"))
                         .column(
                                 new PhysicalColumn(
-                                        "empty_default", DataTypes.VARCHAR(17), null, ""))
+                                        "name", DataTypes.VARCHAR(17), "name_comment", "unknown"))
                         .column(
                                 new PhysicalColumn(
-                                        "special_default", DataTypes.VARCHAR(17), null, "a\"b\\c"))
-                        .column(new PhysicalColumn("no_default", DataTypes.VARCHAR(17), null))
+                                        "empty_default", DataTypes.VARCHAR(17), "empty", ""))
+                        .column(
+                                new PhysicalColumn(
+                                        "special_default",
+                                        DataTypes.VARCHAR(17),
+                                        "c\"d\\e",
+                                        "a\"b\\c"))
+                        .column(
+                                new PhysicalColumn(
+                                        "no_default", DataTypes.VARCHAR(17), "no_default_comment"))
                         .primaryKey("id")
                         .build();
 
@@ -945,6 +952,8 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
         typeMapping.put("special_default", DataTypes.VARCHAR(19));
         typeMapping.put("no_default", DataTypes.VARCHAR(19));
 
+        // StarRocks runs schema changes asynchronously, so apply one column per job and wait for
+        // each MODIFY COLUMN to finish before submitting the next one.
         for (Map.Entry<String, DataType> entry : typeMapping.entrySet()) {
             runJobWithEvents(
                     Arrays.asList(
@@ -956,7 +965,6 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
         }
 
         List<String> actual = inspectTableSchema(tableId);
-
         List<String> expected =
                 Arrays.asList(
                         "id | int | NO | true | null",
@@ -965,8 +973,42 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                         "empty_default | varchar(57) | YES | false | ",
                         "special_default | varchar(57) | YES | false | a\"b\\c",
                         "no_default | varchar(57) | YES | false | null");
-
         assertEqualsInOrder(expected, actual);
+
+        Assertions.assertThat(inspectColumnComment(tableId, "number")).isEqualTo("num");
+        Assertions.assertThat(inspectColumnComment(tableId, "name")).isEqualTo("name_comment");
+        Assertions.assertThat(inspectColumnComment(tableId, "empty_default")).isEqualTo("empty");
+        Assertions.assertThat(inspectColumnComment(tableId, "special_default"))
+                .isEqualTo("c\"d\\e");
+        Assertions.assertThat(inspectColumnComment(tableId, "no_default"))
+                .isEqualTo("no_default_comment");
+    }
+
+    @Test
+    void testAlterColumnTypeMatchesColumnNameCaseInsensitively() throws Exception {
+        TableId tableId =
+                TableId.tableId(
+                        StarRocksContainer.STARROCKS_DATABASE_NAME,
+                        StarRocksContainer.STARROCKS_TABLE_NAME);
+
+        Schema schema =
+                Schema.newBuilder()
+                        .column(new PhysicalColumn("id", DataTypes.INT().notNull(), null))
+                        .column(new PhysicalColumn("b", DataTypes.VARCHAR(17), "abc", "xyz"))
+                        .primaryKey("id")
+                        .build();
+
+        runJobWithEvents(
+                Arrays.asList(
+                        new CreateTableEvent(tableId, schema),
+                        new AlterColumnTypeEvent(
+                                tableId, Collections.singletonMap("B", DataTypes.VARCHAR(19)))));
+        waitAlterDone(tableId, 60000L);
+
+        Assertions.assertThat(inspectTableSchema(tableId))
+                .containsExactly(
+                        "id | int | NO | true | null", "b | varchar(57) | YES | false | xyz");
+        Assertions.assertThat(inspectColumnComment(tableId, "b")).isEqualTo("abc");
     }
 
     @Test

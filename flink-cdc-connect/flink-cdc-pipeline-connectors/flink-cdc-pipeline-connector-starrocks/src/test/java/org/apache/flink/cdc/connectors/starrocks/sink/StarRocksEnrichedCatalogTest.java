@@ -22,11 +22,12 @@ import com.starrocks.connector.flink.catalog.StarRocksColumn;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Proxy;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Collections;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -34,27 +35,46 @@ import java.util.concurrent.atomic.AtomicReference;
 class StarRocksEnrichedCatalogTest {
 
     @Test
-    void testGetColumnDefaultValueThrowsWhenColumnMissing() {
-        StarRocksEnrichedCatalog catalog = catalogWithConnection(connectionReturning(false, null));
+    void testGetColumnAttributesThrowsWhenColumnMissing() {
+        StarRocksEnrichedCatalog catalog = catalogWithAttributes(Collections.emptyMap());
 
-        Assertions.assertThatThrownBy(
-                        () -> catalog.getColumnDefaultValue("db", "tbl", "missing_col"))
+        Assertions.assertThatThrownBy(() -> catalog.getColumnAttributes("db", "tbl", "missing_col"))
                 .isInstanceOf(StarRocksCatalogException.class)
                 .hasMessageContaining("Column `db`.`tbl`.`missing_col` does not exist.");
     }
 
     @Test
-    void testGetColumnDefaultValueReturnsEmptyForSqlNullDefault() throws Exception {
-        StarRocksEnrichedCatalog catalog = catalogWithConnection(connectionReturning(true, null));
+    void testGetColumnAttributesReturnsEmptyForSqlNullDefaultAndComment() throws Exception {
+        StarRocksEnrichedCatalog catalog =
+                catalogWithAttributes(
+                        Collections.singletonMap(
+                                "name",
+                                new StarRocksEnrichedCatalog.ExistingColumnAttributes(
+                                        Optional.empty(), Optional.empty())));
 
-        Assertions.assertThat(catalog.getColumnDefaultValue("db", "tbl", "name")).isEmpty();
+        StarRocksEnrichedCatalog.ExistingColumnAttributes attributes =
+                catalog.getColumnAttributes("db", "tbl", "name");
+        Assertions.assertThat(attributes.getDefaultValue()).isEmpty();
+        Assertions.assertThat(attributes.getComment()).isEmpty();
     }
 
     @Test
-    void testGetColumnDefaultValueReturnsEmptyStringDefault() throws Exception {
-        StarRocksEnrichedCatalog catalog = catalogWithConnection(connectionReturning(true, ""));
+    void testGetColumnAttributesWrapsSqlException() {
+        StarRocksEnrichedCatalog catalog =
+                new StarRocksEnrichedCatalog("jdbc:mysql://127.0.0.1:9030", "root", "") {
+                    @Override
+                    Connection getConnection() {
+                        throw new RuntimeException(
+                                new SQLException("simulated metadata lookup failure"));
+                    }
+                };
 
-        Assertions.assertThat(catalog.getColumnDefaultValue("db", "tbl", "name")).contains("");
+        Assertions.assertThatThrownBy(() -> catalog.getColumnAttributes("db", "tbl", "name"))
+                .isInstanceOf(StarRocksCatalogException.class)
+                .hasMessageContaining("Failed to get column attributes for `db`.`tbl`.`name`.")
+                .rootCause()
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("simulated metadata lookup failure");
     }
 
     @Test
@@ -63,8 +83,11 @@ class StarRocksEnrichedCatalogTest {
         StarRocksEnrichedCatalog catalog =
                 new StarRocksEnrichedCatalog("jdbc:mysql://127.0.0.1:9030", "root", "") {
                     @Override
-                    Connection getConnection() {
-                        return connectionThrowing();
+                    StarRocksEnrichedCatalog.ExistingColumnAttributes getColumnAttributes(
+                            String databaseName, String tableName, String columnName) {
+                        throw new StarRocksCatalogException(
+                                "Failed to get column attributes for `db`.`tbl`.`name`.",
+                                new SQLException("simulated metadata lookup failure"));
                     }
 
                     @Override
@@ -76,48 +99,39 @@ class StarRocksEnrichedCatalogTest {
         Assertions.assertThatThrownBy(
                         () -> catalog.alterColumnType("db", "tbl", varcharColumn("name")))
                 .isInstanceOf(StarRocksCatalogException.class)
-                .hasMessageContaining("Failed to get column default value for `db`.`tbl`.`name`.")
-                .cause()
-                .isInstanceOf(SQLException.class)
-                .hasMessageContaining("simulated metadata lookup failure");
+                .hasMessageContaining("Failed to get column attributes for `db`.`tbl`.`name`.");
         Assertions.assertThat(alterExecuted).isFalse();
     }
 
     @Test
-    void testAlterColumnTypeEscapesRetrievedDefaultValueAtSetSite() throws Exception {
+    void testAlterColumnTypeEscapesRetrievedDefaultAndComment() throws Exception {
         AtomicReference<String> executedSql = new AtomicReference<>();
         StarRocksEnrichedCatalog catalog =
-                new StarRocksEnrichedCatalog("jdbc:mysql://127.0.0.1:9030", "root", "") {
-                    @Override
-                    Connection getConnection() {
-                        return connectionReturning(true, "a\"b\\c");
-                    }
-
-                    @Override
-                    void executeUpdateStatement(String sql) {
-                        executedSql.set(sql);
-                    }
-                };
+                catalogForAlter(
+                        Collections.singletonMap(
+                                "name",
+                                new StarRocksEnrichedCatalog.ExistingColumnAttributes(
+                                        Optional.of("a\"b\\c"), Optional.of("c\"d\\e"))),
+                        executedSql);
 
         catalog.alterColumnType("db", "tbl", varcharColumn("name"));
 
-        // Raw information_schema value is escaped once when set on StarRocksColumn;
-        // buildColumnStmt must not escape again (#4308 contract).
         Assertions.assertThat(executedSql.get())
                 .isEqualTo(
-                        "ALTER TABLE `db`.`tbl` MODIFY COLUMN `name` VARCHAR(20) NULL DEFAULT \"a\\\"b\\\\c\"");
+                        "ALTER TABLE `db`.`tbl` MODIFY COLUMN `name` VARCHAR(20) NULL"
+                                + " DEFAULT \"a\\\"b\\\\c\" COMMENT \"c\\\"d\\\\e\"");
     }
 
     @Test
-    void testAlterColumnTypeDoesNotDoubleEscapePreEscapedDefault() throws Exception {
+    void testAlterColumnTypeDoesNotDoubleEscapePreEscapedAttributes() throws Exception {
         AtomicReference<String> executedSql = new AtomicReference<>();
         StarRocksEnrichedCatalog catalog =
-                new StarRocksEnrichedCatalog("jdbc:mysql://127.0.0.1:9030", "root", "") {
-                    @Override
-                    void executeUpdateStatement(String sql) {
-                        executedSql.set(sql);
-                    }
-                };
+                catalogForAlter(
+                        Collections.singletonMap(
+                                "name",
+                                new StarRocksEnrichedCatalog.ExistingColumnAttributes(
+                                        Optional.of("raw-default"), Optional.of("raw-comment"))),
+                        executedSql);
 
         StarRocksColumn preEscaped =
                 new StarRocksColumn.Builder()
@@ -127,30 +141,27 @@ class StarRocksEnrichedCatalogTest {
                         .setColumnSize(20)
                         .setNullable(true)
                         .setDefaultValue("a\\\"b\\\\c")
+                        .setColumnComment("c\\\"d\\\\e")
                         .build();
 
         catalog.alterColumnType("db", "tbl", preEscaped);
 
         Assertions.assertThat(executedSql.get())
                 .isEqualTo(
-                        "ALTER TABLE `db`.`tbl` MODIFY COLUMN `name` VARCHAR(20) NULL DEFAULT \"a\\\"b\\\\c\"");
+                        "ALTER TABLE `db`.`tbl` MODIFY COLUMN `name` VARCHAR(20) NULL"
+                                + " DEFAULT \"a\\\"b\\\\c\" COMMENT \"c\\\"d\\\\e\"");
     }
 
     @Test
-    void testAlterColumnTypeOmitsDefaultWhenLookupReturnsNull() throws Exception {
+    void testAlterColumnTypeOmitsDefaultAndCommentWhenLookupReturnsNull() throws Exception {
         AtomicReference<String> executedSql = new AtomicReference<>();
         StarRocksEnrichedCatalog catalog =
-                new StarRocksEnrichedCatalog("jdbc:mysql://127.0.0.1:9030", "root", "") {
-                    @Override
-                    Connection getConnection() {
-                        return connectionReturning(true, null);
-                    }
-
-                    @Override
-                    void executeUpdateStatement(String sql) {
-                        executedSql.set(sql);
-                    }
-                };
+                catalogForAlter(
+                        Collections.singletonMap(
+                                "name",
+                                new StarRocksEnrichedCatalog.ExistingColumnAttributes(
+                                        Optional.empty(), Optional.empty())),
+                        executedSql);
 
         catalog.alterColumnType("db", "tbl", varcharColumn("name"));
 
@@ -162,17 +173,12 @@ class StarRocksEnrichedCatalogTest {
     void testAlterColumnTypePreservesEmptyStringDefault() throws Exception {
         AtomicReference<String> executedSql = new AtomicReference<>();
         StarRocksEnrichedCatalog catalog =
-                new StarRocksEnrichedCatalog("jdbc:mysql://127.0.0.1:9030", "root", "") {
-                    @Override
-                    Connection getConnection() {
-                        return connectionReturning(true, "");
-                    }
-
-                    @Override
-                    void executeUpdateStatement(String sql) {
-                        executedSql.set(sql);
-                    }
-                };
+                catalogForAlter(
+                        Collections.singletonMap(
+                                "name",
+                                new StarRocksEnrichedCatalog.ExistingColumnAttributes(
+                                        Optional.of(""), Optional.empty())),
+                        executedSql);
 
         catalog.alterColumnType("db", "tbl", varcharColumn("name"));
 
@@ -181,126 +187,67 @@ class StarRocksEnrichedCatalogTest {
                         "ALTER TABLE `db`.`tbl` MODIFY COLUMN `name` VARCHAR(20) NULL DEFAULT \"\"");
     }
 
-    private static StarRocksEnrichedCatalog catalogWithConnection(Connection connection) {
+    @Test
+    void testAlterColumnTypeMatchesExistingColumnCaseInsensitively() throws Exception {
+        AtomicReference<String> executedSql = new AtomicReference<>();
+        StarRocksEnrichedCatalog catalog =
+                catalogForAlter(
+                        Collections.singletonMap(
+                                "b",
+                                new StarRocksEnrichedCatalog.ExistingColumnAttributes(
+                                        Optional.of("xyz"), Optional.of("abc"))),
+                        executedSql);
+
+        catalog.alterColumnType("db", "tbl", varcharColumn("B"));
+
+        Assertions.assertThat(executedSql.get())
+                .isEqualTo(
+                        "ALTER TABLE `db`.`tbl` MODIFY COLUMN `B` VARCHAR(20) NULL"
+                                + " DEFAULT \"xyz\" COMMENT \"abc\"");
+    }
+
+    private static StarRocksEnrichedCatalog.ExistingColumnAttributes attributesFor(
+            Map<String, StarRocksEnrichedCatalog.ExistingColumnAttributes> attributes,
+            String databaseName,
+            String tableName,
+            String columnName) {
+        StarRocksEnrichedCatalog.ExistingColumnAttributes result =
+                attributes.get(columnName.toLowerCase(Locale.ROOT));
+        if (result == null) {
+            throw new StarRocksCatalogException(
+                    String.format(
+                            "Column `%s`.`%s`.`%s` does not exist.",
+                            databaseName, tableName, columnName));
+        }
+        return result;
+    }
+
+    private static StarRocksEnrichedCatalog catalogWithAttributes(
+            Map<String, StarRocksEnrichedCatalog.ExistingColumnAttributes> attributes) {
         return new StarRocksEnrichedCatalog("jdbc:mysql://127.0.0.1:9030", "root", "") {
             @Override
-            Connection getConnection() {
-                return connection;
+            StarRocksEnrichedCatalog.ExistingColumnAttributes getColumnAttributes(
+                    String databaseName, String tableName, String columnName) {
+                return attributesFor(attributes, databaseName, tableName, columnName);
             }
         };
     }
 
-    /** Builds a JDBC stub whose {@code prepareStatement} fails with a {@link SQLException}. */
-    private static Connection connectionThrowing() {
-        return proxy(
-                Connection.class,
-                (proxy, method, args) -> {
-                    Object objectResult = handleObjectMethod(proxy, method, args);
-                    if (objectResult != null || isObjectMethod(method)) {
-                        return objectResult;
-                    }
-                    switch (method.getName()) {
-                        case "prepareStatement":
-                            throw new SQLException("simulated metadata lookup failure");
-                        case "close":
-                            return null;
-                        default:
-                            throw unsupported(method.getName());
-                    }
-                });
-    }
+    private static StarRocksEnrichedCatalog catalogForAlter(
+            Map<String, StarRocksEnrichedCatalog.ExistingColumnAttributes> attributes,
+            AtomicReference<String> executedSql) {
+        return new StarRocksEnrichedCatalog("jdbc:mysql://127.0.0.1:9030", "root", "") {
+            @Override
+            StarRocksEnrichedCatalog.ExistingColumnAttributes getColumnAttributes(
+                    String databaseName, String tableName, String columnName) {
+                return attributesFor(attributes, databaseName, tableName, columnName);
+            }
 
-    /**
-     * Builds a JDBC stub whose query either returns no row ({@code rowPresent == false}) or a
-     * single {@code COLUMN_DEFAULT} value.
-     */
-    private static Connection connectionReturning(boolean rowPresent, String columnDefault) {
-        AtomicBoolean consumed = new AtomicBoolean(false);
-        ResultSet resultSet =
-                proxy(
-                        ResultSet.class,
-                        (proxy, method, args) -> {
-                            Object objectResult = handleObjectMethod(proxy, method, args);
-                            if (objectResult != null || isObjectMethod(method)) {
-                                return objectResult;
-                            }
-                            switch (method.getName()) {
-                                case "next":
-                                    return rowPresent && consumed.compareAndSet(false, true);
-                                case "getString":
-                                    return columnDefault;
-                                case "close":
-                                    return null;
-                                default:
-                                    throw unsupported(method.getName());
-                            }
-                        });
-        PreparedStatement statement =
-                proxy(
-                        PreparedStatement.class,
-                        (proxy, method, args) -> {
-                            Object objectResult = handleObjectMethod(proxy, method, args);
-                            if (objectResult != null || isObjectMethod(method)) {
-                                return objectResult;
-                            }
-                            switch (method.getName()) {
-                                case "setObject":
-                                case "close":
-                                    return null;
-                                case "executeQuery":
-                                    return resultSet;
-                                default:
-                                    throw unsupported(method.getName());
-                            }
-                        });
-        return proxy(
-                Connection.class,
-                (proxy, method, args) -> {
-                    Object objectResult = handleObjectMethod(proxy, method, args);
-                    if (objectResult != null || isObjectMethod(method)) {
-                        return objectResult;
-                    }
-                    switch (method.getName()) {
-                        case "prepareStatement":
-                            return statement;
-                        case "close":
-                            return null;
-                        case "isClosed":
-                            return false;
-                        default:
-                            throw unsupported(method.getName());
-                    }
-                });
-    }
-
-    private static boolean isObjectMethod(java.lang.reflect.Method method) {
-        return method.getDeclaringClass() == Object.class;
-    }
-
-    private static Object handleObjectMethod(
-            Object proxy, java.lang.reflect.Method method, Object[] args) {
-        if (!isObjectMethod(method)) {
-            return null;
-        }
-        switch (method.getName()) {
-            case "toString":
-                return proxy.getClass().getName() + "@" + System.identityHashCode(proxy);
-            case "hashCode":
-                return System.identityHashCode(proxy);
-            case "equals":
-                return proxy == args[0];
-            default:
-                throw unsupported(method.getName());
-        }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <T> T proxy(Class<T> type, java.lang.reflect.InvocationHandler handler) {
-        return (T) Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, handler);
-    }
-
-    private static UnsupportedOperationException unsupported(String methodName) {
-        return new UnsupportedOperationException("Unexpected JDBC call: " + methodName);
+            @Override
+            void executeUpdateStatement(String sql) {
+                executedSql.set(sql);
+            }
+        };
     }
 
     private static StarRocksColumn varcharColumn(String name) {
