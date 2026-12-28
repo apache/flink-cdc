@@ -108,6 +108,9 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
 
     @Nullable private Long checkpointIdToFinish;
 
+    /** Whether the snapshot split metadata has been released. */
+    private boolean snapshotMetaReleased;
+
     public MySqlSnapshotSplitAssigner(
             MySqlSourceConfig sourceConfig,
             int currentParallelism,
@@ -127,6 +130,7 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
                 isTableIdCaseSensitive,
                 true,
                 ChunkSplitterState.NO_SPLITTING_TABLE_STATE,
+                false,
                 enumeratorContext);
     }
 
@@ -148,6 +152,7 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
                 checkpoint.isTableIdCaseSensitive(),
                 checkpoint.isRemainingTablesCheckpointed(),
                 checkpoint.getChunkSplitterState(),
+                checkpoint.isSnapshotMetaReleased(),
                 enumeratorContext);
     }
 
@@ -164,6 +169,7 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
             boolean isTableIdCaseSensitive,
             boolean isRemainingTablesCheckpointed,
             ChunkSplitterState chunkSplitterState,
+            boolean snapshotMetaReleased,
             SplitEnumeratorContext<MySqlSplit> enumeratorContext) {
         this.sourceConfig = sourceConfig;
         this.currentParallelism = currentParallelism;
@@ -181,6 +187,9 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
         this.partition =
                 new MySqlPartition(sourceConfig.getMySqlConnectorConfig().getLogicalName());
         this.enumeratorContext = enumeratorContext;
+        // The released flag is persisted in the checkpoint (PendingSplitsStateSerializer v6), so
+        // restore it directly rather than inferring it from the state shape.
+        this.snapshotMetaReleased = snapshotMetaReleased;
     }
 
     @Override
@@ -420,7 +429,9 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
     public void onFinishedSplits(Map<String, BinlogOffset> splitFinishedOffsets) {
         this.splitFinishedOffsets.putAll(splitFinishedOffsets);
         if (allSnapshotSplitsFinished()) {
-            enumeratorContext.setIsProcessingBacklog(false);
+            if (reportsProcessingBacklog()) {
+                enumeratorContext.setIsProcessingBacklog(false);
+            }
             if (AssignerStatus.isAssigningSnapshotSplits(assignerStatus)) {
                 // Skip the waiting checkpoint when current parallelism is 1 which means we do not
                 // need
@@ -462,7 +473,8 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
                         remainingTables,
                         isTableIdCaseSensitive,
                         true,
-                        chunkSplitter.snapshotState(checkpointId));
+                        chunkSplitter.snapshotState(checkpointId),
+                        snapshotMetaReleased);
         // we need a complete checkpoint before mark this assigner to be finished, to wait for
         // all records of snapshot splits are completely processed
         if (checkpointIdToFinish == null
@@ -571,6 +583,28 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
         return splitFinishedOffsets;
     }
 
+    /**
+     * Releases the heavyweight snapshot split metadata (assigned splits, finished offsets, table
+     * schemas) after the binlog phase begins, so it is no longer held in the coordinator nor
+     * checkpointed. Keeps {@link #alreadyProcessedTables} and the assigner status so a restore does
+     * not re-discover tables. Only called once the binlog split is assigned and checkpoint-covered.
+     */
+    public void releaseSnapshotMetadata() {
+        if (snapshotMetaReleased) {
+            return;
+        }
+        assignedSplits.clear();
+        splitFinishedOffsets.clear();
+        tableSchemas.clear();
+        snapshotMetaReleased = true;
+        LOG.info("Released snapshot split metadata after entering the binlog phase.");
+    }
+
+    /** Returns whether {@link #releaseSnapshotMetadata()} has already been performed. */
+    public boolean isSnapshotMetaReleased() {
+        return snapshotMetaReleased;
+    }
+
     // -------------------------------------------------------------------------------------------
 
     /**
@@ -634,8 +668,16 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
     }
 
     private void shouldEnterProcessingBacklog() {
-        if (assignerStatus == AssignerStatus.INITIAL_ASSIGNING) {
+        if (assignerStatus == AssignerStatus.INITIAL_ASSIGNING && reportsProcessingBacklog()) {
             enumeratorContext.setIsProcessingBacklog(true);
         }
+    }
+
+    /**
+     * A snapshot-only source does not report backlog: its readers finish when the snapshot ends,
+     * and Flink fails a reader that a backlog event reaches just after it finished (FLINK-41644).
+     */
+    private boolean reportsProcessingBacklog() {
+        return !sourceConfig.getStartupOptions().isSnapshotOnly();
     }
 }

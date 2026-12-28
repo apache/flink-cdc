@@ -59,12 +59,15 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.flink.api.common.JobStatus.RUNNING;
 import static org.apache.flink.cdc.connectors.mysql.LegacyMySqlSourceTest.currentMySqlLatestOffset;
 import static org.apache.flink.cdc.connectors.mysql.MySqlTestUtils.waitForJobStatus;
+import static org.apache.flink.cdc.connectors.mysql.MySqlTestUtils.waitUntilCondition;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Integration tests for MySQL Table source. */
@@ -125,6 +128,7 @@ class MySqlConnectorITCase extends MySqlSourceTestBase {
 
     void setup(boolean incrementalSnapshot) {
         TestValuesTableFactory.clearAllData();
+        tEnv.getConfig().set("table.exec.sink.require-on-conflict", "false");
         if (incrementalSnapshot) {
             env.setParallelism(DEFAULT_PARALLELISM);
             env.enableCheckpointing(200);
@@ -1136,43 +1140,68 @@ class MySqlConnectorITCase extends MySqlSourceTestBase {
 
         // async submit job
         TableResult result = tEnv.executeSql("SELECT * FROM varbinary_pk_table");
-
-        // wait for the source startup, we don't have a better way to wait it, use sleep for now
-        do {
-            Thread.sleep(5000L);
-        } while (result.getJobClient().get().getJobStatus().get() != RUNNING);
+        JobClient jobClient = result.getJobClient().get();
+        waitForJobStatus(
+                jobClient,
+                Collections.singletonList(RUNNING),
+                Deadline.fromNow(Duration.ofSeconds(120)));
 
         CloseableIterator<Row> iterator = result.collect();
-
-        try (Connection connection = inventoryDatabase.getJdbcConnection();
-                Statement statement = connection.createStatement()) {
-            statement.execute(
-                    "INSERT INTO varbinary_pk_table VALUES (b'0000010000000100000001000000010000000100000001000000010000000101','2021-03-08', 30, 500, 'flink');"); // 110
-            statement.execute(
-                    "INSERT INTO varbinary_pk_table VALUES (b'0000010000000100000001000000010000000100000001000000010000000110','2021-03-08', 30, 500, 'flink-sql');");
-            statement.execute(
-                    "UPDATE varbinary_pk_table SET quantity=50 WHERE order_id=b'0000010000000100000001000000010000000100000001000000010000000101';");
-            statement.execute(
-                    "DELETE FROM varbinary_pk_table WHERE order_id=b'0000010000000100000001000000010000000100000001000000010000000110';");
-        }
-
-        String[] expected =
+        String[] expectedSnapshot =
                 new String[] {
-                    // snapshot records
                     "+I[[4, 4, 4, 4, 4, 4, 4, 0], 2021-03-08, 0, 0, flink]",
                     "+I[[4, 4, 4, 4, 4, 4, 4, 1], 2021-03-08, 10, 100, flink]",
                     "+I[[4, 4, 4, 4, 4, 4, 4, 2], 2021-03-08, 20, 200, flink]",
                     "+I[[4, 4, 4, 4, 4, 4, 4, 3], 2021-03-08, 30, 300, flink]",
-                    "+I[[4, 4, 4, 4, 4, 4, 4, 4], 2021-03-08, 40, 400, flink]",
-                    // binlog records
+                    "+I[[4, 4, 4, 4, 4, 4, 4, 4], 2021-03-08, 40, 400, flink]"
+                };
+        String[] expectedBinlog =
+                new String[] {
                     "+I[[4, 4, 4, 4, 4, 4, 4, 5], 2021-03-08, 30, 500, flink]",
                     "+I[[4, 4, 4, 4, 4, 4, 4, 6], 2021-03-08, 30, 500, flink-sql]",
                     "-U[[4, 4, 4, 4, 4, 4, 4, 5], 2021-03-08, 30, 500, flink]",
                     "+U[[4, 4, 4, 4, 4, 4, 4, 5], 2021-03-08, 50, 500, flink]",
                     "-D[[4, 4, 4, 4, 4, 4, 4, 6], 2021-03-08, 30, 500, flink-sql]"
                 };
-        assertEqualsInAnyOrder(Arrays.asList(expected), fetchRows(iterator, expected.length));
-        result.getJobClient().get().cancel().get();
+        List<String> actual =
+                new ArrayList<>(
+                        waitAndFetchRows(
+                                iterator,
+                                expectedSnapshot.length,
+                                Duration.ofMinutes(5),
+                                "snapshot rows for varbinary_pk_table"));
+
+        try {
+            Thread.sleep(1000L);
+
+            try (Connection connection = inventoryDatabase.getJdbcConnection();
+                    Statement statement = connection.createStatement()) {
+                statement.execute(
+                        "INSERT INTO varbinary_pk_table VALUES (b'0000010000000100000001000000010000000100000001000000010000000101','2021-03-08', 30, 500, 'flink');"); // 110
+                statement.execute(
+                        "INSERT INTO varbinary_pk_table VALUES (b'0000010000000100000001000000010000000100000001000000010000000110','2021-03-08', 30, 500, 'flink-sql');");
+                statement.execute(
+                        "UPDATE varbinary_pk_table SET quantity=50 WHERE order_id=b'0000010000000100000001000000010000000100000001000000010000000101';");
+                statement.execute(
+                        "DELETE FROM varbinary_pk_table WHERE order_id=b'0000010000000100000001000000010000000100000001000000010000000110';");
+            }
+
+            actual.addAll(
+                    waitAndFetchRows(
+                            iterator,
+                            expectedBinlog.length,
+                            Duration.ofMinutes(5),
+                            String.format(
+                                    "varbinary_pk_table to emit %d binlog rows",
+                                    expectedBinlog.length)));
+
+            List<String> expected = new ArrayList<>(Arrays.asList(expectedSnapshot));
+            expected.addAll(Arrays.asList(expectedBinlog));
+            assertEqualsInAnyOrder(expected, new ArrayList<>(actual));
+        } finally {
+            jobClient.cancel().get();
+            iterator.close();
+        }
     }
 
     @ParameterizedTest(name = "incrementalSnapshot = {0}")
@@ -1588,6 +1617,263 @@ class MySqlConnectorITCase extends MySqlSourceTestBase {
             statement.execute(
                     "alter table default_value_test add column `int_test` INT DEFAULT ' 30 ';");
         }
+        actualRows.addAll(fetchRows(iterator, expected.length - 2));
+        assertEqualsInAnyOrder(Arrays.asList(expected), actualRows);
+        jobClient.cancel().get();
+    }
+
+    /**
+     * Integration test for ALTER statements whose default value looks like {@code _utf8mb4' 0 '}.
+     *
+     * <p>After being rewritten by the MySQL optimizer, such default values combine a character-set
+     * introducer with padding spaces inside the quotes, e.g. {@code ALTER TABLE t ADD COLUMN c
+     * TINYINT(4) DEFAULT _UTF8MB4' 0 ' COMMENT '...'}. Once the DDL is shipped through the binlog,
+     * {@code MySqlDefaultValueConverter} must parse it correctly, otherwise a NumberFormatException
+     * will fail the job.
+     *
+     * <p>Assertion mechanism: because {@link RestartStrategyUtils#configureNoRestartStrategy}
+     * disables restarts, a single failing DDL will terminate the job immediately, so the expected
+     * DELETE event can never be produced and the case fails. Therefore this case serves as both a
+     * positive verification (all DDLs are parsed successfully and the DELETE event is consumed) and
+     * a reverse reproduction (removing either the trim or the introducer-stripping logic will make
+     * the case fail).
+     */
+    @Test
+    void testAlterWithCharsetIntroducerDefaultValue() throws Exception {
+        setup(true);
+        RestartStrategyUtils.configureNoRestartStrategy(env);
+        customerDatabase.createAndInitialize();
+        String sourceDDL =
+                String.format(
+                        "CREATE TABLE default_value_test ("
+                                + " id BIGINT NOT NULL,"
+                                + " name STRING,"
+                                + " address STRING,"
+                                + " phone_number BIGINT,"
+                                + " primary key (id) not enforced"
+                                + ") WITH ("
+                                + " 'connector' = 'mysql-cdc',"
+                                + " 'hostname' = '%s',"
+                                + " 'port' = '%s',"
+                                + " 'username' = '%s',"
+                                + " 'password' = '%s',"
+                                + " 'database-name' = '%s',"
+                                + " 'table-name' = '%s',"
+                                + " 'scan.incremental.snapshot.enabled' = 'true',"
+                                + " 'server-time-zone' = 'UTC',"
+                                + " 'server-id' = '%s',"
+                                + " 'scan.incremental.snapshot.chunk.size' = '%s'"
+                                + ")",
+                        MYSQL_CONTAINER.getHost(),
+                        MYSQL_CONTAINER.getDatabasePort(),
+                        customerDatabase.getUsername(),
+                        customerDatabase.getPassword(),
+                        customerDatabase.getDatabaseName(),
+                        "default_value_test",
+                        getServerId(true),
+                        getSplitSize(true));
+        tEnv.executeSql(sourceDDL);
+        // async submit job
+        TableResult result = tEnv.executeSql("SELECT * FROM default_value_test");
+        JobClient jobClient = result.getJobClient().get();
+        waitForJobStatus(
+                jobClient,
+                Collections.singletonList(RUNNING),
+                Deadline.fromNow(Duration.ofSeconds(10)));
+        CloseableIterator<Row> iterator = result.collect();
+        waitForSnapshotStarted(iterator);
+        // Wait 1s until snapshot phase finished; DDL cannot be applied during snapshot phase.
+        List<String> actualRows = new ArrayList<>(fetchRows(iterator, 2));
+        Thread.sleep(1000L);
+
+        String[] expected =
+                new String[] {
+                    "+I[1, user1, Shanghai, 123567]",
+                    "+I[2, user2, Shanghai, 123567]",
+                    "-D[1, user1, Shanghai, 123567]"
+                };
+
+        // Ship a batch of DDLs with character-set-introducer default values via the binlog first,
+        // then trigger the DELETE. Ordering requirement (key to the reverse-reproduction ability):
+        // the DELETE must happen AFTER every DDL, so that once MySqlDefaultValueConverter fails to
+        // parse the padding inside the quotes, the SourceReader will be stuck and the -D event
+        // will never be consumed; `fetchRows` then fails the case due to the no-restart strategy
+        // combined with the missing event.
+        try (Connection connection = customerDatabase.getJdbcConnection();
+                Statement statement = connection.createStatement()) {
+            // 1) introducer + no padding inside quotes -- baseline case
+            statement.execute(
+                    "alter table default_value_test add column `c_tiny_plain` TINYINT(4) DEFAULT _utf8mb4'0';");
+            // 2) introducer + padding inside quotes -- the core case of this fix
+            statement.execute(
+                    "alter table default_value_test add column `c_tiny_inner_pad` TINYINT(4) DEFAULT _utf8mb4' 0 ' COMMENT 'directive business';");
+            // 3) mixed-case introducer + padding inside quotes
+            statement.execute(
+                    "alter table default_value_test add column `c_int_upper` INT DEFAULT _UTF8MB4' 1 ';");
+            // 4) INT + introducer + padding inside quotes -- reproduces the 42 case from the
+            //    original question
+            statement.execute(
+                    "alter table default_value_test add column `c_int_answer` INT DEFAULT _utf8mb4' 42 ';");
+            // 5) BIGINT + introducer + padding inside quotes
+            statement.execute(
+                    "alter table default_value_test add column `c_bigint` BIGINT DEFAULT _utf8mb4' 10086 ';");
+            // 6) DECIMAL + introducer + padding inside quotes
+            statement.execute(
+                    "alter table default_value_test add column `c_decimal` DECIMAL(8,2) DEFAULT _utf8mb4' 3.14 ';");
+            // 7) DATE + introducer + padding inside quotes -- covers the DATE branch
+            statement.execute(
+                    "alter table default_value_test add column `c_date` DATE DEFAULT _utf8mb4' 2024-01-02 ';");
+            // 8) DATETIME + introducer + padding inside quotes -- covers the TIMESTAMP branch
+            statement.execute(
+                    "alter table default_value_test add column `c_dt` DATETIME DEFAULT _utf8mb4' 2024-01-02 03:04:05 ';");
+            // 9) TINYINT(1) + introducer -- covers the boolean type going through
+            //    NUMBER_DATA_TYPES
+            statement.execute(
+                    "alter table default_value_test add column `c_bool` TINYINT(1) DEFAULT _utf8mb4'1';");
+            // 10) double-quoted literal + padding inside quotes -- directly reproduces the
+            //     `_UTF8MB4" 0 "` case from the original question
+            statement.execute(
+                    "alter table default_value_test add column `c_dq_inner_pad` TINYINT(4) DEFAULT _UTF8MB4\" 0 \" COMMENT 'directive business';");
+            // 11) double-quoted literal + DECIMAL -- covers the DECIMAL branch parsing a
+            //     double-quoted value
+            statement.execute(
+                    "alter table default_value_test add column `c_dq_decimal` DECIMAL(8,2) DEFAULT _utf8mb4\" 3.14 \";");
+            // Trigger the DELETE only after every DDL has succeeded, so the -D event can only
+            // appear after the schema evolution completes normally.
+            statement.execute("DELETE FROM default_value_test WHERE id=1;");
+        }
+        actualRows.addAll(fetchRows(iterator, expected.length - 2));
+        assertEqualsInAnyOrder(Arrays.asList(expected), actualRows);
+        jobClient.cancel().get();
+    }
+
+    /**
+     * Integration test for the <b>snapshot</b> code path when a table is created with columns whose
+     * {@code DEFAULT} clause carries a character-set introducer plus padding spaces inside the
+     * quotes (both single-quoted {@code _utf8mb4' 0 '} and double-quoted {@code _UTF8MB4" 0 "}
+     * forms).
+     *
+     * <p>Default values are parsed in two different code paths inside the connector: during the
+     * snapshot phase the schema is discovered by {@code SHOW CREATE TABLE} whose output is
+     * re-parsed by the Debezium Antlr parser, and during the incremental phase the {@code ALTER
+     * TABLE} statements coming from the binlog are parsed on the fly. Both eventually flow through
+     * {@link io.debezium.connector.mysql.MySqlDefaultValueConverter#convert}.
+     *
+     * <p>Empirically the MySQL server <b>normalizes</b> such default value expressions on the
+     * server side before persisting them, so {@code SHOW CREATE TABLE} returns the fully
+     * canonicalized form (e.g. {@code DEFAULT '0'}) regardless of what the user originally wrote.
+     * That means the snapshot path never actually observes the introducer / padding shape and
+     * cannot serve as a reverse reproduction for this bug (the reverse reproduction is exclusively
+     * covered by {@link #testAlterWithCharsetIntroducerDefaultValue()} which feeds the raw DDL to
+     * Debezium via the binlog). This case therefore acts as a <b>positive verification</b> that the
+     * current fix does not introduce any side effect on the snapshot schema discovery path: the
+     * source must reach RUNNING, the snapshot must yield the initial rows, and a subsequent binlog
+     * INSERT relying on server-side defaults must also flow through, wiring both parsing paths end
+     * to end. Combined with the no-restart strategy, any regression on the snapshot side would fail
+     * the case via {@code fetchRows} timing out.
+     */
+    @Test
+    void testSnapshotWithCharsetIntroducerDefaultValue() throws Exception {
+        setup(true);
+        RestartStrategyUtils.configureNoRestartStrategy(env);
+        customerDatabase.createAndInitialize();
+
+        // Create a dedicated table with character-set-introducer defaults BEFORE the Flink source
+        // starts, so the whole schema (including these defaults) is discovered through
+        // `SHOW CREATE TABLE` during the snapshot phase, i.e. the exact code path the review
+        // comment asks us to cover.
+        try (Connection connection = customerDatabase.getJdbcConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute(
+                    "CREATE TABLE snapshot_cs_default_test ("
+                            + " id INT NOT NULL PRIMARY KEY,"
+                            // single-quoted introducer, no padding -- baseline
+                            + " c_tiny_plain TINYINT(4) DEFAULT _utf8mb4'0',"
+                            // single-quoted introducer, padding inside quotes -- core case
+                            + " c_tiny_inner_pad TINYINT(4) DEFAULT _utf8mb4' 0 ',"
+                            // upper-case introducer, padding inside quotes
+                            + " c_int_upper INT DEFAULT _UTF8MB4' 1 ',"
+                            // INT with padding inside quotes
+                            + " c_int_answer INT DEFAULT _utf8mb4' 42 ',"
+                            // BIGINT with padding inside quotes
+                            + " c_bigint BIGINT DEFAULT _utf8mb4' 10086 ',"
+                            // DECIMAL with padding inside quotes
+                            + " c_decimal DECIMAL(8,2) DEFAULT _utf8mb4' 3.14 ',"
+                            // DATE with padding inside quotes -- exercises the DATE branch
+                            + " c_date DATE DEFAULT _utf8mb4' 2024-01-02 ',"
+                            // DATETIME with padding inside quotes -- exercises the TIMESTAMP branch
+                            + " c_dt DATETIME DEFAULT _utf8mb4' 2024-01-02 03:04:05 ',"
+                            // TINYINT(1) -- boolean going through NUMBER_DATA_TYPES
+                            + " c_bool TINYINT(1) DEFAULT _utf8mb4'1',"
+                            // double-quoted introducer, padding inside quotes -- directly
+                            // reproduces the `_UTF8MB4\" 0 \"` shape from the original bug report
+                            + " c_dq_inner_pad TINYINT(4) DEFAULT _UTF8MB4\" 0 \","
+                            // double-quoted introducer + DECIMAL branch
+                            + " c_dq_decimal DECIMAL(8,2) DEFAULT _utf8mb4\" 3.14 \""
+                            + ");");
+            // Two initial rows -- will be produced by the snapshot phase.
+            statement.execute("INSERT INTO snapshot_cs_default_test (id) VALUES (1),(2);");
+        }
+
+        // Declare Flink table with a subset of columns; we don't need to project every default
+        // column, we only need the source to build the schema successfully -- which forces every
+        // default value to be parsed. Reading `id` alongside two default-driven columns is enough
+        // to observe that (a) the schema parsed OK and (b) the values MySQL filled via those
+        // defaults survived the end-to-end path.
+        String sourceDDL =
+                String.format(
+                        "CREATE TABLE snapshot_cs_default_test ("
+                                + " id INT NOT NULL,"
+                                + " c_tiny_inner_pad TINYINT,"
+                                + " c_dq_inner_pad TINYINT,"
+                                + " primary key (id) not enforced"
+                                + ") WITH ("
+                                + " 'connector' = 'mysql-cdc',"
+                                + " 'hostname' = '%s',"
+                                + " 'port' = '%s',"
+                                + " 'username' = '%s',"
+                                + " 'password' = '%s',"
+                                + " 'database-name' = '%s',"
+                                + " 'table-name' = '%s',"
+                                + " 'scan.incremental.snapshot.enabled' = 'true',"
+                                + " 'server-time-zone' = 'UTC',"
+                                + " 'server-id' = '%s',"
+                                + " 'scan.incremental.snapshot.chunk.size' = '%s'"
+                                + ")",
+                        MYSQL_CONTAINER.getHost(),
+                        MYSQL_CONTAINER.getDatabasePort(),
+                        customerDatabase.getUsername(),
+                        customerDatabase.getPassword(),
+                        customerDatabase.getDatabaseName(),
+                        "snapshot_cs_default_test",
+                        getServerId(true),
+                        getSplitSize(true));
+        tEnv.executeSql(sourceDDL);
+
+        TableResult result = tEnv.executeSql("SELECT * FROM snapshot_cs_default_test");
+        JobClient jobClient = result.getJobClient().get();
+        // If any of the character-set-introducer defaults blows up during snapshot schema
+        // discovery the job never reaches RUNNING and this assertion fails fast.
+        waitForJobStatus(
+                jobClient,
+                Collections.singletonList(RUNNING),
+                Deadline.fromNow(Duration.ofSeconds(10)));
+        CloseableIterator<Row> iterator = result.collect();
+        waitForSnapshotStarted(iterator);
+
+        // Snapshot phase must produce the two rows inserted before source startup.
+        List<String> actualRows = new ArrayList<>(fetchRows(iterator, 2));
+        Thread.sleep(1000L);
+
+        // Insert another row through the binlog, relying on server-side defaults for every column
+        // other than `id`. This exercises the incremental path as well and, together with the
+        // snapshot rows, ties the whole two-path story together.
+        try (Connection connection = customerDatabase.getJdbcConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("INSERT INTO snapshot_cs_default_test (id) VALUES (3);");
+        }
+
+        String[] expected = new String[] {"+I[1, 0, 0]", "+I[2, 0, 0]", "+I[3, 0, 0]"};
         actualRows.addAll(fetchRows(iterator, expected.length - 2));
         assertEqualsInAnyOrder(Arrays.asList(expected), actualRows);
         jobClient.cancel().get();
@@ -2114,7 +2400,16 @@ class MySqlConnectorITCase extends MySqlSourceTestBase {
                                     "Insert into blackhole_table0 select * from debezium_source0");
                             statementSet.addInsertSql(
                                     "Insert into blackhole_table1 select * from debezium_source1");
-                            statementSet.execute().await();
+                            TableResult result = statementSet.execute();
+                            JobClient jobClient = result.getJobClient().get();
+                            CompletableFuture<?> jobExecutionResultFuture =
+                                    jobClient.getJobExecutionResult();
+                            waitUntilCondition(
+                                    jobExecutionResultFuture::isDone,
+                                    Deadline.fromNow(Duration.ofSeconds(120)),
+                                    100L,
+                                    "Condition was not met in given timeout.");
+                            jobExecutionResultFuture.get(1, TimeUnit.SECONDS);
                         })
                 .hasStackTraceContaining(
                         "The 'server-id' in the mysql cdc connector should be globally unique, but conflicts happen now.\n"
@@ -2267,6 +2562,37 @@ class MySqlConnectorITCase extends MySqlSourceTestBase {
         return rows;
     }
 
+    private static List<String> waitAndFetchRows(
+            CloseableIterator<Row> iterator, int size, Duration timeout, String description)
+            throws Exception {
+        List<String> rows = Collections.synchronizedList(new ArrayList<>(size));
+        CompletableFuture<Void> collectFuture =
+                CompletableFuture.runAsync(
+                        () -> {
+                            while (rows.size() < size) {
+                                try {
+                                    if (!iterator.hasNext()) {
+                                        Thread.sleep(100L);
+                                        continue;
+                                    }
+                                    rows.add(iterator.next().toString());
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new RuntimeException(e);
+                                } catch (Exception e) {
+                                    throw new RuntimeException(e);
+                                }
+                            }
+                        });
+        waitUntilCondition(
+                () -> rows.size() >= size,
+                Deadline.fromNow(timeout),
+                100L,
+                String.format("Timed out waiting for %s", description));
+        collectFuture.get(1, TimeUnit.SECONDS);
+        return new ArrayList<>(rows);
+    }
+
     private static void waitForSnapshotStarted(CloseableIterator<Row> iterator) throws Exception {
         while (!iterator.hasNext()) {
             Thread.sleep(1000);
@@ -2313,12 +2639,8 @@ class MySqlConnectorITCase extends MySqlSourceTestBase {
         // async submit job
         TableResult result = tEnv.executeSql("SELECT * FROM varbinary_base64_table");
 
-        // wait for the source startup, we don't have a better way to wait it, use sleep for now
-        do {
-            Thread.sleep(5000L);
-        } while (result.getJobClient().get().getJobStatus().get() != RUNNING);
-
         CloseableIterator<Row> iterator = result.collect();
+        waitForSnapshotStarted(iterator);
 
         try (Connection connection = inventoryDatabase.getJdbcConnection();
                 Statement statement = connection.createStatement()) {

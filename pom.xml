@@ -33,8 +33,7 @@ limitations under the License.
     <packaging>pom</packaging>
 
     <modules>
-        <module>flink-cdc-flink1-compat</module>
-        <module>flink-cdc-flink2-compat</module>
+        <module>flink-cdc-compat</module>
         <module>flink-cdc-cli</module>
         <module>flink-cdc-common</module>
         <module>flink-cdc-composer</module>
@@ -43,6 +42,7 @@ limitations under the License.
         <module>flink-cdc-runtime</module>
         <module>flink-cdc-e2e-tests</module>
         <module>flink-cdc-pipeline-udf-examples</module>
+        <module>flink-cdc-python</module>
         <module>flink-cdc-pipeline-model</module>
     </modules>
 
@@ -61,7 +61,7 @@ limitations under the License.
     </scm>
 
     <properties>
-        <revision>3.7-SNAPSHOT</revision>
+        <revision>3.8-SNAPSHOT</revision>
         <scala.binary.version>2.12</scala.binary.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <!-- Enforce single fork execution due to heavy mini cluster use in the tests -->
@@ -69,12 +69,23 @@ limitations under the License.
         <flink.reuseForks>true</flink.reuseForks>
 
         <!-- dependencies versions -->
-        <flink.1.x.version>1.20.3</flink.1.x.version>
-        <flink.2.x.version>2.2.0</flink.2.x.version>
+        <flink.1.x.version>${flink.1.20.version}</flink.1.x.version>
+        <flink.2.x.version>${flink.2.4.version}</flink.2.x.version>
+        <!-- The default 2.x build targets the latest line. The common modules
+             compile against the oldest supported line of each generation. -->
+        <flink.1.20.version>1.20.6</flink.1.20.version>
+        <flink.2.2.version>2.2.2</flink.2.2.version>
+        <flink.2.3.version>2.3.1</flink.2.3.version>
+        <flink.2.4.version>2.4.0</flink.2.4.version>
         <flink.version>${flink.1.x.version}</flink.version>
+        <!-- Each line module brings in the common adapters for its generation. -->
         <flink.major.version>1.20</flink.major.version>
+        <flink.compat.artifactId>flink-cdc-flink-${flink.major.version}</flink.compat.artifactId>
         <flink.1.x.shaded.guava.version>31.1-jre-17.0</flink.1.x.shaded.guava.version>
-        <flink.2.x.shaded.guava.version>33.4.0-jre-20.0</flink.2.x.shaded.guava.version>
+        <flink.2.2.shaded.guava.version>33.4.0-jre-20.0</flink.2.2.shaded.guava.version>
+        <flink.2.3.shaded.guava.version>33.5.0-jre-21.0</flink.2.3.shaded.guava.version>
+        <flink.2.4.shaded.guava.version>33.7.1-jre-22.0</flink.2.4.shaded.guava.version>
+        <flink.2.x.shaded.guava.version>${flink.2.4.shaded.guava.version}</flink.2.x.shaded.guava.version>
         <shaded.guava.version>${flink.1.x.shaded.guava.version}</shaded.guava.version>
         <flink.shaded.version>17.0</flink.shaded.version>
         <debezium.version>1.9.8.Final</debezium.version>
@@ -115,7 +126,15 @@ limitations under the License.
         <maven.compiler.source>${source.java.version}</maven.compiler.source>
         <maven.compiler.target>${target.java.version}</maven.compiler.target>
         <flink.kafka.connector.version>3.3.0-1.20</flink.kafka.connector.version>
+        <flink.connector.elasticsearch.version>3.1.0-1.20</flink.connector.elasticsearch.version>
         <paimon.flink.major.version>1.20</paimon.flink.major.version>
+        <fluss.flink.major.version>1.20</fluss.flink.major.version>
+        <!-- Connectors whose external SDK has no artifacts for the flink2
+             generation wire their shade and deploy plugin skips to this flag.
+             It flips to true under the flink2 profile, so the opted-in
+             connectors skip their fat jar and deploy on that line while they
+             still compile and run their unit tests, until the SDK catches up. -->
+        <connector.generation.skip>false</connector.generation.skip>
     </properties>
 
     <dependencyManagement>
@@ -134,6 +153,20 @@ limitations under the License.
                 <version>${junit.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
+            </dependency>
+
+            <!-- Flink 2.4 test utilities bring an SLF4J 2 binding that conflicts
+                 with the SLF4J 1.7 binding on the CDC test classpath. -->
+            <dependency>
+                <groupId>org.apache.flink</groupId>
+                <artifactId>flink-test-utils-junit</artifactId>
+                <version>${flink.version}</version>
+                <exclusions>
+                    <exclusion>
+                        <groupId>org.apache.logging.log4j</groupId>
+                        <artifactId>log4j-slf4j2-impl</artifactId>
+                    </exclusion>
+                </exclusions>
             </dependency>
 
             <dependency>
@@ -448,6 +481,11 @@ limitations under the License.
                         <!-- Build files -->
                         <exclude>**/*.iml</exclude>
                         <!-- Docs -->
+                        <exclude>docs/node_modules/**</exclude>
+                        <exclude>docs/target-alias/**</exclude>
+                        <exclude>docs/package.json</exclude>
+                        <exclude>docs/package-lock.json</exclude>
+                        <exclude>docs/i18n/**/*.json</exclude>
                         <exclude>docs/themes/book/**</exclude>
                         <exclude>docs/static/**</exclude>
                         <exclude>docs/assets/github.css</exclude>
@@ -468,6 +506,12 @@ limitations under the License.
                         <exclude>
                             flink-cdc-connect/flink-cdc-source-connectors/flink-connector-db2-cdc/src/test/resources/db2_server/Dockerfile
                         </exclude>
+                        <!-- Certificate files -->
+                        <exclude>**/ssl/*.crt</exclude>
+                        <exclude>**/ssl/*.csr</exclude>
+                        <exclude>**/ssl/*.ext</exclude>
+                        <exclude>**/ssl/*.key</exclude>
+                        <exclude>**/ssl/*.srl</exclude>
                     </excludes>
                 </configuration>
             </plugin>
@@ -653,6 +697,23 @@ limitations under the License.
                             </rules>
                         </configuration>
                     </execution>
+                    <execution>
+                        <id>enforce-maven</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireMavenVersion>
+                                    <!-- enforce at least mvn version 3.1.1 (see FLINK-12447) -->
+                                    <version>[3.1.1,)</version>
+                                </requireMavenVersion>
+                                <requireJavaVersion>
+                                    <version>${source.java.version}</version>
+                                </requireJavaVersion>
+                            </rules>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
 
@@ -713,29 +774,6 @@ limitations under the License.
                 <configuration>
                     <generateBackupPoms>false</generateBackupPoms>
                 </configuration>
-            </plugin>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-enforcer-plugin</artifactId>
-                <executions>
-                    <execution>
-                        <id>enforce-maven</id>
-                        <goals>
-                            <goal>enforce</goal>
-                        </goals>
-                        <configuration>
-                            <rules>
-                                <requireMavenVersion>
-                                    <!-- enforce at least mvn version 3.1.1 (see FLINK-12447) -->
-                                    <version>[3.1.1,)</version>
-                                </requireMavenVersion>
-                                <requireJavaVersion>
-                                    <version>${source.java.version}</version>
-                                </requireJavaVersion>
-                            </rules>
-                        </configuration>
-                    </execution>
-                </executions>
             </plugin>
         </plugins>
     </build>
@@ -854,9 +892,17 @@ limitations under the License.
         <profile>
             <id>flink2</id>
             <properties>
+                <flink.version>${flink.2.x.version}</flink.version>
+                <flink.major.version>2.4</flink.major.version>
                 <flink.kafka.connector.version>4.0.1-2.0</flink.kafka.connector.version>
-                <paimon.flink.major.version>2.1</paimon.flink.major.version>
+                <flink.connector.elasticsearch.version>4.0.0-2.0</flink.connector.elasticsearch.version>
+                <!-- Latest Flink artifacts published by Paimon 2.1.0 and Fluss 1.0.0. -->
+                <paimon.flink.major.version>2.2</paimon.flink.major.version>
                 <iceberg.flink.major.version>2.0</iceberg.flink.major.version>
+                <fluss.flink.major.version>2.3</fluss.flink.major.version>
+                <!-- Opted-in connectors (external SDK without flink2 artifacts)
+                     skip their fat jar and deploy on this line. -->
+                <connector.generation.skip>true</connector.generation.skip>
             </properties>
             <build>
                 <pluginManagement>
@@ -900,6 +946,35 @@ limitations under the License.
                     </plugins>
                 </pluginManagement>
             </build>
+        </profile>
+        <!-- CI and the release script pass -Pflink2 -Dflink.major.version=2.x.
+             Select the matching dependencies without overriding the pinned compat modules. -->
+        <profile>
+            <id>flink-2.2</id>
+            <activation>
+                <property>
+                    <name>flink.major.version</name>
+                    <value>2.2</value>
+                </property>
+            </activation>
+            <properties>
+                <flink.2.x.version>${flink.2.2.version}</flink.2.x.version>
+                <flink.2.x.shaded.guava.version>${flink.2.2.shaded.guava.version}</flink.2.x.shaded.guava.version>
+                <fluss.flink.major.version>2.2</fluss.flink.major.version>
+            </properties>
+        </profile>
+        <profile>
+            <id>flink-2.3</id>
+            <activation>
+                <property>
+                    <name>flink.major.version</name>
+                    <value>2.3</value>
+                </property>
+            </activation>
+            <properties>
+                <flink.2.x.version>${flink.2.3.version}</flink.2.x.version>
+                <flink.2.x.shaded.guava.version>${flink.2.3.shaded.guava.version}</flink.2.x.shaded.guava.version>
+            </properties>
         </profile>
         <profile>
             <id>java-17-target</id>

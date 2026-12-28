@@ -17,7 +17,7 @@
 
 package org.apache.flink.cdc.connectors.mysql.utils;
 
-import org.apache.flink.configuration.ConfigurationUtils;
+import org.apache.flink.configuration.ConfigurationUtilsAdapter;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,7 +33,7 @@ public class OptionUtils {
     private OptionUtils() {}
 
     public static void printOptions(String identifier, Map<String, String> config) {
-        Map<String, String> hideMap = ConfigurationUtils.hideSensitiveValues(config);
+        Map<String, String> hideMap = ConfigurationUtilsAdapter.hideSensitiveValues(config);
         LOG.info("Print {} connector configuration:", identifier);
         for (String key : hideMap.keySet()) {
             LOG.info("{} = {}", key, hideMap.get(key));

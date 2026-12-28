@@ -111,6 +111,48 @@ class EventRecordSerializationSchemaTest {
     }
 
     @Test
+    void testMultiTableTransactionMarksWhenEnabled() throws Exception {
+        org.apache.flink.configuration.Configuration sinkConfig =
+                new org.apache.flink.configuration.Configuration();
+        sinkConfig.set(StarRocksSinkOptions.SINK_MULTI_TABLE_TXN_ENABLED, true);
+        EventRecordSerializationSchema multiTableSerializer =
+                new EventRecordSerializationSchema(ZoneId.of("+08"));
+        multiTableSerializer.open(
+                new MockInitializationContext(),
+                new DefaultStarRocksSinkContext(
+                        new MockInitContext(),
+                        new StarRocksSinkOptions(sinkConfig, new HashMap<>())));
+
+        StarRocksRowData rowData = serializeSimpleInsert(multiTableSerializer);
+        Assertions.assertThat(rowData.getSourcePartition()).isEqualTo(0);
+        Assertions.assertThat(rowData.isTransactionEnd()).isTrue();
+    }
+
+    @Test
+    void testDefaultMarksWhenMultiTableTransactionDisabled() throws Exception {
+        StarRocksRowData rowData = serializeSimpleInsert(serializer);
+        Assertions.assertThat(rowData.getSourcePartition()).isEqualTo(-1);
+        Assertions.assertThat(rowData.isTransactionEnd()).isFalse();
+    }
+
+    private StarRocksRowData serializeSimpleInsert(EventRecordSerializationSchema schema) {
+        TableId tableId = TableId.parse("test.tbl");
+        Schema schema1 =
+                Schema.newBuilder()
+                        .physicalColumn("col1", new IntType())
+                        .primaryKey("col1")
+                        .build();
+        schema.serialize(new CreateTableEvent(tableId, schema1));
+
+        BinaryRecordDataGenerator generator =
+                new BinaryRecordDataGenerator(
+                        schema1.getColumnDataTypes().toArray(new DataType[0]));
+        DataChangeEvent insertEvent =
+                DataChangeEvent.insertEvent(tableId, generator.generate(new Object[] {1}));
+        return schema.serialize(insertEvent);
+    }
+
+    @Test
     void testMixedSchemaAndDataChanges() throws Exception {
         // 1. create table1, and insert/delete/update data
         TableId table1 = TableId.parse("test.tbl1");
@@ -139,7 +181,7 @@ class EventRecordSerializationSchemaTest {
                                 }));
         verifySerializeResult(
                 table1,
-                "{\"col1\":1,\"col2\":true,\"col3\":\"2023-11-27 18:00:00\",\"__op\":0}",
+                "{\"col1\":1,\"col2\":true,\"col3\":\"2023-11-27 18:00:00.000000\",\"__op\":0}",
                 serializer.serialize(insertEvent1));
 
         DataChangeEvent deleteEvent1 =
@@ -154,7 +196,7 @@ class EventRecordSerializationSchemaTest {
                                 }));
         verifySerializeResult(
                 table1,
-                "{\"col1\":2,\"col2\":false,\"col3\":\"2023-11-27 19:00:00\",\"__op\":1}",
+                "{\"col1\":2,\"col2\":false,\"col3\":\"2023-11-27 19:00:00.000000\",\"__op\":1}",
                 serializer.serialize(deleteEvent1));
 
         DataChangeEvent updateEvent1 =
@@ -176,7 +218,7 @@ class EventRecordSerializationSchemaTest {
                                 }));
         verifySerializeResult(
                 table1,
-                "{\"col1\":3,\"col2\":true,\"col3\":\"2023-11-27 21:00:00\",\"__op\":0}",
+                "{\"col1\":3,\"col2\":true,\"col3\":\"2023-11-27 21:00:00.000000\",\"__op\":0}",
                 serializer.serialize(updateEvent1));
 
         // 2. create table2, and insert data
@@ -243,7 +285,7 @@ class EventRecordSerializationSchemaTest {
                                 }));
         verifySerializeResult(
                 table1,
-                "{\"col1\":4,\"col2\":true,\"col3\":\"2023-11-27 21:00:00\",\"col4\":83.23,\"col5\":9,\"col6\":\"2023-11-27 19:00:00\",\"__op\":1}",
+                "{\"col1\":4,\"col2\":true,\"col3\":\"2023-11-27 21:00:00.000000\",\"col4\":83.23,\"col5\":9,\"col6\":\"2023-11-27 19:00:00.000000\",\"__op\":1}",
                 Objects.requireNonNull(serializer.serialize(deleteEvent2)));
 
         // 4. drop columns from table2, and insert data

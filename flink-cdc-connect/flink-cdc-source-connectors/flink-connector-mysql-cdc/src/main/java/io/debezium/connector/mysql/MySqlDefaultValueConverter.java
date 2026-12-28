@@ -60,7 +60,7 @@ public class MySqlDefaultValueConverter implements DefaultValueConverter {
             Pattern.compile("([0-9]*-[0-9]*-[0-9]*) ([0-9]*:[0-9]*:[0-9]*(\\.([0-9]*))?)");
 
     private static final Pattern CHARSET_INTRODUCER_PATTERN =
-            Pattern.compile("^_[A-Za-z0-9]+'(.*)'$");
+            Pattern.compile("^_[A-Za-z0-9]+(?:'(.*)'|\"(.*)\")$");
 
     @Immutable
     private static final Set<Integer> TRIM_DATA_TYPES =
@@ -153,13 +153,10 @@ public class MySqlDefaultValueConverter implements DefaultValueConverter {
             return value;
         }
 
-        // trim non varchar data types before converting
         if (TRIM_DATA_TYPES.contains(column.jdbcType())) {
-            value = value.trim();
+            // Older table schemas may contain raw introducers for numeric and temporal defaults.
+            value = stripCharacterSetIntroducer(value.trim()).trim();
         }
-
-        // strip character set introducer on default value expressions
-        value = stripCharacterSetIntroducer(value);
 
         // boolean is also INT(1) or TINYINT(1)
         if (NUMBER_DATA_TYPES.contains(column.jdbcType())
@@ -522,6 +519,12 @@ public class MySqlDefaultValueConverter implements DefaultValueConverter {
 
     private String stripCharacterSetIntroducer(String value) {
         final Matcher matcher = CHARSET_INTRODUCER_PATTERN.matcher(value);
-        return !matcher.matches() ? value : matcher.group(1);
+        if (!matcher.matches()) {
+            return value;
+        }
+        // group(1) matches when the literal is wrapped by single quotes,
+        // group(2) matches when it is wrapped by double quotes. Only one of them is non-null.
+        final String singleQuoted = matcher.group(1);
+        return singleQuoted != null ? singleQuoted : matcher.group(2);
     }
 }

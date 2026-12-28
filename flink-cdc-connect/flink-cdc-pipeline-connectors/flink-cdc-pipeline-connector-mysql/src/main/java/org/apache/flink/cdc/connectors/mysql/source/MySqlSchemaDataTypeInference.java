@@ -22,6 +22,7 @@ import org.apache.flink.cdc.common.types.DataType;
 import org.apache.flink.cdc.common.types.DataTypes;
 import org.apache.flink.cdc.debezium.event.DebeziumSchemaDataTypeInference;
 
+import io.debezium.data.EnumSet;
 import io.debezium.data.geometry.Geometry;
 import io.debezium.data.geometry.Point;
 import org.apache.kafka.connect.data.Schema;
@@ -31,6 +32,16 @@ import org.apache.kafka.connect.data.Schema;
 public class MySqlSchemaDataTypeInference extends DebeziumSchemaDataTypeInference {
 
     private static final long serialVersionUID = 1L;
+
+    @Override
+    protected DataType inferString(Object value, Schema schema) {
+        // MySqlTypeUtils maps SET to ARRAY<STRING> in the table schema, so the record must use the
+        // same type. Debezium represents a SET value as a comma separated string.
+        if (EnumSet.LOGICAL_NAME.equals(schema.name())) {
+            return DataTypes.ARRAY(DataTypes.STRING());
+        }
+        return super.inferString(value, schema);
+    }
 
     protected DataType inferStruct(Object value, Schema schema) {
         // the Geometry datatype in MySQL will be converted to

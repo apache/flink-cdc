@@ -18,6 +18,8 @@
 package org.apache.flink.cdc.connectors.starrocks.sink;
 
 import org.apache.flink.cdc.common.configuration.Configuration;
+import org.apache.flink.cdc.common.data.LocalZonedTimestampData;
+import org.apache.flink.cdc.common.data.TimestampData;
 import org.apache.flink.cdc.common.data.binary.BinaryRecordData;
 import org.apache.flink.cdc.common.data.binary.BinaryStringData;
 import org.apache.flink.cdc.common.event.AddColumnEvent;
@@ -57,10 +59,14 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.apache.flink.cdc.common.pipeline.PipelineOptions.DEFAULT_SCHEMA_OPERATOR_RPC_TIMEOUT;
@@ -101,7 +107,12 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                 Schema.newBuilder()
                         .column(new PhysicalColumn("id", DataTypes.INT().notNull(), null))
                         .column(new PhysicalColumn("number", DataTypes.DOUBLE(), null))
-                        .column(new PhysicalColumn("name", DataTypes.VARCHAR(17), null))
+                        .column(
+                                new PhysicalColumn(
+                                        "name",
+                                        DataTypes.VARCHAR(17),
+                                        "\"name\"",
+                                        "\"name\\\\default\""))
                         .primaryKey("id")
                         .build();
 
@@ -123,9 +134,16 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                         Collections.singletonList(
                                 new AddColumnEvent.ColumnWithPosition(
                                         new PhysicalColumn(
-                                                "extra_decimal",
-                                                DataTypes.DECIMAL(17, 0),
-                                                null)))));
+                                                "extra_decimal", DataTypes.DECIMAL(17, 0), null)))),
+                new AddColumnEvent(
+                        tableId,
+                        Collections.singletonList(
+                                new AddColumnEvent.ColumnWithPosition(
+                                        new PhysicalColumn(
+                                                "extra_string",
+                                                DataTypes.VARCHAR(17),
+                                                "\"extra_string\"",
+                                                "\"extra\\\\string\"")))));
     }
 
     private List<Event> generateDropColumnEvents(TableId tableId) {
@@ -271,6 +289,80 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
     }
 
     @Test
+    void testTimestampPrecisionWithLocalTimeZone() throws Exception {
+        TableId tableId =
+                TableId.tableId(StarRocksContainer.STARROCKS_DATABASE_NAME, "timestamp_precision");
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.INT().notNull())
+                        .physicalColumn("ts3", DataTypes.TIMESTAMP(3))
+                        .physicalColumn("ts6", DataTypes.TIMESTAMP(6))
+                        .physicalColumn("ltz6", DataTypes.TIMESTAMP_LTZ(6))
+                        .physicalColumn("ts9", DataTypes.TIMESTAMP(9))
+                        .primaryKey("id")
+                        .build();
+        BinaryRecordData row =
+                generate(
+                        schema,
+                        1,
+                        TimestampData.fromLocalDateTime(
+                                LocalDateTime.parse("2024-01-01T12:00:00.123")),
+                        TimestampData.fromLocalDateTime(
+                                LocalDateTime.parse("2024-01-01T12:00:00.123456")),
+                        LocalZonedTimestampData.fromInstant(
+                                Instant.parse("2024-01-01T12:00:00.123456Z")),
+                        TimestampData.fromLocalDateTime(
+                                LocalDateTime.parse("2024-01-01T12:00:00.123456789")));
+
+        runJobWithEvents(
+                Arrays.asList(
+                        new CreateTableEvent(tableId, schema),
+                        DataChangeEvent.insertEvent(tableId, row)),
+                "Asia/Shanghai");
+
+        Assertions.assertThat(inspectTableSchema(tableId))
+                .containsExactly(
+                        "id | int | NO | true | null",
+                        "ts3 | datetime | YES | false | null",
+                        "ts6 | datetime | YES | false | null",
+                        "ltz6 | datetime | YES | false | null",
+                        "ts9 | datetime | YES | false | null");
+        Assertions.assertThat(fetchTableContent(tableId, 5))
+                .containsExactly(
+                        "1 | 2024-01-01 12:00:00.123 | 2024-01-01 12:00:00.123456"
+                                + " | 2024-01-01 20:00:00.123456 | 2024-01-01 12:00:00.123456");
+    }
+
+    @Test
+    void testStarRocksDataTypeWithUnicodeCharMaxBytes() throws Exception {
+        TableId tableId =
+                TableId.tableId(
+                        StarRocksContainer.STARROCKS_DATABASE_NAME,
+                        StarRocksContainer.STARROCKS_TABLE_NAME);
+        Schema schema =
+                Schema.newBuilder()
+                        .column(new PhysicalColumn("id", DataTypes.INT().notNull(), "ID"))
+                        .column(new PhysicalColumn("char", DataTypes.CHAR(17), "Char"))
+                        .column(new PhysicalColumn("varchar", DataTypes.VARCHAR(17), "Var Char"))
+                        .primaryKey("id")
+                        .build();
+
+        runJobWithEvents(
+                Collections.singletonList(new CreateTableEvent(tableId, schema)),
+                new Configuration().set(StarRocksDataSinkOptions.UNICODE_CHAR_MAX_BYTES, 4));
+
+        List<String> actual = inspectTableSchema(tableId);
+        List<String> expected =
+                Arrays.asList(
+                        "id | int | NO | true | null",
+                        // 4 bytes per character instead of the default 3
+                        "char | char(68) | YES | false | null",
+                        "varchar | varchar(68) | YES | false | null");
+
+        assertEqualsInOrder(expected, actual);
+    }
+
+    @Test
     void testStarRocksAddColumn() throws Exception {
         TableId tableId =
                 TableId.tableId(
@@ -285,10 +377,11 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                 Arrays.asList(
                         "id | int | NO | true | null",
                         "number | double | YES | false | null",
-                        "name | varchar(51) | YES | false | null",
+                        "name | varchar(51) | YES | false | \"name\\\\default\"",
                         "extra_date | date | YES | false | null",
                         "extra_bool | boolean | YES | false | null",
-                        "extra_decimal | decimal(17,0) | YES | false | null");
+                        "extra_decimal | decimal(17,0) | YES | false | null",
+                        "extra_string | varchar(51) | YES | false | \"extra\\\\string\"");
 
         assertEqualsInOrder(expected, actual);
     }
@@ -426,6 +519,19 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
     }
 
     private void runJobWithEvents(List<Event> events) throws Exception {
+        runJobWithEvents(events, new Configuration());
+    }
+
+    private void runJobWithEvents(List<Event> events, Configuration extraConfig) throws Exception {
+        runJobWithEvents(events, extraConfig, "UTC");
+    }
+
+    private void runJobWithEvents(List<Event> events, String localTimeZone) throws Exception {
+        runJobWithEvents(events, new Configuration(), localTimeZone);
+    }
+
+    private void runJobWithEvents(
+            List<Event> events, Configuration extraConfig, String localTimeZone) throws Exception {
         DataStream<Event> stream = env.fromData(events, new EventTypeInfo()).setParallelism(1);
 
         Configuration config =
@@ -434,8 +540,9 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                         .set(JDBC_URL, STARROCKS_CONTAINER.getJdbcUrl())
                         .set(USERNAME, StarRocksContainer.STARROCKS_USERNAME)
                         .set(PASSWORD, StarRocksContainer.STARROCKS_PASSWORD);
+        config.addAll(extraConfig);
 
-        DataSink starRocksSink = createStarRocksDataSink(config);
+        DataSink starRocksSink = createStarRocksDataSink(config, localTimeZone);
 
         String schemaOperatorUid = "$$_schema_operator_$$";
 
@@ -444,7 +551,7 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                         SchemaChangeBehavior.EVOLVE,
                         schemaOperatorUid,
                         DEFAULT_SCHEMA_OPERATOR_RPC_TIMEOUT,
-                        "UTC");
+                        localTimeZone);
 
         OperatorIDGenerator schemaOperatorIDGenerator = new OperatorIDGenerator(schemaOperatorUid);
 
@@ -583,6 +690,187 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
         assertEqualsInOrder(expected, actual);
     }
 
+    @Test
+    void testSpecialCharactersInCommentAndDefaultValueInCreateTable() throws Exception {
+        TableId tableId =
+                TableId.tableId(
+                        StarRocksContainer.STARROCKS_DATABASE_NAME,
+                        StarRocksContainer.STARROCKS_TABLE_NAME);
+
+        Schema schema =
+                Schema.newBuilder()
+                        .column(new PhysicalColumn("id", DataTypes.INT().notNull(), null))
+                        .column(
+                                new PhysicalColumn(
+                                        "col_backslash",
+                                        DataTypes.VARCHAR(100),
+                                        "comment with \\ backslash",
+                                        "default\\value"))
+                        .column(
+                                new PhysicalColumn(
+                                        "col_quote",
+                                        DataTypes.VARCHAR(100),
+                                        "comment with \" double quote",
+                                        "default\"value"))
+                        .column(
+                                new PhysicalColumn(
+                                        "col_newline",
+                                        DataTypes.VARCHAR(100),
+                                        "comment with \n newline",
+                                        "default\nvalue"))
+                        .column(
+                                new PhysicalColumn(
+                                        "col_mixed",
+                                        DataTypes.VARCHAR(100),
+                                        "mixed \\ and \" and \n chars",
+                                        "mix\\ed\"val\nue"))
+                        .column(
+                                new PhysicalColumn(
+                                        "col_crlf",
+                                        DataTypes.VARCHAR(100),
+                                        "comment with \r\n CRLF",
+                                        "default\r\nvalue"))
+                        .column(
+                                new PhysicalColumn(
+                                        "col_literal_backslash_n",
+                                        DataTypes.VARCHAR(100),
+                                        "comment with \\n literal",
+                                        "default\\nvalue"))
+                        .primaryKey("id")
+                        .build();
+
+        runJobWithEvents(Collections.singletonList(new CreateTableEvent(tableId, schema)));
+
+        List<String> actual = inspectTableSchema(tableId);
+
+        List<String> expected =
+                Arrays.asList(
+                        "id | int | NO | true | null",
+                        "col_backslash | varchar(300) | YES | false | default\\value",
+                        "col_quote | varchar(300) | YES | false | default\"value",
+                        "col_newline | varchar(300) | YES | false | default\nvalue",
+                        "col_mixed | varchar(300) | YES | false | mix\\ed\"val\nue",
+                        "col_crlf | varchar(300) | YES | false | default\r\nvalue",
+                        "col_literal_backslash_n | varchar(300) | YES | false | default\\nvalue");
+
+        assertEqualsInOrder(expected, actual);
+
+        List<String> comments = inspectColumnComments(tableId);
+        List<String> expectedComments =
+                Arrays.asList(
+                        "id | ",
+                        "col_backslash | comment with \\ backslash",
+                        "col_quote | comment with \" double quote",
+                        "col_newline | comment with \n newline",
+                        "col_mixed | mixed \\ and \" and \n chars",
+                        "col_crlf | comment with \r\n CRLF",
+                        "col_literal_backslash_n | comment with \\n literal");
+
+        assertEqualsInOrder(expectedComments, comments);
+    }
+
+    @Test
+    void testSpecialCharactersInCommentAndDefaultValueInAddColumn() throws Exception {
+        TableId tableId =
+                TableId.tableId(
+                        StarRocksContainer.STARROCKS_DATABASE_NAME,
+                        StarRocksContainer.STARROCKS_TABLE_NAME);
+
+        Schema initialSchema =
+                Schema.newBuilder()
+                        .column(new PhysicalColumn("id", DataTypes.INT().notNull(), null))
+                        .column(new PhysicalColumn("name", DataTypes.VARCHAR(50), null))
+                        .primaryKey("id")
+                        .build();
+
+        List<Event> events = new ArrayList<>();
+        events.add(new CreateTableEvent(tableId, initialSchema));
+
+        events.add(
+                new AddColumnEvent(
+                        tableId,
+                        Collections.singletonList(
+                                new AddColumnEvent.ColumnWithPosition(
+                                        new PhysicalColumn(
+                                                "col_backslash",
+                                                DataTypes.VARCHAR(100),
+                                                "comment with \\ backslash",
+                                                "default\\value")))));
+
+        events.add(
+                new AddColumnEvent(
+                        tableId,
+                        Collections.singletonList(
+                                new AddColumnEvent.ColumnWithPosition(
+                                        new PhysicalColumn(
+                                                "col_quote",
+                                                DataTypes.VARCHAR(100),
+                                                "comment with \" double quote",
+                                                "default\"value")))));
+
+        events.add(
+                new AddColumnEvent(
+                        tableId,
+                        Collections.singletonList(
+                                new AddColumnEvent.ColumnWithPosition(
+                                        new PhysicalColumn(
+                                                "col_newline",
+                                                DataTypes.VARCHAR(100),
+                                                "comment with \n newline",
+                                                "default\nvalue")))));
+
+        events.add(
+                new AddColumnEvent(
+                        tableId,
+                        Collections.singletonList(
+                                new AddColumnEvent.ColumnWithPosition(
+                                        new PhysicalColumn(
+                                                "col_crlf",
+                                                DataTypes.VARCHAR(100),
+                                                "comment with \r\n CRLF",
+                                                "default\r\nvalue")))));
+
+        events.add(
+                new AddColumnEvent(
+                        tableId,
+                        Collections.singletonList(
+                                new AddColumnEvent.ColumnWithPosition(
+                                        new PhysicalColumn(
+                                                "col_literal_backslash_n",
+                                                DataTypes.VARCHAR(100),
+                                                "comment with \\n literal",
+                                                "default\\nvalue")))));
+
+        runJobWithEvents(events);
+
+        List<String> actual = inspectTableSchema(tableId);
+
+        List<String> expected =
+                Arrays.asList(
+                        "id | int | NO | true | null",
+                        "name | varchar(150) | YES | false | null",
+                        "col_backslash | varchar(300) | YES | false | default\\value",
+                        "col_quote | varchar(300) | YES | false | default\"value",
+                        "col_newline | varchar(300) | YES | false | default\nvalue",
+                        "col_crlf | varchar(300) | YES | false | default\r\nvalue",
+                        "col_literal_backslash_n | varchar(300) | YES | false | default\\nvalue");
+
+        assertEqualsInOrder(expected, actual);
+
+        List<String> comments = inspectColumnComments(tableId);
+        List<String> expectedComments =
+                Arrays.asList(
+                        "id | ",
+                        "name | ",
+                        "col_backslash | comment with \\ backslash",
+                        "col_quote | comment with \" double quote",
+                        "col_newline | comment with \n newline",
+                        "col_crlf | comment with \r\n CRLF",
+                        "col_literal_backslash_n | comment with \\n literal");
+
+        assertEqualsInOrder(expectedComments, comments);
+    }
+
     /** Microsecond variant: '0000-00-00 00:00:00.000000'. */
     private static final String INVALID_DATETIME_WITH_MICROS = "0000-00-00 00:00:00.000000";
 
@@ -626,6 +914,102 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                                 + StarRocksUtils.DEFAULT_DATETIME);
 
         assertEqualsInOrder(expected, actual);
+    }
+
+    @Test
+    void testAlterColumnTypePreservesDefaultValueAndComment() throws Exception {
+        TableId tableId =
+                TableId.tableId(
+                        StarRocksContainer.STARROCKS_DATABASE_NAME,
+                        StarRocksContainer.STARROCKS_TABLE_NAME);
+
+        Schema schema =
+                Schema.newBuilder()
+                        .column(new PhysicalColumn("id", DataTypes.INT().notNull(), null))
+                        .column(new PhysicalColumn("number", DataTypes.INT(), "num", "0"))
+                        .column(
+                                new PhysicalColumn(
+                                        "name", DataTypes.VARCHAR(17), "name_comment", "unknown"))
+                        .column(
+                                new PhysicalColumn(
+                                        "empty_default", DataTypes.VARCHAR(17), "empty", ""))
+                        .column(
+                                new PhysicalColumn(
+                                        "special_default",
+                                        DataTypes.VARCHAR(17),
+                                        "c\"d\\e",
+                                        "a\"b\\c"))
+                        .column(
+                                new PhysicalColumn(
+                                        "no_default", DataTypes.VARCHAR(17), "no_default_comment"))
+                        .primaryKey("id")
+                        .build();
+
+        Map<String, DataType> typeMapping = new LinkedHashMap<>();
+        typeMapping.put("number", DataTypes.BIGINT());
+        typeMapping.put("name", DataTypes.VARCHAR(19));
+        typeMapping.put("empty_default", DataTypes.VARCHAR(19));
+        typeMapping.put("special_default", DataTypes.VARCHAR(19));
+        typeMapping.put("no_default", DataTypes.VARCHAR(19));
+
+        // StarRocks runs schema changes asynchronously, so apply one column per job and wait for
+        // each MODIFY COLUMN to finish before submitting the next one.
+        for (Map.Entry<String, DataType> entry : typeMapping.entrySet()) {
+            runJobWithEvents(
+                    Arrays.asList(
+                            new CreateTableEvent(tableId, schema),
+                            new AlterColumnTypeEvent(
+                                    tableId,
+                                    Collections.singletonMap(entry.getKey(), entry.getValue()))));
+            waitAlterDone(tableId, 60000L);
+        }
+
+        List<String> actual = inspectTableSchema(tableId);
+        List<String> expected =
+                Arrays.asList(
+                        "id | int | NO | true | null",
+                        "number | bigint | YES | false | 0",
+                        "name | varchar(57) | YES | false | unknown",
+                        "empty_default | varchar(57) | YES | false | ",
+                        "special_default | varchar(57) | YES | false | a\"b\\c",
+                        "no_default | varchar(57) | YES | false | null");
+        assertEqualsInOrder(expected, actual);
+
+        Assertions.assertThat(inspectColumnComments(tableId))
+                .containsExactly(
+                        "id | ",
+                        "number | num",
+                        "name | name_comment",
+                        "empty_default | empty",
+                        "special_default | c\"d\\e",
+                        "no_default | no_default_comment");
+    }
+
+    @Test
+    void testAlterColumnTypeMatchesColumnNameCaseInsensitively() throws Exception {
+        TableId tableId =
+                TableId.tableId(
+                        StarRocksContainer.STARROCKS_DATABASE_NAME,
+                        StarRocksContainer.STARROCKS_TABLE_NAME);
+
+        Schema schema =
+                Schema.newBuilder()
+                        .column(new PhysicalColumn("id", DataTypes.INT().notNull(), null))
+                        .column(new PhysicalColumn("b", DataTypes.VARCHAR(17), "abc", "xyz"))
+                        .primaryKey("id")
+                        .build();
+
+        runJobWithEvents(
+                Arrays.asList(
+                        new CreateTableEvent(tableId, schema),
+                        new AlterColumnTypeEvent(
+                                tableId, Collections.singletonMap("B", DataTypes.VARCHAR(19)))));
+        waitAlterDone(tableId, 60000L);
+
+        Assertions.assertThat(inspectTableSchema(tableId))
+                .containsExactly(
+                        "id | int | NO | true | null", "b | varchar(57) | YES | false | xyz");
+        Assertions.assertThat(inspectColumnComments(tableId)).containsExactly("id | ", "b | abc");
     }
 
     @Test

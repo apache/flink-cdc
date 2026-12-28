@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.mysql.debezium.task.context;
 
+import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.cdc.connectors.mysql.debezium.DebeziumUtils;
 import org.apache.flink.cdc.connectors.mysql.debezium.EmbeddedFlinkDatabaseHistory;
 import org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.EventDispatcherImpl;
@@ -54,6 +55,7 @@ import io.debezium.util.Clock;
 import io.debezium.util.Collect;
 import io.debezium.util.SchemaNameAdjuster;
 import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.errors.ConnectException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -61,6 +63,8 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset.BINLOG_FILENAME_OFFSET_KEY;
 import static org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffsetUtils.initializeEffectiveOffset;
@@ -75,6 +79,8 @@ public class StatefulTaskContext implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(StatefulTaskContext.class);
     private static final int DEFAULT_BINLOG_QUEUE_SIZE_IN_SNAPSHOT_SCAN = 1024;
+    private static final long QUEUE_DRAINER_JOIN_TIMEOUT_MS = 5_000L;
+    private static final long PRODUCER_FAILURE_BACKOFF_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
     private static final Clock clock = Clock.SYSTEM;
 
     private final MySqlSourceConfig sourceConfig;
@@ -107,6 +113,29 @@ public class StatefulTaskContext implements AutoCloseable {
         this.metadataProvider = new MySqlEventMetadataProvider();
         this.binaryLogClient = binaryLogClient;
         this.connection = connection;
+    }
+
+    @VisibleForTesting
+    StatefulTaskContext(
+            MySqlSourceConfig sourceConfig,
+            BinaryLogClient binaryLogClient,
+            MySqlConnection connection,
+            ChangeEventQueue<DataChangeEvent> queue) {
+        this(sourceConfig, binaryLogClient, connection);
+        this.queue = queue;
+    }
+
+    @VisibleForTesting
+    StatefulTaskContext(
+            MySqlSourceConfig sourceConfig,
+            BinaryLogClient binaryLogClient,
+            MySqlConnection connection,
+            ChangeEventQueue<DataChangeEvent> queue,
+            MySqlDatabaseSchema databaseSchema,
+            EventDispatcherImpl<TableId> dispatcher) {
+        this(sourceConfig, binaryLogClient, connection, queue);
+        this.databaseSchema = databaseSchema;
+        this.dispatcher = dispatcher;
     }
 
     public void configure(MySqlSplit mySqlSplit) {
@@ -302,22 +331,71 @@ public class StatefulTaskContext implements AutoCloseable {
 
     @Override
     public void close() throws Exception {
-        // BinaryLogClient still tries to enqueue records, if this queue is full, it will
-        // lead to deadlock.
-        if (queue != null) {
-            queue.poll();
+        // BinaryLogClient keeps enqueueing records until it is disconnected. Drain the queue
+        // concurrently while disconnecting, otherwise the producer blocks in enqueue() and
+        // BinaryLogClient#disconnect() waits for it forever.
+        Thread queueDrainer = startQueueDrainer();
+        try {
+            try {
+                if (connection != null) {
+                    connection.close();
+                }
+            } finally {
+                if (binaryLogClient != null) {
+                    binaryLogClient.disconnect();
+                }
+            }
+        } finally {
+            try {
+                stopQueueDrainer(queueDrainer);
+            } finally {
+                if (databaseSchema != null) {
+                    databaseSchema.close();
+                }
+                if (dispatcher != null) {
+                    dispatcher.close();
+                }
+            }
         }
-        if (connection != null) {
-            connection.close();
+    }
+
+    private Thread startQueueDrainer() {
+        if (queue == null) {
+            return null;
         }
-        if (binaryLogClient != null) {
-            binaryLogClient.disconnect();
+        Thread queueDrainer =
+                new Thread(
+                        () -> {
+                            while (!Thread.currentThread().isInterrupted()) {
+                                try {
+                                    queue.poll();
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                } catch (ConnectException e) {
+                                    // A failed producer can report the same error again while we
+                                    // drain the queue.
+                                    LOG.debug(
+                                            "Producer failure while draining the queue on close",
+                                            e);
+                                    LockSupport.parkNanos(PRODUCER_FAILURE_BACKOFF_NANOS);
+                                }
+                            }
+                        },
+                        "mysql-cdc-queue-drainer");
+        queueDrainer.setDaemon(true);
+        queueDrainer.start();
+        return queueDrainer;
+    }
+
+    private void stopQueueDrainer(Thread queueDrainer) throws InterruptedException {
+        if (queueDrainer == null) {
+            return;
         }
-        if (databaseSchema != null) {
-            databaseSchema.close();
-        }
-        if (dispatcher != null) {
-            dispatcher.close();
+        queueDrainer.interrupt();
+        queueDrainer.join(QUEUE_DRAINER_JOIN_TIMEOUT_MS);
+        if (queueDrainer.isAlive()) {
+            LOG.warn(
+                    "Failed to stop queue drainer thread in {} ms.", QUEUE_DRAINER_JOIN_TIMEOUT_MS);
         }
     }
 

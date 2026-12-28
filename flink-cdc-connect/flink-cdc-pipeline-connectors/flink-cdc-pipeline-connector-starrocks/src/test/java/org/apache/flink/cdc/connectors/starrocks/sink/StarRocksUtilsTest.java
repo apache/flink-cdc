@@ -46,6 +46,8 @@ import org.apache.flink.cdc.runtime.typeutils.BinaryRecordDataGenerator;
 import com.starrocks.connector.flink.catalog.StarRocksColumn;
 import com.starrocks.connector.flink.catalog.StarRocksTable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -195,6 +197,36 @@ class StarRocksUtilsTest {
     }
 
     @Test
+    void testToStarRocksTableWithUnicodeCharMaxBytes() {
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.BIGINT().notNull())
+                        .physicalColumn("name", DataTypes.VARCHAR(17))
+                        .physicalColumn("code", DataTypes.CHAR(17))
+                        .primaryKey("id")
+                        .build();
+
+        TableId tableId = TableId.tableId("db", "table");
+        // unicode-char.max-bytes = 4 to fit utf8mb4 characters
+        TableCreateConfig config = new TableCreateConfig(null, Collections.emptyMap(), 4);
+
+        StarRocksTable table = StarRocksUtils.toStarRocksTable(tableId, schema, config);
+
+        List<StarRocksColumn> columns = table.getColumns();
+        assertThat(columns).hasSize(3);
+
+        StarRocksColumn nameColumn = columns.get(1);
+        assertThat(nameColumn.getColumnName()).isEqualTo("name");
+        assertThat(nameColumn.getDataType()).isEqualTo(StarRocksUtils.VARCHAR);
+        assertThat(nameColumn.getColumnSize()).hasValue(68);
+
+        StarRocksColumn codeColumn = columns.get(2);
+        assertThat(codeColumn.getColumnName()).isEqualTo("code");
+        assertThat(codeColumn.getDataType()).isEqualTo(StarRocksUtils.CHAR);
+        assertThat(codeColumn.getColumnSize()).hasValue(68);
+    }
+
+    @Test
     void testToStarRocksTableWithComment() {
         Schema schema =
                 Schema.newBuilder()
@@ -208,6 +240,30 @@ class StarRocksUtilsTest {
 
         StarRocksTable table = StarRocksUtils.toStarRocksTable(tableId, schema, config);
         assertThat(table.getComment()).hasValue("test table comment");
+    }
+
+    @Test
+    void testToStarRocksTableEscapesColumnDefaultValueAndComment() {
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.BIGINT().notNull())
+                        .physicalColumn(
+                                "escaped",
+                                DataTypes.VARCHAR(100),
+                                "comment \"quoted\" \\ path",
+                                "default \"quoted\" \\ path")
+                        .primaryKey("id")
+                        .build();
+
+        StarRocksTable table =
+                StarRocksUtils.toStarRocksTable(
+                        TableId.tableId("db", "table"),
+                        schema,
+                        new TableCreateConfig(null, Collections.emptyMap()));
+
+        StarRocksColumn column = table.getColumn("escaped");
+        assertThat(column.getColumnComment()).hasValue("comment \\\"quoted\\\" \\\\ path");
+        assertThat(column.getDefaultValue()).hasValue("default \\\"quoted\\\" \\\\ path");
     }
 
     // --------------------------------------------------------------------------------------------
@@ -393,26 +449,47 @@ class StarRocksUtilsTest {
         assertThat(getter.getFieldOrNull(record)).isEqualTo("2024-01-15");
     }
 
-    @Test
-    void testCreateFieldGetterTimestamp() {
-        // Timestamp field getter should format output as "yyyy-MM-dd HH:mm:ss"
-        RecordData.FieldGetter getter =
-                StarRocksUtils.createFieldGetter(new TimestampType(3), 0, ZoneId.of("UTC"));
-
-        BinaryRecordDataGenerator generator =
-                new BinaryRecordDataGenerator(new DataType[] {new TimestampType(3)});
+    @ParameterizedTest
+    @CsvSource({
+        "0, 0,         2024-01-01 12:00:00",
+        "3, 123000000, 2024-01-01 12:00:00.123",
+        "6, 921550000, 2024-01-01 12:00:00.921550",
+        "9, 123456789, 2024-01-01 12:00:00.123456789"
+    })
+    void testCreateFieldGetterTimestamp(int precision, int nanos, String expected) {
+        TimestampType type = new TimestampType(precision);
+        RecordData.FieldGetter getter = StarRocksUtils.createFieldGetter(type, 0, ZoneId.of("UTC"));
+        BinaryRecordDataGenerator generator = new BinaryRecordDataGenerator(new DataType[] {type});
+        LocalDateTime dateTime = LocalDateTime.of(2024, 1, 1, 12, 0, 0, nanos);
         BinaryRecordData record =
-                generator.generate(
-                        new Object[] {
-                            TimestampData.fromLocalDateTime(
-                                    LocalDateTime.of(2024, 1, 15, 10, 30, 0))
-                        });
-        assertThat(getter.getFieldOrNull(record)).isEqualTo("2024-01-15 10:30:00");
+                generator.generate(new Object[] {TimestampData.fromLocalDateTime(dateTime)});
+
+        assertThat(getter.getFieldOrNull(record)).isEqualTo(expected);
     }
 
     @Test
     void testCreateFieldGetterLocalZonedTimestamp() {
-        // LocalZonedTimestamp field getter should convert to the specified zone
+        // LocalZonedTimestamp with precision 0 should convert to the specified zone
+        ZoneId zoneId = ZoneId.of("Asia/Shanghai");
+        RecordData.FieldGetter getter =
+                StarRocksUtils.createFieldGetter(new LocalZonedTimestampType(0), 0, zoneId);
+
+        BinaryRecordDataGenerator generator =
+                new BinaryRecordDataGenerator(new DataType[] {new LocalZonedTimestampType(0)});
+        BinaryRecordData record =
+                generator.generate(
+                        new Object[] {
+                            LocalZonedTimestampData.fromInstant(
+                                    LocalDateTime.of(2024, 1, 15, 10, 30, 0)
+                                            .toInstant(ZoneOffset.UTC))
+                        });
+        // UTC 10:30 -> Asia/Shanghai 18:30
+        assertThat(getter.getFieldOrNull(record)).isEqualTo("2024-01-15 18:30:00");
+    }
+
+    @Test
+    void testCreateFieldGetterLocalZonedTimestampWithPrecision() {
+        // LocalZonedTimestamp with precision 6 should preserve microseconds
         ZoneId zoneId = ZoneId.of("Asia/Shanghai");
         RecordData.FieldGetter getter =
                 StarRocksUtils.createFieldGetter(new LocalZonedTimestampType(6), 0, zoneId);
@@ -423,11 +500,11 @@ class StarRocksUtilsTest {
                 generator.generate(
                         new Object[] {
                             LocalZonedTimestampData.fromInstant(
-                                    LocalDateTime.of(2024, 1, 15, 10, 30, 0)
+                                    LocalDateTime.of(2026, 3, 27, 7, 20, 29, 921550000)
                                             .toInstant(ZoneOffset.UTC))
                         });
-        // UTC 10:30 -> Asia/Shanghai 18:30
-        assertThat(getter.getFieldOrNull(record)).isEqualTo("2024-01-15 18:30:00");
+        // UTC 07:20:29.921550 -> Asia/Shanghai 15:20:29.921550
+        assertThat(getter.getFieldOrNull(record)).isEqualTo("2026-03-27 15:20:29.921550");
     }
 
     @Test

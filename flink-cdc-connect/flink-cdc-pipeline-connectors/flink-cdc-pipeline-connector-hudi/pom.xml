@@ -33,7 +33,7 @@ limitations under the License.
     <properties>
         <hudi.version>1.1.0</hudi.version>
         <hadoop.version>2.10.2</hadoop.version>
-        <mockito.version>3.4.6</mockito.version>
+        <mockito.version>3.12.4</mockito.version>
         <metrics.version>4.1.1</metrics.version>
         <caffeine.version>2.9.1</caffeine.version>
         <jetty.version>9.4.57.v20241219</jetty.version>
@@ -43,6 +43,12 @@ limitations under the License.
         <httpclient.version>4.5.14</httpclient.version>
         <flink.hadoop.compatibility.version>${flink.1.x.version}</flink.hadoop.compatibility.version>
         <hudi.flink.major.version>1.20</hudi.flink.major.version>
+        <!-- The pinned hudi SDK has no Flink 2.x bundle and the embedded 1.20
+             bundle cannot run on Flink 2.x clusters: skip the deploy of this
+             module on the flink2 line until the SDK catches up. Defined as a
+             property so a -Dmaven.deploy.skip=true command line override keeps
+             working. -->
+        <maven.deploy.skip>${connector.generation.skip}</maven.deploy.skip>
     </properties>
 
     <dependencies>
@@ -268,6 +274,11 @@ limitations under the License.
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>
+                <configuration>
+                    <!-- The pinned hudi SDK has no Flink 2.x bundle: skip the fat
+                         jar on the flink2 line until the SDK catches up. -->
+                    <skip>${connector.generation.skip}</skip>
+                </configuration>
                 <executions>
                     <execution>
                         <phase>package</phase>

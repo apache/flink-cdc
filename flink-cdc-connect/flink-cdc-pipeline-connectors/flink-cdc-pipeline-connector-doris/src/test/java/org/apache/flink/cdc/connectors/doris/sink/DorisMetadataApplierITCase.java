@@ -301,7 +301,7 @@ class DorisMetadataApplierITCase extends DorisSinkTestBase {
         List<String> actual = inspectTableSchema(tableId);
         List<String> expected =
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
+                        "id | INT | No | true | null",
                         "bytes | TEXT | Yes | false | null",
                         "boolean | BOOLEAN | Yes | false | null",
                         "int | INT | Yes | false | null",
@@ -343,7 +343,7 @@ class DorisMetadataApplierITCase extends DorisSinkTestBase {
 
         List<String> expected =
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
+                        "id | INT | No | true | null",
                         "number | DOUBLE | Yes | false | null",
                         "name | VARCHAR(51) | Yes | false | null",
                         "extra_date | DATE | Yes | false | null",
@@ -366,7 +366,7 @@ class DorisMetadataApplierITCase extends DorisSinkTestBase {
 
         List<String> expected =
                 Arrays.asList(
-                        "id | INT | Yes | true | null", "name | VARCHAR(51) | Yes | false | null");
+                        "id | INT | No | true | null", "name | VARCHAR(51) | Yes | false | null");
 
         assertEqualsInOrder(expected, actual);
     }
@@ -384,7 +384,7 @@ class DorisMetadataApplierITCase extends DorisSinkTestBase {
 
         List<String> expected =
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
+                        "id | INT | No | true | null",
                         "kazu | DOUBLE | Yes | false | null",
                         "namae | VARCHAR(51) | Yes | false | null");
 
@@ -404,7 +404,7 @@ class DorisMetadataApplierITCase extends DorisSinkTestBase {
 
         List<String> expected =
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
+                        "id | INT | No | true | null",
                         "number | DOUBLE | Yes | false | null",
                         "name | VARCHAR(57) | Yes | false | null");
 
@@ -424,7 +424,7 @@ class DorisMetadataApplierITCase extends DorisSinkTestBase {
 
         List<String> expected =
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
+                        "id | INT | No | true | null",
                         "number | DOUBLE | Yes | false | 2.71828",
                         "name | VARCHAR(57) | Yes | false | Alice");
 
@@ -561,7 +561,7 @@ class DorisMetadataApplierITCase extends DorisSinkTestBase {
 
         List<String> expected =
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
+                        "id | INT | No | true | null",
                         "name | VARCHAR(150) | Yes | false | null",
                         "created_time | DATETIME(6) | Yes | false | "
                                 + DorisSchemaUtils.DEFAULT_DATETIME,
@@ -620,7 +620,7 @@ class DorisMetadataApplierITCase extends DorisSinkTestBase {
 
         List<String> expected =
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
+                        "id | INT | No | true | null",
                         "name | VARCHAR(150) | Yes | false | null",
                         "created_time | DATETIME(6) | Yes | false | "
                                 + DorisSchemaUtils.DEFAULT_DATETIME,
@@ -666,7 +666,7 @@ class DorisMetadataApplierITCase extends DorisSinkTestBase {
 
         List<String> expected =
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
+                        "id | INT | No | true | null",
                         "name | VARCHAR(150) | Yes | false | null",
                         "created_time | DATETIME(6) | Yes | false | "
                                 + DorisSchemaUtils.DEFAULT_DATETIME,
@@ -722,7 +722,7 @@ class DorisMetadataApplierITCase extends DorisSinkTestBase {
 
         List<String> expected =
                 Arrays.asList(
-                        "id | INT | Yes | true | null",
+                        "id | INT | No | true | null",
                         "name | VARCHAR(150) | Yes | false | null",
                         "created_time | DATETIME(6) | Yes | false | "
                                 + DorisSchemaUtils.DEFAULT_DATETIME,

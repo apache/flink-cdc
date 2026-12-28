@@ -47,6 +47,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.apache.flink.cdc.connectors.starrocks.sink.StarRocksUtils.toStarRocksDataType;
+import static org.apache.flink.cdc.connectors.starrocks.sink.utils.StarRocksEscapingUtils.escape;
 
 /** A {@code MetadataApplier} that applies metadata changes to StarRocks. */
 public class StarRocksMetadataApplier implements MetadataApplier {
@@ -60,14 +61,27 @@ public class StarRocksMetadataApplier implements MetadataApplier {
     private final SchemaChangeConfig schemaChangeConfig;
     private boolean isOpened;
     private Set<SchemaChangeEventType> enabledSchemaEvolutionTypes;
+    private final boolean multiTableTransactionEnabled;
+
+    /** Database of the first applied schema change event, used for cross-database validation. */
+    private transient String firstDatabase;
 
     public StarRocksMetadataApplier(
             StarRocksEnrichedCatalog catalog,
             TableCreateConfig tableCreateConfig,
             SchemaChangeConfig schemaChangeConfig) {
+        this(catalog, tableCreateConfig, schemaChangeConfig, false);
+    }
+
+    public StarRocksMetadataApplier(
+            StarRocksEnrichedCatalog catalog,
+            TableCreateConfig tableCreateConfig,
+            SchemaChangeConfig schemaChangeConfig,
+            boolean multiTableTransactionEnabled) {
         this.catalog = catalog;
         this.tableCreateConfig = tableCreateConfig;
         this.schemaChangeConfig = schemaChangeConfig;
+        this.multiTableTransactionEnabled = multiTableTransactionEnabled;
         this.isOpened = false;
         this.enabledSchemaEvolutionTypes = getSupportedSchemaEvolutionTypes();
     }
@@ -104,6 +118,9 @@ public class StarRocksMetadataApplier implements MetadataApplier {
             catalog.open();
         }
 
+        if (multiTableTransactionEnabled) {
+            checkSingleDatabase(schemaChangeEvent);
+        }
         SchemaChangeEventVisitor.voidVisit(
                 schemaChangeEvent,
                 this::applyAddColumn,
@@ -121,6 +138,27 @@ public class StarRocksMetadataApplier implements MetadataApplier {
                             "AlterTableCommentEvent is not supported by StarRocks connector yet. Event: {}",
                             alterTableCommentEvent);
                 });
+    }
+
+    /**
+     * Multi-table transaction stream load shares one StarRocks transaction among tables, which only
+     * works within a single database. Fail fast when schema change events target more than one
+     * database.
+     */
+    private void checkSingleDatabase(SchemaChangeEvent schemaChangeEvent) {
+        String database = schemaChangeEvent.tableId().getSchemaName();
+        if (firstDatabase == null) {
+            firstDatabase = database;
+        } else if (!firstDatabase.equals(database)) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Multi-table transaction stream load requires all target tables to be in the same "
+                                    + "database, but found tables in both '%s' and '%s'. Please adjust the routes "
+                                    + "to a single database or disable option '%s'.",
+                            firstDatabase,
+                            database,
+                            StarRocksDataSinkOptions.SINK_MULTI_TABLE_TRANSACTION_ENABLED.key()));
+        }
     }
 
     private void applyCreateTable(CreateTableEvent createTableEvent) throws SchemaEvolveException {
@@ -158,11 +196,13 @@ public class StarRocksMetadataApplier implements MetadataApplier {
                     new StarRocksColumn.Builder()
                             .setColumnName(column.getName())
                             .setOrdinalPosition(-1)
-                            .setColumnComment(column.getComment())
+                            .setColumnComment(escape(column.getComment()))
                             .setDefaultValue(
-                                    StarRocksUtils.convertInvalidTimestampDefaultValue(
-                                            column.getDefaultValueExpression(), column.getType()));
-            toStarRocksDataType(column, false, builder);
+                                    escape(
+                                            StarRocksUtils.convertInvalidTimestampDefaultValue(
+                                                    column.getDefaultValueExpression(),
+                                                    column.getType())));
+            toStarRocksDataType(column, false, builder, tableCreateConfig.getUnicodeCharMaxBytes());
             addColumns.add(builder.build());
         }
 
@@ -321,7 +361,11 @@ public class StarRocksMetadataApplier implements MetadataApplier {
             for (Map.Entry<String, DataType> entry : typeMapping.entrySet()) {
                 StarRocksColumn.Builder builder =
                         new StarRocksColumn.Builder().setColumnName(entry.getKey());
-                toStarRocksDataType(entry.getValue(), false, builder);
+                toStarRocksDataType(
+                        entry.getValue(),
+                        false,
+                        builder,
+                        tableCreateConfig.getUnicodeCharMaxBytes());
                 catalog.alterColumnType(
                         tableId.getSchemaName(), tableId.getTableName(), builder.build());
             }
