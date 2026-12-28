@@ -41,7 +41,6 @@ import org.testcontainers.containers.wait.strategy.LogMessageWaitStrategy;
 import org.testcontainers.lifecycle.Startables;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -212,25 +211,6 @@ public class StarRocksSinkTestBase extends TestLogger {
             }
         }
         return results;
-    }
-
-    public String inspectColumnComment(TableId tableId, String columnName) throws SQLException {
-        try (Connection connection = STARROCKS_CONTAINER.createConnection("");
-                PreparedStatement statement =
-                        connection.prepareStatement(
-                                "SELECT `COLUMN_COMMENT` FROM `information_schema`.`COLUMNS` "
-                                        + "WHERE `TABLE_SCHEMA`=? AND `TABLE_NAME`=? "
-                                        + "AND LOWER(`COLUMN_NAME`)=LOWER(?)")) {
-            statement.setString(1, tableId.getSchemaName());
-            statement.setString(2, tableId.getTableName());
-            statement.setString(3, columnName);
-            try (ResultSet rs = statement.executeQuery()) {
-                Assertions.assertThat(rs.next())
-                        .as("column %s should exist in %s", columnName, tableId)
-                        .isTrue();
-                return rs.getString(1);
-            }
-        }
     }
 
     public List<String> fetchTableContent(TableId tableId, int columnCount) throws SQLException {

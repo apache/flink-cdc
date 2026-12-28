@@ -975,13 +975,14 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                         "no_default | varchar(57) | YES | false | null");
         assertEqualsInOrder(expected, actual);
 
-        Assertions.assertThat(inspectColumnComment(tableId, "number")).isEqualTo("num");
-        Assertions.assertThat(inspectColumnComment(tableId, "name")).isEqualTo("name_comment");
-        Assertions.assertThat(inspectColumnComment(tableId, "empty_default")).isEqualTo("empty");
-        Assertions.assertThat(inspectColumnComment(tableId, "special_default"))
-                .isEqualTo("c\"d\\e");
-        Assertions.assertThat(inspectColumnComment(tableId, "no_default"))
-                .isEqualTo("no_default_comment");
+        Assertions.assertThat(inspectColumnComments(tableId))
+                .containsExactly(
+                        "id | ",
+                        "number | num",
+                        "name | name_comment",
+                        "empty_default | empty",
+                        "special_default | c\"d\\e",
+                        "no_default | no_default_comment");
     }
 
     @Test
@@ -1008,7 +1009,7 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
         Assertions.assertThat(inspectTableSchema(tableId))
                 .containsExactly(
                         "id | int | NO | true | null", "b | varchar(57) | YES | false | xyz");
-        Assertions.assertThat(inspectColumnComment(tableId, "b")).isEqualTo("abc");
+        Assertions.assertThat(inspectColumnComments(tableId)).containsExactly("id | ", "b | abc");
     }
 
     @Test
