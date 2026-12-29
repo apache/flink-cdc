@@ -125,7 +125,7 @@ class MySqlToPaimonMigrationITCase extends PipelineTestEnvironment {
                         MYSQL_TEST_PASSWORD,
                         mysqlInventoryDatabase.getDatabaseName(),
                         warehouse,
-                        4);
+                        parallelism);
         Path paimonCdcConnector = TestUtils.getResource("paimon-cdc-pipeline-connector.jar");
         Path hadoopJar = TestUtils.getResource("flink-shade-hadoop.jar");
         JobID jobID = submitPipelineJob(content, paimonCdcConnector, hadoopJar);
@@ -147,8 +147,9 @@ class MySqlToPaimonMigrationITCase extends PipelineTestEnvironment {
                         "109, spare tire, 24 inch spare tire, 22.2, null, null, null"));
         LOG.info("Snapshot phase successfully finished.");
 
-        waitUntilJobFinished(Duration.ofSeconds(30));
-        LOG.info("Job gracefully stopped.");
+        // The validation SELECT finishes, but the CDC job keeps reading the binlog.
+        waitUntilJobRunning(jobID, Duration.ofSeconds(30));
+        cancelJob(jobID);
     }
 
     @ParameterizedTest(name = "{0} -> SNAPSHOT")
