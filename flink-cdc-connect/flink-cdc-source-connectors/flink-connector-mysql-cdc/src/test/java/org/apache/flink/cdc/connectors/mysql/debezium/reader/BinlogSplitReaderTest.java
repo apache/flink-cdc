@@ -1308,6 +1308,76 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
         }
     }
 
+    @ParameterizedTest(name = "targetSchemaKnown = {0}, mode = {1}")
+    @CsvSource({"true,fail", "false,fail", "false,warn", "false,skip", "false,ignore"})
+    void testCreateTableLikeIfNotExistsPreservesOriginalSchema(
+            boolean targetSchemaKnown, String mode) throws Exception {
+        customerDatabase.createAndInitialize();
+        try (Connection connection = customerDatabase.getJdbcConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE orders_1 (id INT PRIMARY KEY)");
+            statement.execute("CREATE TABLE other_template (id INT PRIMARY KEY, b INT, a INT)");
+            statement.execute("CREATE TABLE orders_template (id INT PRIMARY KEY, a INT, b INT)");
+            Properties props = new Properties();
+            props.setProperty("resolve.create.table.like.schema", "true");
+            props.setProperty("inconsistent.schema.handling.mode", mode);
+            MySqlSourceConfig config =
+                    getConfigFactory(
+                                    MYSQL_CONTAINER,
+                                    customerDatabase,
+                                    new String[] {"orders_[0-9]+"},
+                                    false)
+                            .startupOptions(StartupOptions.latest())
+                            .debeziumProperties(props)
+                            .createConfig(0);
+            binaryLogClient = DebeziumUtils.createBinaryClient(config.getDbzConfiguration());
+            mySqlConnection = DebeziumUtils.createMySqlConnection(config);
+            BinlogSplitReader reader = createBinlogReader(config);
+            try {
+                reader.submitSplit(createBinlogSplit(config));
+                statement.execute("INSERT INTO orders_1 VALUES (1)");
+                waitForOrder(reader, 1);
+
+                // An inline comment prevents the first DDL from triggering the template lookup.
+                statement.execute(
+                        targetSchemaKnown
+                                ? "CREATE TABLE orders_2 LIKE other_template"
+                                : "CREATE TABLE orders_2 LIKE /* original */ other_template");
+                // MySQL keeps the original column order (id, b, a).
+                statement.execute("CREATE TABLE IF NOT EXISTS orders_2 LIKE orders_template");
+                statement.execute("INSERT INTO orders_2 (id, a, b) VALUES (3, 11, 22)");
+                statement.execute("INSERT INTO orders_1 VALUES (4)");
+
+                if (!targetSchemaKnown && "fail".equals(mode)) {
+                    assertThatThrownBy(() -> waitForOrder(reader, 4))
+                            .rootCause()
+                            .isInstanceOf(DebeziumException.class)
+                            .hasMessageContaining("orders_2 whose schema isn't known");
+                    return;
+                }
+                List<SourceRecord> records = new ArrayList<>();
+                CommonTestUtils.waitUtil(
+                        () ->
+                                records.addAll(
+                                        pollRecordsFromReader(
+                                                reader, RecordUtils::isDataChangeRecord)),
+                        DEFAULT_TIMEOUT,
+                        "Timed out waiting for the first row after IF NOT EXISTS");
+                Struct after = ((Struct) records.get(0).value()).getStruct("after");
+                if (targetSchemaKnown) {
+                    assertThat(after.getInt32("id")).isEqualTo(3);
+                    assertThat(after.getInt32("a")).isEqualTo(11);
+                    assertThat(after.getInt32("b")).isEqualTo(22);
+                } else {
+                    // Non-fatal modes must skip the unknown row and continue with orders_1.
+                    assertThat(after.getInt32("id")).isEqualTo(4);
+                }
+            } finally {
+                reader.close();
+            }
+        }
+    }
+
     private void waitForOrder(BinlogSplitReader reader, int id) throws Exception {
         CommonTestUtils.waitUtil(
                 () ->
@@ -1343,7 +1413,7 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
                     TableId template = new TableId(database, null, "prefix_customers");
                     // Only the template exists in MySQL. The target exists solely in the binlog.
                     emitQuery(
-                            "/* trace */ /* shard */ CREATE TABLE IF NOT EXISTS `customers_new` LIKE `"
+                            "/* trace */ /* shard */ CREATE TABLE `customers_new` LIKE `"
                                     + database
                                     + "`.`prefix_customers` /* audit */;");
                     assertThat(context.getErrorHandler().getProducerThrowable()).isNull();

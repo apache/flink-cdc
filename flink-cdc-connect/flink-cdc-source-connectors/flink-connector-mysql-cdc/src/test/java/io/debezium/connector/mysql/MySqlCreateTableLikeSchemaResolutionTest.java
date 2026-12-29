@@ -86,13 +86,12 @@ class MySqlCreateTableLikeSchemaResolutionTest {
     }
 
     @Test
-    void testExtractIfNotExistsLikeReference() {
-        TableId ref =
-                extractReferenceTable(
-                        "CREATE TABLE IF NOT EXISTS new_shard LIKE template_table", "test_db");
-        assertThat(ref).isNotNull();
-        assertThat(ref.catalog()).isEqualTo("test_db");
-        assertThat(ref.table()).isEqualTo("template_table");
+    void testSkipIfNotExistsLikeReference() {
+        assertThat(
+                        extractReferenceTable(
+                                "CREATE TABLE IF NOT EXISTS new_shard LIKE template_table",
+                                "test_db"))
+                .isNull();
     }
 
     @Test

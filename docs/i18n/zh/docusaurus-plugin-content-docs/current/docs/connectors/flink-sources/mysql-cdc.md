@@ -384,6 +384,7 @@ Flink SQL> SELECT * FROM orders;
       <td style="word-wrap: break-word;">false</td>
       <td>Boolean</td>
       <td>读取 binlog 时，如果 <code>CREATE TABLE ... LIKE</code> 的目标表在采集范围内且缓存中缺少模板表结构，连接器会执行 <code>SHOW CREATE TABLE</code> 查询模板表，并将结果改写为目标表的建表语句重新解析。
+          <code>CREATE TABLE IF NOT EXISTS ... LIKE</code> 不会触发补查。目标表可能已经存在，且列顺序可能与模板表不同。
           请使用 <code>CREATE TABLE t LIKE template</code> 语法。带括号的 <code>(LIKE template)</code> 不会触发补查。双引号或含转义反引号的标识符可能导致连接器查错表。
           采集账号需要有权查看模板表定义。查询返回当前结构，若模板表在建表与消费或重放该事件之间发生变更，行数据可能被错误解析。请仅在模板表结构保持稳定时开启。
           补查失败时，连接器会记录警告并继续运行。如果后续收到该采集表的 <code>TABLE_MAP</code> 事件时仍缺少表结构，连接器会按 <code>debezium.inconsistent.schema.handling.mode</code> 处理，默认值为 <code>fail</code>。

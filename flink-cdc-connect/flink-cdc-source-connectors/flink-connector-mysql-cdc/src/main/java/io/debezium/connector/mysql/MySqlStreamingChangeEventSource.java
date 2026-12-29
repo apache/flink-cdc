@@ -121,10 +121,10 @@ public class MySqlStreamingChangeEventSource
             "resolve.create.table.like.schema";
 
     // DBZ-248: capture the database and table for both the new table and its template.
+    // Exclude IF NOT EXISTS: a cache miss cannot tell us whether MySQL created the table.
     private static final Pattern CREATE_TABLE_LIKE_PATTERN =
             Pattern.compile(
                     "(?i)CREATE\\s+TABLE\\s+"
-                            + "(?:IF\\s+NOT\\s+EXISTS\\s+)?"
                             + "(?:(`[^`]+`|[^.`\\s]+)\\s*\\.\\s*)?(`[^`]+`|[^.`\\s]+)"
                             + "\\s+LIKE\\s+"
                             + "(?:(`[^`]+`|[^.`\\s;/]+)\\s*\\.\\s*)?(`[^`]+`|[^.`\\s;/]+)");
