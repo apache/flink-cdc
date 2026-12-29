@@ -267,10 +267,11 @@ Flink SQL> SELECT * FROM orders;
           <td>optional</td>
           <td style="word-wrap: break-word;">(none)</td>
           <td>String</td>
-          <td>表快照的分片键，在读取表的快照时，被捕获的表会按分片键拆分为多个分片。  
-              默认情况下，分片键是主键的第一列。可以使用非主键列作为分片键，但这可能会导致查询性能下降。  
-              <br>  
-              <b>警告：</b> 使用非主键列作为分片键可能会导致数据不一致。请参阅 <a href="#警告">警告</a> 了解详细信息。  
+          <td>用于拆分增量快照的列。有主键的表默认使用主键的第一列。
+            对于<b>无主键表</b>，必须指定一个 <code>NOT NULL</code> 列。
+            建议选择有索引且值稳定的列。
+            <br>
+            更新分片键可能导致数据行跨越分片边界。详见<a href="#警告">分片键的使用限制</a>。
           </td>
     </tr>
     <tr>
@@ -681,15 +682,13 @@ Source 会管理分片的进程状态（完成或未完成），因此快照阶�
 为了保证快照记录和 binlog 记录的全局数据顺序，binlog reader 将开始读取数据直到快照分片完成后并有一个完整的 checkpoint，以确保所有快照数据已被下游消费。
 binlog reader 在状态中跟踪所使用的 binlog 位置，因此 binlog 阶段的 Source 可以支持行级别的 checkpoint。
 
-Flink 定期为 Source 执行 checkpoint，在故障转移的情况下，作业将重新启动并从最后一个成功的 checkpoint 状态恢复，并保证 Exactly once 语义。
+Flink 定期为 Source 执行 checkpoint。发生故障时，作业从最近一次成功的 checkpoint 恢复。
 
 ##### 全量阶段分片算法
 
-在执行增量快照读取时，MySQL CDC source 需要一个用于分片的算法。
-MySQL CDC Source 使用拆分列将表划分为多个分片（chunk）。默认情况下，MySQL CDC source 会识别表的主键列，并使用主键中的第一列作为拆分列。
-如果表中没有主键，用户必须指定 `scan.incremental.snapshot.chunk.key-column`，
-否则增量快照读取将失败，你可以禁用 `scan.incremental.snapshot.enabled` 恢复到旧的快照读取机制。
-请注意，使用不在主键中的列作为分片键可能会降低表的查询性能。
+MySQL CDC 默认使用主键的第一列拆分表。在 Flink SQL 中，`scan.incremental.snapshot.chunk.key-column` 的值是一个列名，例如 `id`。
+对于无主键表，必须显式指定一个 `NOT NULL` 列才能使用增量快照。也可设置 `scan.incremental.snapshot.enabled=false` 使用旧版快照读取方式。
+使用非主键列可能降低查询性能。请参阅[分片键的使用限制](#警告)。
 
 对于数值和自动增量拆分列，MySQL CDC Source 按固定步长高效地拆分分片。
 例如，如果你有一个主键列为 `id` 的表，它是自动增量 BIGINT 类型，最小值为 `0`，最大值为 `100`，
@@ -716,11 +715,10 @@ MySQL CDC Source 使用拆分列将表划分为多个分片（chunk）。默认�
 
 ##### 分片读取算法
 
-对于上面的示例 `MyTable`，如果 MySQL CDC Source 并行度设置为 4，MySQL CDC Source 将运行 4 个 reader，每个 reader 都执行**偏移信号算法**
-来获取快照分片的最终一致输出。 **偏移信号算法**简单描述如下：
+默认启用回填（`scan.incremental.snapshot.backfill.skip=false`）。对于上面的示例 `MyTable`，如果并行度为 4，四个 reader 将分别执行以下步骤。
 
 * (1) 将当前 binlog 位置记录为 `LOW` 偏移量
-* (2) 通过执行语句读取并缓冲快照分片记录 `SELECT * FROM MyTable WHERE id > chunk_low AND id <= chunk_high`
+* (2) 通过执行语句读取并缓冲快照分片记录 `SELECT * FROM MyTable WHERE id >= chunk_low AND id < chunk_high`
 * (3) 将当前 binlog 位置记录为 `HIGH` 偏移量
 * (4) 从 `LOW` 偏移量到 `HIGH` 偏移量读取属于快照分片的 binlog 记录
 * (5) 将读取的 binlog 记录 Upsert 到缓冲分片记录中，并发出缓冲区中的所有记录作为快照分片的最终输出（全部作为插入记录）
@@ -732,8 +730,8 @@ MySQL CDC Source 使用拆分列将表划分为多个分片（chunk）。默认�
 
 ### Exactly-Once 处理
 
-MySQL CDC 连接器是一个 Flink Source 连接器，它将首先读取表快照分片，然后继续读取 binlog，
-无论是在快照阶段还是读取 binlog 阶段，MySQL CDC 连接器都会在处理时**准确读取数据**，即使任务出现了故障。
+MySQL CDC 连接器先读取快照，再从 binlog 读取变更。使用增量快照时，回填是实现恰好一次语义的必要条件。
+设置 `scan.incremental.snapshot.backfill.skip=true` 后，连接器只能保证**至少一次**（at-least-once）语义。
 
 ### 启动模式
 
@@ -878,38 +876,25 @@ $ ./bin/flink run \
 
 ### 关于无主键表
 
-从 2.4.0 版本开始支持无主键表，使用无主键表必须设置 `scan.incremental.snapshot.chunk.key-column`，且只能选择非空类型的一个字段。
+从 2.4.0 版本开始，MySQL CDC 支持对无主键表的快照进行分片。使用增量快照时，必须将 `scan.incremental.snapshot.chunk.key-column` 设为一个 `NOT NULL` 列。建议选择有索引且值稳定的列。
 
-在使用无主键表时，需要注意以下两种情况。
-
-1. 配置 `scan.incremental.snapshot.chunk.key-column` 时，如果表中存在索引，请尽量使用索引中的列来加快 select 速度。
-2. 无主键表的处理语义由 `scan.incremental.snapshot.chunk.key-column` 指定的列的行为决定：
-* 如果指定的列不存在更新操作，此时可以保证 Exactly once 语义。
-* 如果指定的列存在更新操作，此时只能保证 At least once 语义。但可以结合下游，通过指定下游主键，结合幂等性操作来保证数据的正确性。
+设置 `scan.incremental.snapshot.backfill.skip=true` 后，即使分片键的值不变，连接器也只能保证**至少一次**（at-least-once）语义。例如，在连接器记录分片低水位后插入的行，可能先被快照查询读到，随后又在增量读取时被重放。
 
 #### 警告
 
-在 MySQL 表中，若使用 **非主键列** 作为有主键表的 `scan.incremental.snapshot.chunk.key-column`，可能导致**数据不一致**。以下为可能出现的问题及其缓解方案。
+检查分片范围时，MySQL CDC 从行数据中读取分片键。插入时使用新值，更新和删除时使用旧值。
+
+快照期间请保持分片键的值不变。如果更新分片键使一行数据跨越分片边界，两个分片可能分别读到该行的新旧版本。旧版本如果后到，就可能覆盖下游的新值。
 
 #### 问题场景
 
-- **表结构：**
-   - **主键：** `id`
-   - **分片键列：** `pid`（非主键）
+假设主键为 `id`，分片键为 `pid`，两个分片并行读取，且跳过回填。
 
-- **快照分片：**
-   - **分片 0：** `1 < pid <= 3`
-   - **分片 1：** `3 < pid <= 5`
+1. 分片 0 读取 `pid < 3` 的行，读到 `(id=0, pid=2)`。
+2. 一次更新将该行的 `pid` 从 `2` 改为 `4`。
+3. 分片 1 读取 `pid >= 3` 的行，读到 `(id=0, pid=4)`。
 
-- **操作：**
-   - 两个子任务并行读取 **分片 0** 和 **分片 1**。
-   - 在读取过程中，发生了一次 **更新** 操作，使 `id=0` 的 `pid` 从 `2` 变为 `4`，在两个分片的**高低水位**间都包含此次变更，导致该更新操作在增量阶段不会被处理。
-
-- **结果：**
-   - **分片 0：** 记录 `[id=0, pid=2]`
-   - **分片 1：** 记录 `[id=0, pid=4]`
-
-由于**处理顺序**无法保证，最终 `id=0` 的 `pid` 可能为 `2` 或 `4`，从而导致数据不一致。
+两个分片的输出顺序无法保证。下游如果按到达顺序覆盖同一主键的数据，就可能在快照阶段留下旧值 `2`。
 
 ### 关于将 binary 类型数据转换为 base64 编码数据
 

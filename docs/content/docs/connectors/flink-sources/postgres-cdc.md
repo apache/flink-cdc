@@ -399,10 +399,11 @@ The following options is available only when `scan.incremental.snapshot.enabled=
           <td>optional</td>
           <td style="word-wrap: break-word;">(none)</td>
           <td>String</td>
-          <td>The chunk key of table snapshot, captured tables are split into multiple chunks by a chunk key when read the snapshot of table.
-            By default, the chunk key is the first column of the primary key. A column that is not part of the primary key can be used as a chunk key, but this may lead to slower query performance.
-          <br>
-            <b>Warning:</b> Using a non-primary key column as a chunk key may lead to data inconsistencies. Please see <a href="#warning">Warning</a> for details.
+          <td>The column used to split an incremental snapshot into chunks. The default is the first column of the primary key.
+            For tables <b>without a primary key</b>, you must specify a <code>NOT NULL</code> column.
+            Prefer an indexed column with stable values.
+            <br>
+            With backfill enabled, the change event key must include the explicitly configured column. See <a href="#warning">chunk key limitations</a>.
           </td>
     </tr>
     <tr>
@@ -523,7 +524,8 @@ and then PostgreSQL CDC Source assigns the chunks to multiple readers to read th
 
 ### Exactly-Once Processing
 
-The Postgres CDC connector is a Flink Source connector which will read database snapshot first and then continues to read binlogs with **exactly-once processing** even failures happen. Please read [How the connector works](https://debezium.io/documentation/reference/1.9/connectors/postgresql.html#how-the-postgresql-connector-works).
+The PostgreSQL CDC connector reads a snapshot and then streams changes from the write-ahead log (WAL). For incremental snapshots, exactly-once processing requires backfill.
+Setting `scan.incremental.snapshot.backfill.skip=true` limits delivery to **at-least-once**. See [How the connector works](https://debezium.io/documentation/reference/1.9/connectors/postgresql.html#how-the-postgresql-connector-works).
 
 ### Startup Reading Position
 
@@ -709,38 +711,29 @@ Notice:
 
 ### Tables Without primary keys
 
-Starting from version 3.4.0, Postgres CDC support tables that do not have a primary key. To use a table without primary keys, you must configure the `scan.incremental.snapshot.chunk.key-column` option and specify one non-null field.
+Since version 3.4.0, PostgreSQL CDC can split snapshots of tables without a primary key. For incremental snapshots, set `scan.incremental.snapshot.chunk.key-column` to a single `NOT NULL` column. Prefer an indexed column with stable values.
 
-There are two places that need to be taken care of.
+In Flink SQL, PostgreSQL incremental snapshots are disabled by default. The chunk key option only applies when `scan.incremental.snapshot.enabled=true`. The `upsert` changelog mode still requires a declared primary key.
 
-1. If there is an index in the table, try to use a column which is contained in the index in `scan.incremental.snapshot.chunk.key-column`. This will increase the speed of select statement.
-2. The processing semantics of a Postgres CDC table without primary keys is determined based on the behavior of the column that are specified by the `scan.incremental.snapshot.chunk.key-column`.
-* If no update operation is performed on the specified column, the exactly-once semantics is ensured.
-* If the update operation is performed on the specified column, only the at-least-once semantics is ensured. However, you can specify primary keys at downstream and perform the idempotence operation to ensure data correctness.
+The chunk key determines split boundaries. It does not give each record a unique Debezium event key. With backfill enabled (the default for incremental snapshots), the connector buffers snapshot records by event key. If several records in a split have a `null` key, the buffer retains only the last of those records, which can cause data loss.
+
+With `scan.incremental.snapshot.backfill.skip=true`, delivery is **at-least-once** even if the chunk key never changes. For example, a snapshot query can read a row inserted after the split's low watermark, and the change stream can replay the same insert.
 
 #### Warning
 
-Using a **non-primary key column** as the `scan.incremental.snapshot.chunk.key-column` for a Postgres table with primary keys may lead to data inconsistencies. Below is a scenario illustrating this issue and recommendations to mitigate potential problems.
+When backfilling concurrent changes, PostgreSQL CDC reads the chunk key from the change event key. If the event key is null or lacks the column, the split range check can fail. Prefer a primary key column when available. For example, an event keyed only by `id` cannot supply a chunk key of `pid`, even if the row contains `pid`.
+
+Keep the chunk key stable during the snapshot. If an update moves a row across a split boundary, two splits can read different versions of the row. The older version may arrive last and overwrite the newer version downstream.
 
 #### Problem Scenario
 
-- **Table Structure:**
-    - **Primary Key:** `id`
-    - **Chunk Key Column:** `pid` (Not a primary key)
+Suppose `id` is the primary key, `pid` is the chunk key, and two splits are read in parallel with backfill skipped.
 
-- **Snapshot Splits:**
-    - **Split 0:** `1 < pid <= 3`
-    - **Split 1:** `3 < pid <= 5`
+1. Split 0 reads rows where `pid < 3` and sees `(id=0, pid=2)`.
+2. An update changes `pid` from `2` to `4` for this row.
+3. Split 1 reads rows where `pid >= 3` and sees `(id=0, pid=4)`.
 
-- **Operation:**
-    - Two different subtasks are reading Split 0 and Split 1 concurrently.
-    - An update operation changes `pid` from `2` to `4` for `id=0` while both splits are being read. This update occurs between the low and high watermark of both splits.
-
-- **Result:**
-    - **Split 0:** Contains the record `[id=0, pid=2]`
-    - **Split 1:** Contains the record `[id=0, pid=4]`
-
-Since the order of processing these records cannot be guaranteed, the final value of `pid` for `id=0` may end up being either `2` or `4`, leading to potential data inconsistencies.
+The splits can emit their records in either order. A sink that applies updates by primary key in arrival order can end the snapshot with the stale value `2`.
 
 ## Data Type Mapping
 

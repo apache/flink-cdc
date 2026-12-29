@@ -240,8 +240,15 @@ Flink SQL> SELECT * FROM products;
           <td>optional</td>
           <td style="word-wrap: break-word;">(none)</td>
           <td>String</td>
-          <td>表快照的分片键，在读取表的快照时，被捕获的表会按分片键拆分为多个分片。
-            默认情况下，分片键是主键的第一列。可以使用非主键列作为分片键，但这可能会导致查询性能下降。</td>
+          <td>表快照的分片键列，用于将表快照拆分为多个分片。
+            默认情况下，分片键是主键的第一列。
+            对于<b>无主键表</b>，此选项为<b>必填项</b>，且指定列必须为 <code>NOT NULL</code>。
+            使用非主键列可能会降低查询性能。
+            <br>
+            <b>请尽量选择主键中的一列作为分片键。</b>
+            使用非主键列时，即使该列为 <code>NOT NULL</code>，增量快照期间回填并发变更也可能失败。
+            详见<a href="#警告">回填失败和数据不一致的风险</a>。
+          </td>
     </tr>
     <tr>
       <td>debezium.*</td>
@@ -442,18 +449,26 @@ public class Db2ParallelSourceExample {
 
 ### 关于无主键表
 
-从 3.4.0 版本开始支持无主键表，使用无主键表必须设置 `scan.incremental.snapshot.chunk.key-column`，且只能选择非空类型的一个字段。
+从 3.4.0 版本开始，DB2 CDC 支持对无主键表的快照进行分片。必须将 `scan.incremental.snapshot.chunk.key-column` 设为一个 `NOT NULL` 列。
+如果快照期间表中有并发变更，即使分片键的值没有变化，[回填也可能失败](#警告)。
 
-在使用无主键表时，需要注意以下两种情况。
+建议选择有索引的列以提高查询速度。快照期间请保持分片键的值不变，避免数据行[跨越分片边界](#问题场景)。
 
-1. 配置 `scan.incremental.snapshot.chunk.key-column` 时，如果表中存在索引，请尽量使用索引中的列来加快 select 速度。
-2. 无主键表的处理语义由 `scan.incremental.snapshot.chunk.key-column` 指定的列的行为决定：
-* 如果指定的列不存在更新操作，此时可以保证 Exactly once 语义。
-* 如果指定的列存在更新操作，此时只能保证 At least once 语义。但可以结合下游，通过指定下游主键，结合幂等性操作来保证数据的正确性。
+设置 `scan.incremental.snapshot.backfill.skip=true` 后，即使分片键的值不变，连接器也只能保证**至少一次**（at-least-once）语义。
+例如，连接器记录分片的低水位后，如果表中插入了一行，快照查询可能读到该行，增量读取时又可能重放同一条插入事件。
 
 #### 警告
 
-在 DB2 表中，若使用 **非主键列** 作为有主键表的 `scan.incremental.snapshot.chunk.key-column`，可能导致**数据不一致**。以下为可能出现的问题及其缓解方案。
+通用 JDBC 分片逻辑允许显式指定非主键列作为分片键。DB2 CDC 在增量快照期间回填并发变更时，需要检查每条变更是否落在当前分片范围内。此检查要求分片键属于主键。
+
+即使列 `k` 为 `NOT NULL`，在以下两种情况下将其用作分片键，回填仍可能因 `ValidationException` 而失败。
+
+- 表没有主键。
+- 表有主键，但主键不包含 `k`，例如 `PRIMARY KEY (id)`。
+
+**请尽量选择主键中的一列作为分片键。** 例如，主键为 `id` 时，可将分片键设为 `id`，也可省略此选项以使用默认值。
+
+如果快照期间更新分片键使一行数据从一个分片移到另一个分片，两个分片可能分别输出该行的新旧版本。旧版本如果后到，就可能覆盖下游的新值。
 
 #### 问题场景
 

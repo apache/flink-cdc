@@ -167,6 +167,24 @@ pipeline:
       <td>表快照的块大小（行数），读取表的快照时，捕获的表被拆分为多个块。</td>
     </tr>
     <tr>
+      <td>scan.incremental.snapshot.chunk.key-column</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">(none)</td>
+      <td>String</td>
+      <td>用于拆分表快照的分片键列，默认为主键的第一列。
+        对于<b>无主键表</b>，必须指定一个 <code>NOT NULL</code> 列。
+        使用非主键列作为分片键可能会降低快照查询性能。
+        <br>
+        即使只采集一张表，MySQL Pipeline 也要求使用 <code>table-pattern:column</code> 格式。
+        例如，<code>db.orders:id</code> 是有效配置，只写列名 <code>id</code> 会导致解析失败。
+        多个配置项用分号分隔，例如 <code>db1.table_[0-9]+:col1;db2.orders:col2</code>。
+        <br>
+        <b>警告：</b> 使用非主键列作为分片键时，请在快照读取期间保持分片键的值不变。
+        如果更新分片键导致同一行从一个分片移到另一个分片，下游的旧值可能会覆盖新值。
+        详见 <a href="@@BASE_URL@@@@LOCALE_PREFIX@@docs/connectors/flink-sources/mysql-cdc/#警告">MySQL 源连接器示例</a>。
+      </td>
+    </tr>
+    <tr>
       <td>scan.snapshot.fetch.size</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">1024</td>
@@ -342,11 +360,9 @@ pipeline:
       <td>optional</td>
       <td style="word-wrap: break-word;">false</td>
       <td>Boolean</td>
-      <td>
-        是否在快照读取阶段跳过 backfill。<br>
-        如果跳过 backfill，快照阶段捕获表的更改将在稍后的 binlog 读取阶段被回放，而不是合并到快照中。<br>
-        警告：跳过 backfill 可能会导致数据不一致，因为快照阶段发生的某些 binlog 事件可能会被重放（仅保证 at-least-once）。
-        例如，更新快照阶段已更新的值，或删除快照阶段已删除的数据。这些重放的 binlog 事件应进行特殊处理。
+      <td>是否跳过增量快照回填。设为 <code>true</code> 时，连接器在增量读取阶段重放快照期间的变更，只能保证<b>至少一次</b>（at-least-once）语义。
+        即使分片键的值不变，快照查询已读到的插入记录也可能在增量阶段再次出现。
+      </td>
     </tr>
     <tr>
       <td>metadata.list</td>

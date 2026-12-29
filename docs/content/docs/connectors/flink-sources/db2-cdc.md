@@ -246,8 +246,15 @@ for more detailed information.</td>
           <td>optional</td>
           <td style="word-wrap: break-word;">(none)</td>
           <td>String</td>
-          <td>The chunk key of table snapshot, captured tables are split into multiple chunks by a chunk key when read the snapshot of table.
-            By default, the chunk key is the first column of the primary key. A column that is not part of the primary key can be used as a chunk key, but this may lead to slower query performance.</td>
+          <td>The chunk key column used to split table snapshots into chunks.
+            By default, the chunk key is the first column of the primary key.
+            For tables <b>without a primary key</b>, this option is <b>required</b> and the specified column must be <code>NOT NULL</code>.
+            Using a non-primary-key column can slow down snapshot queries.
+            <br>
+            <b>Use a primary key column whenever possible.</b>
+            With a non-primary-key column, backfilling concurrent changes during an incremental snapshot can fail even if the column is <code>NOT NULL</code>.
+            See <a href="#warning">backfill and data consistency risks</a>.
+          </td>
     </tr>
     <tr>
       <td>debezium.*</td>
@@ -450,18 +457,26 @@ Notice:
 
 ### Tables Without primary keys
 
-Starting from version 3.4.0, DB2 CDC support tables that do not have a primary key. To use a table without primary keys, you must configure the `scan.incremental.snapshot.chunk.key-column` option and specify one non-null field.
+Since version 3.4.0, DB2 CDC can split snapshots of tables without a primary key. You must set `scan.incremental.snapshot.chunk.key-column` to a single `NOT NULL` column.
+If the table changes during the snapshot, [backfill can still fail](#warning) even if the chunk key value stays the same.
 
-There are two places that need to be taken care of.
+Prefer an indexed column for faster queries. Keep the chunk key stable during the snapshot to prevent rows from [moving across split boundaries](#problem-scenario).
 
-1. If there is an index in the table, try to use a column which is contained in the index in `scan.incremental.snapshot.chunk.key-column`. This will increase the speed of select statement.
-2. The processing semantics of a DB2 CDC table without primary keys is determined based on the behavior of the column that are specified by the `scan.incremental.snapshot.chunk.key-column`.
-* If no update operation is performed on the specified column, the exactly-once semantics is ensured.
-* If the update operation is performed on the specified column, only the at-least-once semantics is ensured. However, you can specify primary keys at downstream and perform the idempotence operation to ensure data correctness.
+With `scan.incremental.snapshot.backfill.skip=true`, delivery is **at-least-once** even if the chunk key never changes.
+For example, the snapshot query may read a row inserted after the split's low watermark, and the connector may replay the same insert when it starts streaming changes.
 
 #### Warning
 
-Using a **non-primary key column** as the `scan.incremental.snapshot.chunk.key-column` for a DB2 table with primary keys may lead to data inconsistencies. Below is a scenario illustrating this issue and recommendations to mitigate potential problems.
+The JDBC snapshot splitter accepts an explicitly configured non-primary-key column. When DB2 CDC backfills concurrent changes during an incremental snapshot, it checks whether each change falls within the current split. This check requires the chunk key to be part of the primary key.
+
+Even if column `k` is `NOT NULL`, using it as the chunk key can cause backfill to fail with a `ValidationException` in either of these cases.
+
+- The table has no primary key.
+- The primary key does not include `k`, as in `PRIMARY KEY (id)`.
+
+**Use a primary key column as the chunk key whenever possible.** For example, if the primary key is `id`, set the chunk key to `id` or leave the option unset to use the default.
+
+If a chunk key update moves a row across a split boundary during the snapshot, the two splits may emit different versions of the row. The older version may arrive last and overwrite the newer version downstream.
 
 #### Problem Scenario
 
