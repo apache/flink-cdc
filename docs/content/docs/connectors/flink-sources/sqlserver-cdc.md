@@ -251,9 +251,11 @@ Connector Options
           <td>The chunk key column used to split table snapshots into chunks.
             By default, the chunk key is the first column of the primary key.
             For tables <b>without a primary key</b>, this option is <b>required</b> and the specified column must be <code>NOT NULL</code>.
-            A non-primary-key column can be used, but this may lead to slower query performance.
+            Using a non-primary-key column can slow down snapshot queries.
             <br>
-            <b>Warning:</b> Using a non-primary key column as a chunk key may lead to data inconsistencies. Please see <a href="#warning">Warning</a> for details.
+            <b>Use a primary key column whenever possible.</b>
+            With a non-primary-key column, backfilling concurrent changes during an incremental snapshot can fail even if the column is <code>NOT NULL</code>.
+            See <a href="#warning">backfill and data consistency risks</a>.
           </td>
     </tr>
     <tr>
@@ -464,18 +466,26 @@ public class SqlServerIncrementalSourceExample {
 
 ### Tables Without primary keys
 
-Starting from version 3.4.0, SQL Server CDC supports tables that do not have a primary key. To use a table without a primary key, you must configure the `scan.incremental.snapshot.chunk.key-column` option and specify one non-null field.
+Since version 3.4.0, SQL Server CDC can split snapshots of tables without a primary key. You must set `scan.incremental.snapshot.chunk.key-column` to a single `NOT NULL` column.
+If the table changes during the snapshot, [backfill can still fail](#warning) even if the chunk key value stays the same.
 
-There are two places that need to be taken care of.
+Prefer an indexed column for faster queries. If the snapshot completes successfully, the processing guarantees depend on whether the chunk key value changes.
 
-1. If there is an index in the table, try to use a column which is contained in the index in `scan.incremental.snapshot.chunk.key-column`. This will increase the speed of select statement.
-2. The processing semantics of a SQL Server CDC table without a primary key are determined by the behavior of the column specified by `scan.incremental.snapshot.chunk.key-column`.
-* If no update operation is performed on the specified column, the exactly-once semantics is ensured.
-* If the update operation is performed on the specified column, only the at-least-once semantics is ensured. However, you can specify primary keys at downstream and perform the idempotence operation to ensure data correctness.
+- If the value stays the same, the connector guarantees exactly-once processing.
+- If the value changes, the connector guarantees only at-least-once processing. Use a downstream primary key and idempotent writes to handle duplicates.
 
 #### Warning
 
-Using a **non-primary key column** as the `scan.incremental.snapshot.chunk.key-column` for a SQL Server table with primary keys may lead to data inconsistencies. Below is a scenario illustrating this issue and recommendations to mitigate potential problems.
+The JDBC snapshot splitter accepts an explicitly configured non-primary-key column. When SQL Server CDC backfills concurrent changes during an incremental snapshot, it checks whether each change falls within the current split. This check requires the chunk key to be part of the primary key.
+
+Even if column `k` is `NOT NULL`, using it as the chunk key can cause backfill to fail with a `ValidationException` in either of these cases.
+
+- The table has no primary key.
+- The primary key does not include `k`, as in `PRIMARY KEY (id)`.
+
+**Use a primary key column as the chunk key whenever possible.** For example, if the primary key is `id`, set the chunk key to `id` or leave the option unset to use the default.
+
+An update to a non-primary-key column used as the chunk key can also move a row across a split boundary and cause inconsistent downstream data, as shown below.
 
 #### Problem Scenario
 
