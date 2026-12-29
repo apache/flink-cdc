@@ -152,7 +152,12 @@ public class MySqlChunkSplitter implements ChunkSplitter {
                     ChunkUtils.getChunkKeyColumnType(
                             splitColumn, sourceConfig.isTreatTinyInt1AsBoolean());
             minMaxOfSplitColumn =
-                    StatementUtils.queryMinMax(jdbcConnection, tableId, splitColumn.name());
+                    StatementUtils.queryMinMax(
+                            jdbcConnection,
+                            tableId,
+                            splitColumn.name(),
+                            splitType,
+                            sourceConfig.getChunkKeyCompareMode());
             approximateRowCnt = StatementUtils.queryApproximateRowCnt(jdbcConnection, tableId);
         } catch (Exception e) {
             throw new RuntimeException("Fail to analyze table in chunk splitter.", e);
@@ -184,7 +189,12 @@ public class MySqlChunkSplitter implements ChunkSplitter {
                         chunkSize);
         // may sleep a while to avoid DDOS on MySQL server
         maySleep(nextChunkId, tableId);
-        if (chunkEnd != null && ObjectUtils.compare(chunkEnd, minMaxOfSplitColumn[1]) <= 0) {
+        if (chunkEnd != null
+                && ObjectUtils.compare(
+                                chunkEnd,
+                                minMaxOfSplitColumn[1],
+                                sourceConfig.getChunkKeyCompareMode())
+                        <= 0) {
             nextChunkStart = ChunkSplitterState.ChunkBound.middleOf(chunkEnd);
             return createSnapshotSplit(
                     jdbcConnection,
@@ -220,7 +230,7 @@ public class MySqlChunkSplitter implements ChunkSplitter {
         LOG.debug("Try evenly splitting table {} into chunks", tableId);
         final Object min = minMaxOfSplitColumn[0];
         final Object max = minMaxOfSplitColumn[1];
-        if (min == null || max == null || min.equals(max)) {
+        if (min == null || max == null || isSameChunkKey(min, max)) {
             // empty table, or only one row, return full table scan as a chunk
             return Optional.of(
                     generateSplits(
@@ -306,7 +316,7 @@ public class MySqlChunkSplitter implements ChunkSplitter {
         final List<ChunkRange> splits = new ArrayList<>();
         Object chunkStart = null;
         Object chunkEnd = ObjectUtils.plus(min, dynamicChunkSize);
-        while (ObjectUtils.compare(chunkEnd, max) <= 0) {
+        while (ObjectUtils.compare(chunkEnd, max, sourceConfig.getChunkKeyCompareMode()) <= 0) {
             splits.add(ChunkRange.of(chunkStart, chunkEnd));
             chunkStart = chunkEnd;
             try {
@@ -331,17 +341,44 @@ public class MySqlChunkSplitter implements ChunkSplitter {
             Object max,
             int chunkSize)
             throws SQLException {
+        return nextChunkEnd(
+                jdbc, previousChunkEnd, tableId, splitColumnName, max, chunkSize, splitType);
+    }
+
+    @VisibleForTesting
+    Object nextChunkEnd(
+            JdbcConnection jdbc,
+            Object previousChunkEnd,
+            TableId tableId,
+            String splitColumnName,
+            Object max,
+            int chunkSize,
+            RowType splitKeyType)
+            throws SQLException {
         // chunk end might be null when max values are removed
         Object chunkEnd =
                 StatementUtils.queryNextChunkMax(
-                        jdbc, tableId, splitColumnName, chunkSize, previousChunkEnd);
+                        jdbc,
+                        tableId,
+                        splitColumnName,
+                        chunkSize,
+                        previousChunkEnd,
+                        splitKeyType,
+                        sourceConfig.getChunkKeyCompareMode());
         if (chunkEnd == null) {
             return null;
         }
-        if (Objects.equals(previousChunkEnd, chunkEnd)) {
+        if (isSameChunkKey(previousChunkEnd, chunkEnd)) {
             // we don't allow equal chunk start and end,
             // should query the next one larger than chunkEnd
-            chunkEnd = StatementUtils.queryMin(jdbc, tableId, splitColumnName, chunkEnd);
+            chunkEnd =
+                    StatementUtils.queryMin(
+                            jdbc,
+                            tableId,
+                            splitColumnName,
+                            chunkEnd,
+                            splitKeyType,
+                            sourceConfig.getChunkKeyCompareMode());
 
             // queryMin will return null when the chunkEnd is the max value,
             // this will happen when the mysql table ignores the capitalization.
@@ -355,7 +392,7 @@ public class MySqlChunkSplitter implements ChunkSplitter {
                 return null;
             }
         }
-        if (ObjectUtils.compare(chunkEnd, max) >= 0) {
+        if (ObjectUtils.compare(chunkEnd, max, sourceConfig.getChunkKeyCompareMode()) >= 0) {
             return null;
         } else {
             return chunkEnd;
@@ -482,5 +519,12 @@ public class MySqlChunkSplitter implements ChunkSplitter {
             jdbcConnection.close();
         }
         mySqlSchema.close();
+    }
+
+    private boolean isSameChunkKey(Object left, Object right) {
+        if (left instanceof String && right instanceof String) {
+            return ObjectUtils.compare(left, right, sourceConfig.getChunkKeyCompareMode()) == 0;
+        }
+        return Objects.equals(left, right);
     }
 }

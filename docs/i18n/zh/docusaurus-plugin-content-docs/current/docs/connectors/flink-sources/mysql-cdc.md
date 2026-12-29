@@ -486,6 +486,18 @@ Flink SQL> SELECT * FROM orders;
         警告：增量/二进制日志阶段：速率限制可能导致连接器落后于上游变更流，在连接器赶上之前，二进制日志/WAL 可能会被清除（MySQL 数据丢失，PostgreSQL 复制槽问题）。
       </td>
     </tr>
+    <tr>
+      <td>scan.incremental.snapshot.string-key.compare-mode</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">default</td>
+      <td>String</td>
+      <td>
+        增量快照阶段字符串类型 chunk key 的比较模式。可选值包括：
+        <li><code>default</code>：使用 Java 默认字符串比较（区分大小写，Unicode 码点顺序）。可能与 MySQL 的 <code>utf8mb4_general_ci</code> 等大小写不敏感排序规则不一致。</li>
+        <li><code>case-insensitive</code>：按 MySQL <code>utf8mb4_general_ci</code> 的规则比较（不区分重音和大小写，采用 PAD SPACE）。仅支持 <code>utf8mb4_general_ci</code> 排序规则及 U+0000 至 U+00FF 范围内的字符；不支持的排序规则或字符会抛出 <code>IllegalArgumentException</code>，避免产生与 MySQL 不一致的顺序。</li>
+        <li><code>binary</code>：仅对字符类型 chunk key 使用二进制比较（数值类型 chunk key 不受影响）。SQL 条件使用 <code>BINARY</code>，Java 按 UTF-8 字节比较，因此仅支持 <code>utf8mb4</code>、<code>utf8mb3</code>、<code>utf8</code> 和 <code>ascii</code> 字符集；其他字符集会抛出 <code>IllegalArgumentException</code>。分片期间可能影响索引使用。</li>
+      </td>
+    </tr>
     </tbody>
 </table>
 </div>

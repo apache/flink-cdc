@@ -347,6 +347,19 @@ pipeline:
         如果跳过 backfill，快照阶段捕获表的更改将在稍后的 binlog 读取阶段被回放，而不是合并到快照中。<br>
         警告：跳过 backfill 可能会导致数据不一致，因为快照阶段发生的某些 binlog 事件可能会被重放（仅保证 at-least-once）。
         例如，更新快照阶段已更新的值，或删除快照阶段已删除的数据。这些重放的 binlog 事件应进行特殊处理。
+      </td>
+    </tr>
+    <tr>
+      <td>scan.incremental.snapshot.string-key.compare-mode</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">default</td>
+      <td>String</td>
+      <td>
+        增量快照阶段字符串类型 chunk key 的比较模式。可选值包括：
+        <li><code>default</code>：使用 Java 默认字符串比较（区分大小写，Unicode 码点顺序）。可能与 MySQL 的 <code>utf8mb4_general_ci</code> 等大小写不敏感排序规则不一致。</li>
+        <li><code>case-insensitive</code>：按 MySQL <code>utf8mb4_general_ci</code> 的规则比较（不区分重音和大小写，采用 PAD SPACE）。仅支持 <code>utf8mb4_general_ci</code> 排序规则及 U+0000 至 U+00FF 范围内的字符；不支持的排序规则或字符会抛出 <code>IllegalArgumentException</code>，避免产生与 MySQL 不一致的顺序。</li>
+        <li><code>binary</code>：仅对字符类型 chunk key 使用二进制比较（数值类型 chunk key 不受影响）。SQL 条件使用 <code>BINARY</code>，Java 按 UTF-8 字节比较，因此仅支持 <code>utf8mb4</code>、<code>utf8mb3</code>、<code>utf8</code> 和 <code>ascii</code> 字符集；其他字符集会抛出 <code>IllegalArgumentException</code>。分片期间可能影响索引使用。</li>
+      </td>
     </tr>
     <tr>
       <td>metadata.list</td>

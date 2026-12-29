@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.mysql.source.assigners;
 
+import org.apache.flink.cdc.connectors.mysql.source.config.ChunkKeyCompareMode;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfigFactory;
 import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
@@ -74,6 +75,36 @@ class MySqlChunkSplitterTest {
                         .password("")
                         .serverTimeZone(ZoneId.of("UTC").toString())
                         .assignUnboundedChunkFirst(false)
+                        .createConfig(0);
+        MySqlChunkSplitter splitter = new MySqlChunkSplitter(null, sourceConfig);
+        List<ChunkRange> res =
+                splitter.splitEvenlySizedChunks(
+                        new TableId("catalog", "db", "tab"),
+                        Integer.MAX_VALUE - 20,
+                        Integer.MAX_VALUE,
+                        20,
+                        10,
+                        10);
+        Assertions.assertThat(res)
+                .containsExactly(
+                        ChunkRange.of(null, 2147483637),
+                        ChunkRange.of(2147483637, 2147483647),
+                        ChunkRange.of(2147483647, null));
+    }
+
+    @Test
+    void testSplitEvenlySizedChunksIsUnaffectedByStringCompareMode() {
+        MySqlSourceConfig sourceConfig =
+                new MySqlSourceConfigFactory()
+                        .startupOptions(StartupOptions.initial())
+                        .databaseList("")
+                        .tableList("")
+                        .hostname("")
+                        .username("")
+                        .password("")
+                        .serverTimeZone(ZoneId.of("UTC").toString())
+                        .assignUnboundedChunkFirst(false)
+                        .chunkKeyCompareMode(ChunkKeyCompareMode.BINARY)
                         .createConfig(0);
         MySqlChunkSplitter splitter = new MySqlChunkSplitter(null, sourceConfig);
         List<ChunkRange> res =

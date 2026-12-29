@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.mysql.source.utils;
 
+import org.apache.flink.cdc.connectors.mysql.source.config.ChunkKeyCompareMode;
 import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.connectors.mysql.source.split.FinishedSnapshotSplitInfo;
 
@@ -255,6 +256,80 @@ class SplitKeyUtilsTest {
                         .isEqualTo(linearResult.getSplitId());
             }
         }
+    }
+
+    @Test
+    void testCaseInsensitiveRoutingUsesGeneralCiOrderAndSplitWatermarks() {
+        TableId tableId = new TableId("test_db", null, "test_table");
+        BinlogOffset leftWatermark = BinlogOffset.ofBinlogFilePosition("mysql-bin.000001", 100);
+        BinlogOffset rightWatermark = BinlogOffset.ofBinlogFilePosition("mysql-bin.000001", 300);
+        BinlogOffset event = BinlogOffset.ofBinlogFilePosition("mysql-bin.000001", 200);
+        FinishedSnapshotSplitInfo left =
+                new FinishedSnapshotSplitInfo(
+                        tableId, "left", null, new Object[] {"f"}, leftWatermark);
+        FinishedSnapshotSplitInfo right =
+                new FinishedSnapshotSplitInfo(
+                        tableId, "right", new Object[] {"f"}, null, rightWatermark);
+        List<FinishedSnapshotSplitInfo> splits = new ArrayList<>(List.of(right, left));
+
+        SplitKeyUtils.sortFinishedSplitInfos(splits, ChunkKeyCompareMode.CASE_INSENSITIVE);
+
+        Assertions.assertThat(splits)
+                .extracting(FinishedSnapshotSplitInfo::getSplitId)
+                .containsExactly("left", "right");
+        Assertions.assertThat(
+                        SplitKeyUtils.isAfterSplitHighWatermark(
+                                splits,
+                                new Object[] {"é"},
+                                ChunkKeyCompareMode.CASE_INSENSITIVE,
+                                event))
+                .isTrue();
+        Assertions.assertThat(
+                        SplitKeyUtils.isAfterSplitHighWatermark(
+                                splits,
+                                new Object[] {"F"},
+                                ChunkKeyCompareMode.CASE_INSENSITIVE,
+                                event))
+                .isFalse();
+        Assertions.assertThat(
+                        SplitKeyUtils.isAfterSplitHighWatermark(
+                                splits,
+                                new Object[] {"é"},
+                                ChunkKeyCompareMode.CASE_INSENSITIVE,
+                                leftWatermark))
+                .isFalse();
+        Assertions.assertThat(
+                        SplitKeyUtils.isAfterSplitHighWatermark(
+                                splits,
+                                new Object[] {"é"},
+                                ChunkKeyCompareMode.CASE_INSENSITIVE,
+                                rightWatermark))
+                .isTrue();
+    }
+
+    @Test
+    void testBinarySplitRangeTreatsTrailingSpaceAsSignificant() {
+        Assertions.assertThat(
+                        SplitKeyUtils.splitKeyRangeContains(
+                                new Object[] {"a"},
+                                null,
+                                new Object[] {"a "},
+                                ChunkKeyCompareMode.BINARY))
+                .isTrue();
+        Assertions.assertThat(
+                        SplitKeyUtils.splitKeyRangeContains(
+                                new Object[] {"a "},
+                                null,
+                                new Object[] {"a "},
+                                ChunkKeyCompareMode.BINARY))
+                .isFalse();
+        Assertions.assertThat(
+                        SplitKeyUtils.splitKeyRangeContains(
+                                new Object[] {"a "},
+                                new Object[] {"a "},
+                                null,
+                                ChunkKeyCompareMode.BINARY))
+                .isTrue();
     }
 
     private FinishedSnapshotSplitInfo createSplit(
