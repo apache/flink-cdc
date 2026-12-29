@@ -48,7 +48,6 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Random;
 import java.util.TimeZone;
 import java.util.concurrent.ExecutionException;
 import java.util.stream.Collectors;
@@ -242,7 +241,7 @@ class PostgreSQLConnectorITCase extends PostgresTestBase {
             throws SQLException, ExecutionException, InterruptedException {
         setup(parallelismSnapshot);
         initializePostgresTable(POSTGRES_CONTAINER, "inventory_partitioned");
-        String publicationName = "dbz_publication_" + new Random().nextInt(1000);
+        String publicationName = getNonce("dbz_publication");
         String slotName = getSlotName();
         try (Connection connection = getJdbcConnection(POSTGRES_CONTAINER);
                 Statement statement = connection.createStatement()) {
@@ -447,7 +446,7 @@ class PostgreSQLConnectorITCase extends PostgresTestBase {
         // newly create slot's confirmed lsn is latest. We will test whether committed mode starts
         // from here.
         String slotName = getSlotName();
-        String publicName = "dbz_publication_" + new Random().nextInt(1000);
+        String publicName = getNonce("dbz_publication_");
         try (Connection connection = getJdbcConnection(POSTGRES_CONTAINER);
                 Statement statement = connection.createStatement()) {
             // For pgoutput specifically, the publication must be created before the slot.
