@@ -53,6 +53,7 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -129,6 +130,12 @@ public abstract class PostgresTestBase extends AbstractTestBase {
                         "test-driver");
         return DriverManager.getConnection(
                 jdbcUrl, container.getUsername(), container.getPassword());
+    }
+
+    public static String getNonce(String prefix) {
+        final Random random = new Random();
+        int nonce = random.nextInt(10000);
+        return String.format("%s_%d_%d", prefix, System.currentTimeMillis(), nonce);
     }
 
     public static String getSlotName() {
