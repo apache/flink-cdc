@@ -39,6 +39,10 @@ env:
   FLINK_1: &flink1 '["1.20.6"]'
   FLINK_2: &flink2 '["2.2.2", "2.3.1", "2.4.0"]'
   FLINK_2_UT: &flink2_ut '["2.4.0"]'
+  BASE: ${{ github.event.pull_request.base.sha }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  # Apply ci:full before the next PR event to request full coverage.
+  FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
   STAGES: '["stage1", "stage2", "stage3"]'
 
 jobs:
@@ -55,11 +59,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: plan
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          # Apply ci:full before the next PR event to request full coverage.
-          FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
         run: python3 .github/workflows/modules.py select
   license_check:
     name: License Check
@@ -110,7 +109,7 @@ jobs:
     with:
       java-versions: "[11]"
       flink-versions: *flink1
-      modules: ${{ needs.selection.outputs.pipeline || '["doris, elasticsearch, fluss, hudi, iceberg, kafka, maxcompute, mysql-pipeline, oceanbase-pipeline, paimon, postgres-pipeline, starrocks, oracle-pipeline"]' }}
+      modules: &pipeline_modules ${{ needs.selection.outputs.pipeline || '["doris, elasticsearch, fluss, hudi, iceberg, kafka, maxcompute, mysql-pipeline, oceanbase-pipeline, paimon, postgres-pipeline, starrocks, oracle-pipeline"]' }}
   pipeline-connectors-ut-2-x:
     name: Pipeline Connectors Unit Tests 2.x
     needs: selection
@@ -120,7 +119,7 @@ jobs:
       java-versions: "[11]"
       flink-versions: *flink2_ut
       custom-maven-parameter: "-Pflink2"
-      modules: ${{ needs.selection.outputs.pipeline || '["doris, elasticsearch, fluss, iceberg, kafka, maxcompute, mysql-pipeline, oceanbase-pipeline, paimon, postgres-pipeline, starrocks, oracle-pipeline"]' }}
+      modules: &pipeline_modules_2 ${{ needs.selection.outputs.pipeline || '["doris, elasticsearch, fluss, iceberg, kafka, maxcompute, mysql-pipeline, oceanbase-pipeline, paimon, postgres-pipeline, starrocks, oracle-pipeline"]' }}
   source-ut:
     name: Source Unit Tests
     needs: selection
@@ -129,7 +128,7 @@ jobs:
     with:
       java-versions: "[11]"
       flink-versions: *flink1
-      modules: ${{ needs.selection.outputs.source || '["mysql-source", "postgres-source, oceanbase-source, tidb, vitess", "oracle, sqlserver", "db2, mongodb"]' }}
+      modules: &source_modules ${{ needs.selection.outputs.source || '["mysql-source", "postgres-source, oceanbase-source, tidb, vitess", "oracle, sqlserver", "db2, mongodb"]' }}
   source-ut-2-x:
     name: Source Unit Tests 2.x
     needs: selection
@@ -139,7 +138,7 @@ jobs:
       java-versions: "[11]"
       flink-versions: *flink2_ut
       custom-maven-parameter: "-Pflink2"
-      modules: ${{ needs.selection.outputs.source || '["mysql-source", "postgres-source, oceanbase-source, tidb, vitess", "oracle, sqlserver", "db2, mongodb"]' }}
+      modules: *source_modules
   pipeline_e2e:
     name: Pipeline E2E Tests
     needs: selection
@@ -179,13 +178,15 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Require the planned jobs
         env:
           NEEDS: ${{ toJSON(needs) }}
-          SKIP: ${{ needs.selection.outputs.skip }}
+          SOURCE: *source_modules
+          PIPELINE: *pipeline_modules
+          PIPELINE_2: *pipeline_modules_2
           GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          if [[ -n "$SKIP" ]]; then
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100"
-          fi | python3 .github/workflows/modules.py check
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" |
+            python3 .github/workflows/modules.py check

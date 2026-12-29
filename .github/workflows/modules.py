@@ -338,21 +338,37 @@ def check(needs, jobs, env):
     for job, data in needs.items():
         if data["result"] != ("skipped" if job in skip else "success"):
             raise SystemExit(f"Unexpected result for {job}: {data['result']}")
-    if not skip:
-        return
-    if not set(skip) <= groups:
-        raise SystemExit("Missing planned job groups")
-    # Compare matrix coordinates independently of the caller's display names.
+    # Verify reduced plans independently of the skip list used by job conditions.
+    if not skip and (outputs.get("source") or outputs.get("pipeline") or
+                     outputs.get("stages", env["STAGES"]) != env["STAGES"]):
+        raise SystemExit("Incomplete full matrix")
+    if skip:
+        plan_outputs, _ = select(env)
+        if not plan_outputs or plan_outputs != {k: json.loads(outputs[k]) for k in plan_outputs}:
+            raise SystemExit("Selection does not match the PR diff")
+
     flink = json.loads(env["FLINK_1"])
-    units = json.loads(outputs["source"]) + json.loads(outputs["pipeline"])
-    expected = {f"{v}, {m}" for v in flink + json.loads(env["FLINK_2_UT"]) for m in units}
+    flink2 = json.loads(env["FLINK_2"])
+    expected = {"selection", "License Check"}
+    for versions, axis in [(flink, "PIPELINE"), (json.loads(env["FLINK_2_UT"]), "PIPELINE_2")]:
+        for version in versions:
+            for alias in json.loads(env["SOURCE"]) + json.loads(env[axis]):
+                expected.add(f"{version}, {alias}")
+    if not skip:
+        expected.update(f"{v}, core" for v in flink + flink2)
     if "source_e2e" not in skip:
         expected.update(f"{v}, source_e2e" for v in flink)
-    for stage in json.loads(outputs["stages"]):
-        expected.update(f"{v}, pipeline_e2e, {stage}" for v in flink + json.loads(env["FLINK_2"]))
-    successful = {j["name"].partition("-flink-")[2] for j in jobs if j["conclusion"] == "success"}
-    if expected - successful:
-        raise SystemExit(f"Missing successful jobs: {sorted(expected - successful)}")
+    for stage in json.loads(outputs.get("stages") or env["STAGES"]):
+        expected.update(f"{v}, pipeline_e2e, {stage}" for v in flink + flink2)
+
+    # Partial reruns retain successes from jobs that were not rerun.
+    latest = {}
+    for job in sorted(jobs, key=lambda j: (j["run_attempt"], j["id"])):
+        coordinate = job["name"].split("-flink-", 1)[-1]
+        latest[coordinate] = job["conclusion"]
+    missing = sorted(key for key in expected if latest.get(key) != "success")
+    if missing:
+        raise SystemExit(f"Missing successful jobs: {missing}")
 
 
 def main():
@@ -367,7 +383,7 @@ def main():
             for key, value in outputs.items():
                 print(f"{key}={json.dumps(value)}", file=out)
     elif mode == "check":
-        jobs = json.load(sys.stdin)["jobs"] if os.environ.get("SKIP") else []
+        jobs = [job for page in json.load(sys.stdin) for job in page["jobs"]]
         check(json.loads(os.environ["NEEDS"]), jobs, os.environ)
     elif mode in ("compile", "test"):
         selected = set()
