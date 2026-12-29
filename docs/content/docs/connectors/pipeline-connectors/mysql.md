@@ -380,11 +380,8 @@ pipeline:
       <td>optional</td>
       <td style="word-wrap: break-word;">false</td>
       <td>Boolean</td>
-      <td>
-        Whether to skip backfill in snapshot reading phase.<br> 
-        If backfill is skipped, changes on captured tables during snapshot phase will be consumed later in change log reading phase instead of being merged into the snapshot.<br>
-        WARNING: Skipping backfill might lead to data inconsistency because some change log events happened within the snapshot phase might be replayed (only at-least-once semantic is promised).
-        For example updating an already updated value in snapshot, or deleting an already deleted entry in snapshot. These replayed change log events should be handled specially.
+      <td>Whether to skip backfill during an incremental snapshot. When set to <code>true</code>, the connector replays concurrent changes during streaming and provides only <b>at-least-once</b> delivery.
+        A row inserted during the snapshot can appear in both the snapshot and the change stream even if its chunk key never changes.
       </td>
     </tr>
     <tr>

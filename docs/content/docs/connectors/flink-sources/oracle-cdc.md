@@ -440,12 +440,11 @@ Connector Options
           <td>optional</td>
           <td style="word-wrap: break-word;">(none)</td>
           <td>String</td>
-          <td>The chunk key column used to split table snapshots into chunks.
-            By default, the chunk key is <code>ROWID</code>.
-            For tables <b>without a primary key</b>, this option is <b>required</b> and the specified column must be <code>NOT NULL</code>.
-            A non-primary-key column can be used, but this may lead to slower query performance.
+          <td>The column used to split an incremental snapshot into chunks. For tables with a primary key, omit this option to use <code>ROWID</code>. An explicit value must name an actual table column.
+            For tables <b>without a primary key</b>, you must specify a <code>NOT NULL</code> column.
+            Prefer an indexed column with stable values.
             <br>
-            <b>Warning:</b> Using a non-primary key column as a chunk key may lead to data inconsistencies. Please see <a href="#warning">Warning</a> for details.
+            With backfill enabled, the change event key must include the explicitly configured column. See <a href="#warning">chunk key limitations</a>.
           </td>
     </tr>
     <tr>
@@ -568,7 +567,8 @@ Features
 
 ### Exactly-Once Processing
 
-The Oracle CDC connector is a Flink Source connector which will read database snapshot first and then continues to read change events with **exactly-once processing** even failures happen. Please read [How the connector works](https://debezium.io/documentation/reference/1.9/connectors/oracle.html#how-the-oracle-connector-works).
+The Oracle CDC connector reads a snapshot and then streams changes from the redo log. For incremental snapshots, exactly-once processing requires backfill.
+Setting `scan.incremental.snapshot.backfill.skip=true` limits delivery to **at-least-once**. See [How the connector works](https://debezium.io/documentation/reference/1.9/connectors/oracle.html#how-the-oracle-connector-works).
 
 ### Startup Reading Position
 
@@ -757,38 +757,27 @@ Notice:
 
 ### Tables Without primary keys
 
-Starting from version 3.4.0, Oracle CDC support tables that do not have a primary key. To use a table without primary keys, you must configure the `scan.incremental.snapshot.chunk.key-column` option and specify one non-null field.
+Since version 3.4.0, Oracle CDC can split snapshots of tables without a primary key. For incremental snapshots, set `scan.incremental.snapshot.chunk.key-column` to a single `NOT NULL` column. Prefer an indexed column with stable values. Tables without a primary key cannot rely on the default `ROWID`.
 
-There are two places that need to be taken care of.
+The chunk key determines split boundaries. It does not give each record a unique Debezium event key. With backfill enabled (the default for incremental snapshots), the connector buffers snapshot records by event key. If several records in a split have a `null` key, the buffer retains only the last of those records, which can cause data loss.
 
-1. If there is an index in the table, try to use a column which is contained in the index in `scan.incremental.snapshot.chunk.key-column`. This will increase the speed of select statement.
-2. The processing semantics of an Oracle CDC table without primary keys is determined based on the behavior of the column that are specified by the `scan.incremental.snapshot.chunk.key-column`.
-* If no update operation is performed on the specified column, the exactly-once semantics is ensured.
-* If the update operation is performed on the specified column, only the at-least-once semantics is ensured. However, you can specify primary keys at downstream and perform the idempotence operation to ensure data correctness.
+With `scan.incremental.snapshot.backfill.skip=true`, delivery is **at-least-once** even if the chunk key never changes. For example, a snapshot query can read a row inserted after the split's low watermark, and the change stream can replay the same insert.
 
 #### Warning
 
-Using a **non-primary key column** as the `scan.incremental.snapshot.chunk.key-column` for an oracle table with primary keys may lead to data inconsistencies. Below is a scenario illustrating this issue and recommendations to mitigate potential problems.
+For tables with a primary key, leave `scan.incremental.snapshot.chunk.key-column` unset to use `ROWID`. If you specify a column, Oracle CDC reads it from the change event key during backfill. The split range check can fail if the event key is null or lacks that column. For example, an event keyed only by `id` cannot supply a chunk key of `pid`, even if the row contains `pid`.
+
+Keep the chunk key stable during the snapshot. If an update moves a row across a split boundary, two splits can read different versions of the row. The older version may arrive last and overwrite the newer version downstream.
 
 #### Problem Scenario
 
-- **Table Structure:**
-   - **Primary Key:** `id`
-   - **Chunk Key Column:** `pid` (Not a primary key)
+Suppose `id` is the primary key, `pid` is the chunk key, and two splits are read in parallel with backfill skipped.
 
-- **Snapshot Splits:**
-   - **Split 0:** `1 < pid <= 3`
-   - **Split 1:** `3 < pid <= 5`
+1. Split 0 reads rows where `pid < 3` and sees `(id=0, pid=2)`.
+2. An update changes `pid` from `2` to `4` for this row.
+3. Split 1 reads rows where `pid >= 3` and sees `(id=0, pid=4)`.
 
-- **Operation:**
-   - Two different subtasks are reading Split 0 and Split 1 concurrently.
-   - An update operation changes `pid` from `2` to `4` for `id=0` while both splits are being read. This update occurs between the low and high watermark of both splits.
-
-- **Result:**
-   - **Split 0:** Contains the record `[id=0, pid=2]`
-   - **Split 1:** Contains the record `[id=0, pid=4]`
-
-Since the order of processing these records cannot be guaranteed, the final value of `pid` for `id=0` may end up being either `2` or `4`, leading to potential data inconsistencies.
+The splits can emit their records in either order. A sink that applies updates by primary key in arrival order can end the snapshot with the stale value `2`.
 
 Data Type Mapping
 ----------------

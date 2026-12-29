@@ -398,12 +398,11 @@ SELECT * FROM shipments;
           <td>optional</td>
           <td style="word-wrap: break-word;">(none)</td>
           <td>String</td>
-          <td>表快照的分片键列，用于将表快照拆分为多个分片。
-            默认情况下，分片键是主键的第一列。
-            对于<b>无主键表</b>，此选项为<b>必填项</b>，且指定列必须为 <code>NOT NULL</code>。
-            可以使用非主键列作为分片键，但这可能会导致查询性能下降。
+          <td>用于拆分增量快照的列。有主键的表默认使用主键的第一列。
+            对于<b>无主键表</b>，必须指定一个 <code>NOT NULL</code> 列。
+            建议选择有索引且值稳定的列。
             <br>
-            <b>警告：</b> 使用非主键列作为分片键可能会导致数据不一致。请参阅 <a href="#警告">警告</a> 了解详细信息。
+            启用回填时，变更事件的键必须包含显式指定的分片键列。详见<a href="#警告">分片键的使用限制</a>。
           </td>
     </tr>
     <tr>
@@ -524,7 +523,8 @@ CREATE TABLE products (
 
 ### Exactly-Once 处理
 
-Postgres CDC 连接器是一个 Flink Source 连接器，它将首先读取数据库快照，然后继续读取 binlog，即使在处理时出现故障，也能**准确读取数据**。请参阅 [How the connector works](https://debezium.io/documentation/reference/1.9/connectors/postgresql.html#how-the-postgresql-connector-works)。
+PostgreSQL CDC 连接器先读取快照，再从 WAL 读取变更。使用增量快照时，回填是实现恰好一次语义的必要条件。
+设置 `scan.incremental.snapshot.backfill.skip=true` 后，连接器只能保证**至少一次**（at-least-once）语义。详情请参阅 [How the connector works](https://debezium.io/documentation/reference/1.9/connectors/postgresql.html#how-the-postgresql-connector-works)。
 
 ### 启动模式
 
@@ -709,38 +709,29 @@ public class PostgreSQLSourceExample {
 
 ### 关于无主键表
 
-从 3.4.0 版本开始支持无主键表，使用无主键表必须设置 `scan.incremental.snapshot.chunk.key-column`，且只能选择非空类型的一个字段。
+从 3.4.0 版本开始，PostgreSQL CDC 支持对无主键表的快照进行分片。使用增量快照时，必须将 `scan.incremental.snapshot.chunk.key-column` 设为一个 `NOT NULL` 列。建议选择有索引且值稳定的列。
 
-在使用无主键表时，需要注意以下两种情况。
+在 Flink SQL 中，PostgreSQL 连接器默认关闭增量快照。分片键配置仅在 `scan.incremental.snapshot.enabled=true` 时生效。设置 `changelog-mode=upsert` 仍需声明主键。
 
-1. 配置 `scan.incremental.snapshot.chunk.key-column` 时，如果表中存在索引，请尽量使用索引中的列来加快 select 速度。
-2. 无主键表的处理语义由 `scan.incremental.snapshot.chunk.key-column` 指定的列的行为决定：
-* 如果指定的列不存在更新操作，此时可以保证 Exactly once 语义。
-* 如果指定的列存在更新操作，此时只能保证 At least once 语义。但可以结合下游，通过指定下游主键，结合幂等性操作来保证数据的正确性。
+分片键用于划分查询范围，不能为记录生成唯一的 Debezium 事件键。增量快照默认启用回填，连接器按事件键缓存快照记录。如果同一分片中有多条记录的事件键为 `null`，缓存只保留其中最后一条，可能导致快照数据丢失。
+
+设置 `scan.incremental.snapshot.backfill.skip=true` 后，即使分片键的值不变，连接器也只能保证**至少一次**（at-least-once）语义。例如，在连接器记录分片低水位后插入的行，可能先被快照查询读到，随后又在增量读取时被重放。
 
 #### 警告
 
-在 Postgres 表中，若使用 **非主键列** 作为有主键表的 `scan.incremental.snapshot.chunk.key-column`，可能导致**数据不一致**。以下为可能出现的问题及其缓解方案。
+回填并发变更时，PostgreSQL CDC 从变更事件的键中读取分片键。若事件键为空或不包含该列，分片范围检查可能失败。表有主键时，优先选用主键中的一列。例如，事件键中只有 `id` 时，即使行数据中包含 `pid`，也无法从事件键中取到分片键 `pid`。
+
+快照期间请保持分片键的值不变。如果更新分片键使一行数据跨越分片边界，两个分片可能分别读到该行的新旧版本。旧版本如果后到，就可能覆盖下游的新值。
 
 #### 问题场景
 
-- **表结构：**
-    - **主键：** `id`
-    - **分片键列：** `pid`（非主键）
+假设主键为 `id`，分片键为 `pid`，两个分片并行读取，且跳过回填。
 
-- **快照分片：**
-    - **分片 0：** `1 < pid <= 3`
-    - **分片 1：** `3 < pid <= 5`
+1. 分片 0 读取 `pid < 3` 的行，读到 `(id=0, pid=2)`。
+2. 一次更新将该行的 `pid` 从 `2` 改为 `4`。
+3. 分片 1 读取 `pid >= 3` 的行，读到 `(id=0, pid=4)`。
 
-- **操作：**
-    - 两个子任务并行读取 **分片 0** 和 **分片 1**。
-    - 在读取过程中，发生了一次 **更新** 操作，使 `id=0` 的 `pid` 从 `2` 变为 `4`，在两个分片的**高低水位**间都包含此次变更，导致该更新操作在增量阶段不会被处理。
-
-- **结果：**
-    - **分片 0：** 记录 `[id=0, pid=2]`
-    - **分片 1：** 记录 `[id=0, pid=4]`
-
-由于**处理顺序**无法保证，最终 `id=0` 的 `pid` 可能为 `2` 或 `4`，从而导致数据不一致。
+两个分片的输出顺序无法保证。下游如果按到达顺序覆盖同一主键的数据，就可能在快照阶段留下旧值 `2`。
 
 ## 数据类型映射
 

@@ -360,11 +360,9 @@ pipeline:
       <td>optional</td>
       <td style="word-wrap: break-word;">false</td>
       <td>Boolean</td>
-      <td>
-        是否在快照读取阶段跳过 backfill。<br>
-        如果跳过 backfill，快照阶段捕获表的更改将在稍后的 binlog 读取阶段被回放，而不是合并到快照中。<br>
-        警告：跳过 backfill 可能会导致数据不一致，因为快照阶段发生的某些 binlog 事件可能会被重放（仅保证 at-least-once）。
-        例如，更新快照阶段已更新的值，或删除快照阶段已删除的数据。这些重放的 binlog 事件应进行特殊处理。
+      <td>是否跳过增量快照回填。设为 <code>true</code> 时，连接器在增量读取阶段重放快照期间的变更，只能保证<b>至少一次</b>（at-least-once）语义。
+        即使分片键的值不变，快照查询已读到的插入记录也可能在增量阶段再次出现。
+      </td>
     </tr>
     <tr>
       <td>metadata.list</td>

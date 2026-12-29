@@ -273,12 +273,11 @@ Connector Options
           <td>optional</td>
           <td style="word-wrap: break-word;">(none)</td>
           <td>String</td>
-          <td>The chunk key column used to split table snapshots into chunks.
-            By default, the chunk key is the first column of the primary key.
-            For tables <b>without a primary key</b>, this option is <b>required</b> and the specified column must be <code>NOT NULL</code>.
-            A non-primary-key column can be used, but this may lead to slower query performance.
+          <td>The column used to split an incremental snapshot into chunks. The default is the first column of the primary key.
+            For tables <b>without a primary key</b>, you must specify a <code>NOT NULL</code> column.
+            Prefer an indexed column with stable values.
             <br>
-            <b>Warning:</b> Using a non-primary key column as a chunk key may lead to data inconsistencies. Please see <a href="#warning">Warning</a> for details.
+            Updating the chunk key can move a row across a split boundary. See <a href="#warning">chunk key limitations</a>.
           </td>
     </tr>
     <tr>
@@ -693,15 +692,13 @@ In order to guarantee the global data order of snapshot records and binlog recor
 until there is a complete checkpoint after snapshot chunks finished to make sure all snapshot data has been consumed by downstream.
 The binlog reader tracks the consumed binlog position in state, thus source of binlog phase can support checkpoint in row level.
 
-Flink performs checkpoints for the source periodically, in case of failover, the job will restart and restore from the last successful checkpoint state and guarantees the exactly once semantic.
+Flink periodically checkpoints the source. After a failure, the job resumes from the last successful checkpoint.
 
 ##### Snapshot Chunk Splitting
 
-When performing incremental snapshot reading, MySQL CDC source need a criterion which used to split the table.
-MySQL CDC Source use a splitting column to split the table to multiple splits (chunks). By default, MySQL CDC source will identify the primary key column of the table and use the first column in primary key as the splitting column.
-If there is no primary key in the table, user must specify `scan.incremental.snapshot.chunk.key-column`, 
-otherwise incremental snapshot reading will fail and you can disable `scan.incremental.snapshot.enabled` to fallback to old snapshot reading mechanism.
-Please note that using a column not in primary key as a chunk key can result in slower table query performance.
+MySQL CDC splits a table on the first primary key column by default. In Flink SQL, set `scan.incremental.snapshot.chunk.key-column` to a single column name such as `id`.
+For tables without a primary key, you must specify a `NOT NULL` column to use incremental snapshots. Alternatively, set `scan.incremental.snapshot.enabled=false` to use the legacy snapshot reader.
+Using a non-primary-key column can slow down queries. See [chunk key limitations](#warning).
 
 For numeric and auto incremental splitting column, MySQL CDC Source efficiently splits chunks by fixed step length.
 For example, if you had a table with a primary key column of `id` which is auto-incremental BIGINT type, the minimum value was `0` and maximum value was `100`,
@@ -728,11 +725,10 @@ the splitting chunks set would be like:
 
 ##### Chunk Reading Algorithm
 
-For above example `MyTable`, if the MySQL CDC Source parallelism was set to 4, MySQL CDC Source would run 4 readers which each executes **Offset Signal Algorithm** to 
-get a final consistent output of the snapshot chunk. The **Offset Signal Algorithm** simply describes as following:
+Backfill is enabled by default (`scan.incremental.snapshot.backfill.skip=false`). With a parallelism of four, each reader uses the following offset signal algorithm to read its assigned chunks of `MyTable`.
 
  * (1) Record current binlog position as `LOW` offset
- * (2) Read and buffer the snapshot chunk records by executing statement `SELECT * FROM MyTable WHERE id > chunk_low AND id <= chunk_high`
+ * (2) Read and buffer the snapshot chunk records by executing statement `SELECT * FROM MyTable WHERE id >= chunk_low AND id < chunk_high`
  * (3) Record current binlog position as `HIGH` offset
  * (4) Read the binlog records that belong to the snapshot chunk from `LOW` offset to `HIGH` offset
  * (5) Upsert the read binlog records into the buffered chunk records, and emit all records in the buffer as final output (all as INSERT records) of the snapshot chunk
@@ -744,8 +740,8 @@ The algorithm is inspired by the [DBLog paper](https://arxiv.org/pdf/2010.12597v
 
 ### Exactly-Once Processing
 
-The MySQL CDC connector is a Flink Source connector which will read table snapshot chunks first and then continues to read binlog, 
-both snapshot phase and binlog phase, MySQL CDC connector read with **exactly-once processing** even failures happen. 
+The MySQL CDC connector reads a snapshot and then streams changes from the binlog. For incremental snapshots, exactly-once processing requires backfill.
+Setting `scan.incremental.snapshot.backfill.skip=true` limits delivery to **at-least-once**.
 
 ### Startup Reading Position
 
@@ -892,38 +888,25 @@ $ ./bin/flink run \
 
 ### Tables Without primary keys
 
-Starting from version 2.4.0, MySQL CDC support tables that do not have a primary key. To use a table without primary keys, you must configure the `scan.incremental.snapshot.chunk.key-column` option and specify one non-null field. 
+Since version 2.4.0, MySQL CDC can split snapshots of tables without a primary key. For incremental snapshots, set `scan.incremental.snapshot.chunk.key-column` to a single `NOT NULL` column. Prefer an indexed column with stable values.
 
-There are two places that need to be taken care of.
-
-1. If there is an index in the table, try to use a column which is contained in the index in `scan.incremental.snapshot.chunk.key-column`. This will increase the speed of select statement.
-2. The processing semantics of a MySQL CDC table without primary keys is determined based on the behavior of the column that are specified by the `scan.incremental.snapshot.chunk.key-column`.
-  * If no update operation is performed on the specified column, the exactly-once semantics is ensured.
-  * If the update operation is performed on the specified column, only the at-least-once semantics is ensured. However, you can specify primary keys at downstream and perform the idempotence operation to ensure data correctness.
+With `scan.incremental.snapshot.backfill.skip=true`, delivery is **at-least-once** even if the chunk key never changes. For example, a snapshot query can read a row inserted after the split's low watermark, and the change stream can replay the same insert.
 
 #### Warning
 
-Using a **non-primary key column** as the `scan.incremental.snapshot.chunk.key-column` for a MySQL table with primary keys may lead to data inconsistencies. Below is a scenario illustrating this issue and recommendations to mitigate potential problems.
+When checking split boundaries, MySQL CDC reads the chunk key from the row image. It uses the new value for inserts and the old value for updates and deletes.
+
+Keep the chunk key stable during the snapshot. If an update moves a row across a split boundary, two splits can read different versions of the row. The older version may arrive last and overwrite the newer version downstream.
 
 #### Problem Scenario
 
-- **Table Structure:**
-    - **Primary Key:** `id`
-    - **Chunk Key Column:** `pid` (Not a primary key)
+Suppose `id` is the primary key, `pid` is the chunk key, and two splits are read in parallel with backfill skipped.
 
-- **Snapshot Splits:**
-    - **Split 0:** `1 < pid <= 3`
-    - **Split 1:** `3 < pid <= 5`
+1. Split 0 reads rows where `pid < 3` and sees `(id=0, pid=2)`.
+2. An update changes `pid` from `2` to `4` for this row.
+3. Split 1 reads rows where `pid >= 3` and sees `(id=0, pid=4)`.
 
-- **Operation:**
-    - Two different subtasks are reading Split 0 and Split 1 concurrently.
-    - An update operation changes `pid` from `2` to `4` for `id=0` while both splits are being read. This update occurs between the low and high watermark of both splits.
-
-- **Result:**
-    - **Split 0:** Contains the record `[id=0, pid=2]`
-    - **Split 1:** Contains the record `[id=0, pid=4]`
-
-Since the order of processing these records cannot be guaranteed, the final value of `pid` for `id=0` may end up being either `2` or `4`, leading to potential data inconsistencies.
+The splits can emit their records in either order. A sink that applies updates by primary key in arrival order can end the snapshot with the stale value `2`.
 
 ### About converting binary type data to base64 encoded data
 

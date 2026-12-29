@@ -174,10 +174,13 @@ pipeline:
       <td>optional</td>
       <td style="word-wrap: break-word;">(none)</td>
       <td>String</td>
-      <td>用于将表快照拆分为多个分片的分片键列。
-        默认情况下，分片键是主键的第一列。
-        对于<b>无主键表</b>，此选项为<b>必填项</b>，且指定列必须为 <code>NOT NULL</code>。
-        可以使用非主键列作为分片键，但这可能会导致查询性能下降。
+      <td>用于拆分表快照的列。省略此选项时，各表默认使用各自主键的第一列。
+        如果显式配置，请填写一个列名，例如 <code>id</code>。所有采集的表都必须包含该列，不能按表分别配置。
+        <br>
+        对于无主键表，必须指定一个 <code>NOT NULL</code> 列。设置 <code>changelog-mode: upsert</code> 仍要求每张表都有主键。
+        <br>
+        建议选择有索引且值稳定的列。更新分片键可能导致数据行跨越分片边界。
+        启用回填时，变更事件的键必须包含分片键列。详见 <a href="@@BASE_URL@@@@LOCALE_PREFIX@@docs/connectors/flink-sources/postgres-cdc/#警告">PostgreSQL 分片键的使用限制</a>。
       </td>
     </tr>
     <tr>
@@ -198,13 +201,12 @@ pipeline:
     <tr>
       <td>scan.incremental.snapshot.backfill.skip</td>
       <td>optional</td>
-      <td style="word-wrap: break-word;">false</td>
+      <td style="word-wrap: break-word;">true</td>
       <td>Boolean</td>
-      <td>
-        是否在快照读取阶段跳过 backfill。<br>
-        如果跳过 backfill，快照阶段捕获表的更改将在稍后的 wal log 读取阶段被回放，而不是合并到快照中。<br>
-        警告：跳过 backfill 可能会导致数据不一致，因为快照阶段发生的某些 wal log 事件可能会被重放（仅保证 at-least-once）。
-        例如，更新快照阶段已更新的值，或删除快照阶段已删除的数据。这些重放的 wal log 事件应进行特殊处理。
+      <td>是否跳过增量快照回填。设为 <code>true</code> 时，连接器在增量读取阶段重放快照期间的变更，只能保证<b>至少一次</b>（at-least-once）语义。
+        即使分片键的值不变，快照查询已读到的插入记录也可能在增量阶段再次出现。
+        设为 <code>false</code> 时，连接器按事件键缓存快照记录并合并并发变更。同一分片内多条事件键为 <code>null</code> 的记录可能相互覆盖。
+      </td>
     </tr>
     <tr>
       <td>scan.lsn-commit.checkpoints-num-delay</td>

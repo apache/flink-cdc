@@ -174,10 +174,13 @@ pipeline:
       <td>optional</td>
       <td style="word-wrap: break-word;">(none)</td>
       <td>String</td>
-      <td>The chunk key column used to split table snapshots into chunks.
-        By default, the chunk key is the first column of the primary key.
-        For tables <b>without a primary key</b>, this option is <b>required</b> and the specified column must be <code>NOT NULL</code>.
-        A non-primary-key column can be used, but this may lead to slower query performance.
+      <td>The column used to split table snapshots into chunks. By default, each table uses the first column of its own primary key.
+        If you set this option, specify one column name, such as <code>id</code>. The same column must exist in every captured table. Per-table mappings are unsupported.
+        <br>
+        For tables without a primary key, you must specify a <code>NOT NULL</code> column. With <code>changelog-mode: upsert</code>, every table still needs a primary key.
+        <br>
+        Prefer an indexed column with stable values. Changing the chunk key can move a row across a split boundary.
+        With backfill enabled, the change event key must include the chunk key column. See <a href="@@BASE_URL@@@@LOCALE_PREFIX@@docs/connectors/flink-sources/postgres-cdc/#warning">PostgreSQL chunk key limitations</a>.
       </td>
     </tr>
     <tr>
@@ -193,6 +196,16 @@ pipeline:
       <td style="word-wrap: break-word;">initial</td>
       <td>String</td>
       <td> Optional startup mode for Postgres CDC consumer, valid enumerations are "initial", "latest-offset", "committed-offset" or "snapshot".</td>
+    </tr>
+    <tr>
+      <td>scan.incremental.snapshot.backfill.skip</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">true</td>
+      <td>Boolean</td>
+      <td>Whether to skip backfill during an incremental snapshot. When set to <code>true</code>, the connector replays concurrent changes during streaming and provides only <b>at-least-once</b> delivery.
+        A row inserted during the snapshot can appear in both the snapshot and the change stream even if its chunk key never changes.
+        When set to <code>false</code>, the connector buffers snapshot records by event key and merges concurrent changes. Records with a <code>null</code> key in the same split can overwrite one another.
+      </td>
     </tr>
   <tr>
       <td>scan.incremental.close-idle-reader.enabled</td>
