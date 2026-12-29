@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 
+import json
+import os
+import re
+import subprocess
 import sys
-
-if len(sys.argv) != 3:
-    raise RuntimeError(f"Usage: {sys.argv[0]} [compile | test] [modules to test, concatenated with `,`]")
-
-MODE = sys.argv[1]
-INPUT_MODULES = sys.argv[2]
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from pathlib import Path
 
 MODULES_CORE = [
     "flink-cdc-cli",
@@ -172,20 +173,213 @@ ALL_MODULES = set(
     MODULES_SOURCE_E2E
 )
 
-test_modules = set()
-compile_modules = set()
 
-for module in INPUT_MODULES.split(', '):
-    module_list = set(globals()['MODULES_' + module.upper().replace('-', '_').replace('.', '_')])
-    test_modules |= module_list
-    if module == 'source_e2e' or module == 'pipeline_e2e':
-        compile_modules |= ALL_MODULES
+def modules(alias):
+    return globals()['MODULES_' + alias.upper().replace('-', '_').replace('.', '_')]
+
+
+# Only connectors with equivalent unit-test coverage on both Flink lines.
+SOURCES = ("mysql-source", "mongodb", "postgres-source", "oracle", "db2")
+PIPELINES = ("mysql-pipeline", "postgres-pipeline", "oracle-pipeline", "oceanbase-pipeline",
+             "starrocks", "kafka", "paimon", "iceberg", "doris", "elasticsearch", "fluss", "maxcompute")
+CONNECTORS = {modules(alias)[0]: alias for alias in SOURCES + PIPELINES}
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args]).decode()
+
+
+def classify(diff):
+    # --no-renames represents a rename as delete/add. Only regular-file
+    # modifications to existing files in one connector are eligible.
+    parts = diff.split("\0")
+    if parts.pop() or not parts or len(parts) % 2:
+        return "", "Empty or incomplete diff"
+    connector = ""
+    production = False
+    for meta, path in zip(parts[::2], parts[1::2]):
+        if not re.fullmatch(r":100644 100644 [a-f0-9]+ [a-f0-9]+ M", meta):
+            return "", "Unsupported change type or file mode"
+        match = re.fullmatch(r"(.+)/src/(main|test)/java/org/apache/flink/cdc/connectors/"
+                             r"(\w+)/(?:\w+/)*(\w+)\.java", path)
+        if not match:
+            return "", "Outside supported connector Java files"
+        module, scope, name, cls = match.groups()
+        if scope == "test" and not cls.endswith(("Test", "ITCase", "TestBase")):
+            return "", "Unreviewed test helper"
+        production |= scope == "main"
+        if module not in CONNECTORS or CONNECTORS[module].split("-")[0] != name:
+            return "", "Unsupported module"
+        if connector and connector != module:
+            return "", "Multiple modules"
+        connector = module
+    return connector, "main" if production else "test"
+
+
+def reverse_dependencies():
+    # Include profiles and dependency-plugin copies, which are not present in
+    # dependency:tree.
+    graph = defaultdict(set)
+    for path in git("ls-files", "-z", "*pom.xml").split("\0"):
+        if not path:
+            continue
+        for element in ET.parse(path).iter():
+            if element.tag.split("}")[-1] not in ("dependency", "artifactItem"):
+                continue
+            artifact = element.findtext("{*}artifactId")
+            test = (element.findtext("{*}type") == "test-jar" or
+                    element.findtext("{*}classifier") == "tests")
+            graph[artifact].add((os.path.dirname(path), test))
+    return graph
+
+
+def affected_modules(module, production, graph):
+    """Follow all reverse edges for production, only test JAR edges for tests."""
+    pending = [module]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for consumer, test in graph.get(os.path.basename(current), ()):
+            if production or test:
+                pending.append(consumer)
+    return seen
+
+
+def pipeline_stages(name, stages):
+    # Shared fixtures and connectors without an isolated suite need every stage.
+    if name in ("mysql", "starrocks"):
+        return stages
+    paths = git("grep", "-Fil", name, "--", MODULES_PIPELINE_E2E[0] + "/src/test/java")
+    selected = set()
+    for path in paths.splitlines():
+        if name == "oracle" and "/utils/" in path:
+            if name not in Path(path).read_text().lower().replace("-doracle.jdbc", ""):
+                continue
+        matches = set(Path(path).parts) & set(stages)
+        if not matches:
+            return stages
+        selected.update(matches)
+    return sorted(selected) or stages
+
+
+GROUPS = {
+    "common": ["common", "common_2_x"],
+    "source": ["source-ut", "source-ut-2-x"],
+    "pipeline": ["pipeline-ut", "pipeline-connectors-ut-2-x"],
+    "stages": ["pipeline_e2e", "pipeline_e2e_2_x"],
+    "source_e2e": ["source_e2e"],
+}
+
+
+def plan(module, scope, graph, stages):
+    affected = affected_modules(module, scope == "main", graph)
+    alias = CONNECTORS[module]
+    source = [alias] if alias in SOURCES else []
+    pipeline = [alias] if alias in PIPELINES else []
+    name = alias.split("-")[0]
+    if source and name + "-pipeline" in PIPELINES:
+        pipeline.append(name + "-pipeline")
+    if alias == "mysql-source" and scope == "main":
+        source.append("oceanbase-source")
+        pipeline.append("oceanbase-pipeline")
+
+    # Require the reviewed closure, including SQL packaging and test JARs.
+    expected = {modules(a)[0] for a in source + pipeline}
+    if scope == "main":
+        expected.update(modules(a)[1] for a in source)
+    elif alias == "oracle":
+        # Also run Oracle pipeline tests even though they use the main JAR only.
+        expected.remove(MODULES_ORACLE_PIPELINE[0])
+    if source and (scope == "main" or alias != "postgres-source"):
+        expected.update(MODULES_SOURCE_E2E)
+    if pipeline and (scope == "main" or alias not in
+                     ("elasticsearch", "fluss", "maxcompute", "oceanbase-pipeline")):
+        expected.update(MODULES_PIPELINE_E2E)
+    if affected != expected:
+        raise ValueError("Unrecognized downstream dependencies")
+    selected = []
+    if MODULES_PIPELINE_E2E[0] in affected:
+        selected = pipeline_stages(name, stages)
+    required = dict(source=source, pipeline=pipeline, stages=selected,
+                    source_e2e=MODULES_SOURCE_E2E[0] in affected)
+    skip = [job for group, jobs in GROUPS.items() if not required.get(group) for job in jobs]
+    return dict(source=source, pipeline=pipeline, stages=selected, skip=skip)
+
+
+def select(env):
+    if env.get("GITHUB_EVENT_NAME") != "pull_request" or env.get("FULL") == "true":
+        return {}, "Non-PR or full run requested"
+    base, head = env.get("BASE", ""), env.get("HEAD_SHA", "")
+    try:
+        if not all(re.fullmatch("[a-f0-9]{40}", ref) for ref in (base, head)):
+            return {}, "Missing PR revisions"
+        if git("rev-parse", "--is-shallow-repository").strip() != "false":
+            return {}, "Shallow checkout"
+        bases = git("merge-base", "--all", base, head).splitlines()
+        if len(bases) != 1:
+            return {}, "Ambiguous merge base"
+        module, scope = classify(git("diff", "--no-renames", "--raw", "-z", bases[0], head))
+        if not module:
+            return {}, scope
+        return plan(module, scope, reverse_dependencies(), json.loads(env["STAGES"])), f"{module} ({scope})"
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, ET.ParseError):
+        return {}, "Cannot verify diff or dependencies"
+
+
+def check(needs, jobs, env):
+    groups = {job for jobs in GROUPS.values() for job in jobs}
+    if needs.keys() != groups | {"selection", "license_check"}:
+        raise SystemExit("Unexpected job groups")
+    outputs = needs["selection"]["outputs"]
+    skip = json.loads(outputs.get("skip") or "[]")
+    for job, data in needs.items():
+        if data["result"] != ("skipped" if job in skip else "success"):
+            raise SystemExit(f"Unexpected result for {job}: {data['result']}")
+    if not skip:
+        return
+    if not set(skip) <= groups:
+        raise SystemExit("Missing planned job groups")
+    # Compare matrix coordinates independently of the caller's display names.
+    flink = json.loads(env["FLINK_1"])
+    units = json.loads(outputs["source"]) + json.loads(outputs["pipeline"])
+    expected = {f"{v}, {m}" for v in flink + json.loads(env["FLINK_2_UT"]) for m in units}
+    if "source_e2e" not in skip:
+        expected.update(f"{v}, source_e2e" for v in flink)
+    for stage in json.loads(outputs["stages"]):
+        expected.update(f"{v}, pipeline_e2e, {stage}" for v in flink + json.loads(env["FLINK_2"]))
+    successful = {j["name"].partition("-flink-")[2] for j in jobs if j["conclusion"] == "success"}
+    if expected - successful:
+        raise SystemExit(f"Missing successful jobs: {sorted(expected - successful)}")
+
+
+def main():
+    mode = sys.argv[1]
+    if mode == "select":
+        outputs, reason = select(os.environ)
+        report = f"### CI selection: {reason}\n\n{json.dumps(outputs) if outputs else 'Full matrix'}"
+        print(report)
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+            print(report, file=summary)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            for key, value in outputs.items():
+                print(f"{key}={json.dumps(value)}", file=out)
+    elif mode == "check":
+        jobs = json.load(sys.stdin)["jobs"] if os.environ.get("SKIP") else []
+        check(json.loads(os.environ["NEEDS"]), jobs, os.environ)
+    elif mode in ("compile", "test"):
+        selected = set()
+        for alias in sys.argv[2].split(", "):
+            if mode == "compile" and alias in ("source_e2e", "pipeline_e2e"):
+                selected.update(ALL_MODULES)
+            else:
+                selected.update(modules(alias))
+        print(",".join(selected))
     else:
-        compile_modules |= module_list
+        raise RuntimeError(f"Unexpected mode: {mode}")
 
-if MODE == 'compile':
-    print(','.join(compile_modules))
-elif MODE == 'test':
-    print(','.join(test_modules))
-else:
-    raise RuntimeError(f"Unexpected mode: {MODE}")
+
+if __name__ == "__main__":
+    main()

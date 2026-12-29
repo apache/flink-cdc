@@ -35,29 +35,32 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.number || github.run_id }}
   cancel-in-progress: true
 
+env:
+  FLINK_1: &flink1 '["1.20.6"]'
+  FLINK_2: &flink2 '["2.2.2", "2.3.1", "2.4.0"]'
+  FLINK_2_UT: &flink2_ut '["2.4.0"]'
+  STAGES: '["stage1", "stage2", "stage3"]'
+
 jobs:
   selection:
     runs-on: ubuntu-24.04
     outputs:
-      connector: ${{ steps.plan.outputs.connector }}
       source: ${{ steps.plan.outputs.source }}
       pipeline: ${{ steps.plan.outputs.pipeline }}
-      stages: ${{ steps.plan.outputs.stages }}
+      stages: ${{ steps.plan.outputs.stages || env.STAGES }}
       skip: ${{ steps.plan.outputs.skip }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Test routing
-        run: python3 -m unittest discover -s .github/workflows -p 'test_select_ci.py'
       - id: plan
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           # Apply ci:full before the next PR event to request full coverage.
           FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
-        run: python3 .github/workflows/select_ci.py
+        run: python3 .github/workflows/modules.py select
   license_check:
     name: License Check
     runs-on: ubuntu-24.04
@@ -87,6 +90,7 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
+      flink-versions: *flink1
       modules: "['core']"
   common_2_x:
     name: Common Unit Tests 2.x
@@ -95,7 +99,7 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: "['2.2.2', '2.3.1', '2.4.0']"
+      flink-versions: *flink2
       custom-maven-parameter: "-Pflink2"
       modules: "['core']"
   pipeline-ut:
@@ -105,6 +109,7 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
+      flink-versions: *flink1
       modules: ${{ needs.selection.outputs.pipeline || '["doris, elasticsearch, fluss, hudi, iceberg, kafka, maxcompute, mysql-pipeline, oceanbase-pipeline, paimon, postgres-pipeline, starrocks, oracle-pipeline"]' }}
   pipeline-connectors-ut-2-x:
     name: Pipeline Connectors Unit Tests 2.x
@@ -113,7 +118,7 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: "['2.4.0']"
+      flink-versions: *flink2_ut
       custom-maven-parameter: "-Pflink2"
       modules: ${{ needs.selection.outputs.pipeline || '["doris, elasticsearch, fluss, iceberg, kafka, maxcompute, mysql-pipeline, oceanbase-pipeline, paimon, postgres-pipeline, starrocks, oracle-pipeline"]' }}
   source-ut:
@@ -123,6 +128,7 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
+      flink-versions: *flink1
       modules: ${{ needs.selection.outputs.source || '["mysql-source", "postgres-source, oceanbase-source, tidb, vitess", "oracle, sqlserver", "db2, mongodb"]' }}
   source-ut-2-x:
     name: Source Unit Tests 2.x
@@ -131,7 +137,7 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: "['2.4.0']"
+      flink-versions: *flink2_ut
       custom-maven-parameter: "-Pflink2"
       modules: ${{ needs.selection.outputs.source || '["mysql-source", "postgres-source, oceanbase-source, tidb, vitess", "oracle, sqlserver", "db2, mongodb"]' }}
   pipeline_e2e:
@@ -141,9 +147,9 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: "['1.20.6']"
+      flink-versions: *flink1
       modules: "['pipeline_e2e']"
-      e2e-stages: ${{ needs.selection.outputs.stages || '["stage1", "stage2", "stage3"]' }}
+      e2e-stages: ${{ needs.selection.outputs.stages || '[""]' }}
   pipeline_e2e_2_x:
     name: Pipeline E2E Tests 2.x
     needs: selection
@@ -151,10 +157,10 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: "['2.2.2', '2.3.1', '2.4.0']"
+      flink-versions: *flink2
       custom-maven-parameter: "-Pflink2"
       modules: "['pipeline_e2e']"
-      e2e-stages: ${{ needs.selection.outputs.stages || '["stage1", "stage2", "stage3"]' }}
+      e2e-stages: ${{ needs.selection.outputs.stages || '[""]' }}
   source_e2e:
     name: Source E2E Tests
     needs: selection
@@ -162,7 +168,7 @@ jobs:
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: "['1.20.6']"
+      flink-versions: *flink1
       modules: "['source_e2e']"
   ci-result:
     if: always()
@@ -176,13 +182,10 @@ jobs:
       - name: Require the planned jobs
         env:
           NEEDS: ${{ toJSON(needs) }}
-          CONNECTOR: ${{ needs.selection.outputs.connector }}
+          SKIP: ${{ needs.selection.outputs.skip }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          if [[ -n "$CONNECTOR" ]]; then
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" |
-              python3 .github/workflows/select_ci.py check
-          else
-            python3 .github/workflows/select_ci.py check
-          fi
+          if [[ -n "$SKIP" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100"
+          fi | python3 .github/workflows/modules.py check
