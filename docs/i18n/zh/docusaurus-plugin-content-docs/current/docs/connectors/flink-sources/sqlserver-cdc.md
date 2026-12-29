@@ -375,7 +375,7 @@ CREATE TABLE products (
 
 ### Exactly-Once 处理
 
-SQL Server CDC 连接器是一个 Flink Source 连接器，它将首先读取数据库快照，然后继续读取变更事件，即使在处理时出现故障，也能**准确读取数据**。请参阅 [How the connector works](https://debezium.io/documentation/reference/1.9/connectors/sqlserver.html#how-the-sqlserver-connector-works)。
+SQL Server CDC 连接器先读取数据库快照，再持续读取变更事件。使用增量快照时，回填是实现恰好一次语义的必要条件。设置 `scan.incremental.snapshot.backfill.skip=true` 后，连接器只能保证**至少一次**（at-least-once）语义。详情请参阅 [How the connector works](https://debezium.io/documentation/reference/1.9/connectors/sqlserver.html#how-the-sqlserver-connector-works)。
 
 ### 启动模式
 
@@ -469,10 +469,10 @@ public class SqlServerIncrementalSourceExample {
 从 3.4.0 版本开始，SQL Server CDC 支持对无主键表的快照进行分片。必须将 `scan.incremental.snapshot.chunk.key-column` 设为一个 `NOT NULL` 列。
 如果快照期间表中有并发变更，即使分片键的值没有变化，[回填也可能失败](#警告)。
 
-为提高查询速度，建议选择有索引的列。如果快照成功完成，处理语义取决于分片键的值是否发生变化。
+建议选择有索引的列以提高查询速度。快照期间请保持分片键的值不变，避免数据行[跨越分片边界](#问题场景)。
 
-- 分片键的值不变时，连接器可保证恰好一次（exactly-once）语义。
-- 分片键的值发生变化时，连接器只能保证至少一次（at-least-once）语义。可在下游设置主键并采用幂等写入来处理重复数据。
+设置 `scan.incremental.snapshot.backfill.skip=true` 后，即使分片键的值不变，连接器也只能保证**至少一次**（at-least-once）语义。
+例如，连接器记录分片的低水位后，如果表中插入了一行，快照查询可能读到该行，增量读取时又可能重放同一条插入事件。
 
 #### 警告
 
@@ -485,7 +485,7 @@ public class SqlServerIncrementalSourceExample {
 
 **请尽量选择主键中的一列作为分片键。** 例如，主键为 `id` 时，可将分片键设为 `id`，也可省略此选项以使用默认值。
 
-此外，使用非主键列作为分片键时，如果更新该列使数据行跨越分片边界，下游数据还可能出现不一致，如下例所示。
+如果快照期间更新分片键使一行数据从一个分片移到另一个分片，两个分片可能分别输出该行的新旧版本。旧版本如果后到，就可能覆盖下游的新值。
 
 #### 问题场景
 

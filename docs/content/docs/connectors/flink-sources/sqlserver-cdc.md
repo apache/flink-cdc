@@ -375,7 +375,7 @@ Features
 
 ### Exactly-Once Processing
 
-The SQL Server CDC connector first reads a database snapshot and then continues to read change events, providing **exactly-once processing** even if failures occur. Please read [How the connector works](https://debezium.io/documentation/reference/1.9/connectors/sqlserver.html#how-the-sqlserver-connector-works).
+The SQL Server CDC connector reads a database snapshot and then streams change events. For incremental snapshots, exactly-once processing requires backfill. Setting `scan.incremental.snapshot.backfill.skip=true` limits delivery to **at-least-once**. See [How the connector works](https://debezium.io/documentation/reference/1.9/connectors/sqlserver.html#how-the-sqlserver-connector-works).
 
 ### Startup Reading Position
 
@@ -469,10 +469,10 @@ public class SqlServerIncrementalSourceExample {
 Since version 3.4.0, SQL Server CDC can split snapshots of tables without a primary key. You must set `scan.incremental.snapshot.chunk.key-column` to a single `NOT NULL` column.
 If the table changes during the snapshot, [backfill can still fail](#warning) even if the chunk key value stays the same.
 
-Prefer an indexed column for faster queries. If the snapshot completes successfully, the processing guarantees depend on whether the chunk key value changes.
+Prefer an indexed column for faster queries. Keep the chunk key stable during the snapshot to prevent rows from [moving across split boundaries](#problem-scenario).
 
-- If the value stays the same, the connector guarantees exactly-once processing.
-- If the value changes, the connector guarantees only at-least-once processing. Use a downstream primary key and idempotent writes to handle duplicates.
+With `scan.incremental.snapshot.backfill.skip=true`, delivery is **at-least-once** even if the chunk key never changes.
+For example, the snapshot query may read a row inserted after the split's low watermark, and the connector may replay the same insert when it starts streaming changes.
 
 #### Warning
 
@@ -485,7 +485,7 @@ Even if column `k` is `NOT NULL`, using it as the chunk key can cause backfill t
 
 **Use a primary key column as the chunk key whenever possible.** For example, if the primary key is `id`, set the chunk key to `id` or leave the option unset to use the default.
 
-An update to a non-primary-key column used as the chunk key can also move a row across a split boundary and cause inconsistent downstream data, as shown below.
+If a chunk key update moves a row across a split boundary during the snapshot, the two splits may emit different versions of the row. The older version may arrive last and overwrite the newer version downstream.
 
 #### Problem Scenario
 
