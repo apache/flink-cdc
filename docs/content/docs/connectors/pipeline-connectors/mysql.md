@@ -388,6 +388,18 @@ pipeline:
         WARNING: Incremental/binlog phase: Rate limiting can cause the connector to fall behind the upstream change stream, risking binlog/WAL purging before the connector catches up (data loss for MySQL, replication slot issues for PostgreSQL).
       </td>
     </tr>
+    <tr>
+      <td>scan.geometry.corrupted.handling-mode</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">fail</td>
+      <td>String</td>
+      <td>
+        How to handle a GEOMETRY/POINT value that MySQL stores but that cannot be converted to GeoJSON
+        (for example a self-intersecting POLYGON, which MySQL itself does not reject on insert). See the
+        <a href="#handling-corrupted-geometry-values">Handling Corrupted Geometry Values</a> section below.
+        Experimental option, defaults to "fail".
+      </td>
+    </tr>
     </tbody>
 </table>
 </div>
@@ -420,6 +432,41 @@ source:
   scan.startup.specific-offset.gtid-set: 24DA167-...    # GTID set under specific offset startup mode
   scan.startup.timestamp-millis: 1667232000000          # Timestamp under timestamp startup mode
   # ...
+```
+
+## Handling Corrupted Geometry Values
+
+MySQL's spatial columns (`GEOMETRY`, `POINT`, `POLYGON`, etc.) do not validate the geometry they're given on
+write: a self-intersecting `POLYGON`, for example, inserts without error. Reading such a value back out requires
+converting its WKB (Well-Known Binary) representation to GeoJSON, and that conversion can fail for geometry that
+MySQL happily stored but that isn't well-formed. Without a way to handle this, the source keeps retrying and
+failing on the same record forever.
+
+The config option `scan.geometry.corrupted.handling-mode` controls what happens when this conversion fails. The
+valid enumerations are:
+
+- `fail` (default): fail the job, as in previous releases. The error now names the offending table and column to
+  make the bad row easier to locate.
+- `null`: log a `WARN` naming the table and column, and emit `NULL` for that value instead of failing the job.
+  Downstream SQL, sinks, and most UDFs already handle a `NULL` column value, so this is usually the simplest way
+  to keep a pipeline running without losing other data in the same table. A column declared `NOT NULL` cannot
+  hold `NULL`, so for such a column the job fails as in `fail` mode; use `raw` for those columns instead.
+- `raw`: log a `WARN` naming the table and column, and emit `{"wkb":"<base64-encoded WKB>","srid":N}` instead of
+  the usual `{"type":...,"coordinates":...,"srid":N}` for that value, preserving the geometry's original bytes
+  instead of discarding them. WKB is a standard, widely-supported spatial interchange format (read natively by
+  PostGIS, GEOS, Shapely, and JTS, which Flink CDC itself already depends on), so a
+  [transform UDF](../../core-concept/transform.md) can base64-decode the `wkb` field and hand the bytes
+  to any of those libraries, without ever needing MySQL (or this connector) to successfully parse the geometry
+  first. This is the only mode that does not lose the original value, at the cost of the column's JSON shape
+  differing between successfully- and unsuccessfully-converted rows, which any UDF consuming this column should
+  account for by checking for the presence of the `wkb` key.
+
+For example in YAML definition:
+
+```yaml
+source:
+  type: mysql
+  scan.geometry.corrupted.handling-mode: raw # Preserve the raw WKB bytes of a geometry that fails to convert, instead of failing the job
 ```
 
 ## Available Source metrics

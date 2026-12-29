@@ -43,10 +43,13 @@ import io.debezium.relational.history.HistoryRecord;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -64,6 +67,8 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
 
     private static final long serialVersionUID = 1L;
 
+    private static final Logger LOG = LoggerFactory.getLogger(MySqlEventDeserializer.class);
+
     public static final String SCHEMA_CHANGE_EVENT_KEY_NAME =
             "io.debezium.connector.mysql.SchemaChangeKey";
 
@@ -72,6 +77,7 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
     private final boolean includeSchemaChanges;
     private final boolean tinyInt1isBit;
     private final boolean includeComments;
+    private final GeometryCorruptedHandlingMode geometryCorruptedHandlingMode;
 
     private transient Tables tables;
     private transient CustomMySqlAntlrDdlParser customParser;
@@ -90,7 +96,8 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
                 new ArrayList<>(),
                 includeSchemaChanges,
                 tinyInt1isBit,
-                isTableIdCaseInsensitive);
+                isTableIdCaseInsensitive,
+                GeometryCorruptedHandlingMode.FAIL);
     }
 
     public MySqlEventDeserializer(
@@ -100,12 +107,70 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
             boolean includeComments,
             boolean tinyInt1isBit,
             boolean isTableIdCaseInsensitive) {
+        this(
+                changelogMode,
+                includeSchemaChanges,
+                readableMetadataList,
+                includeComments,
+                tinyInt1isBit,
+                isTableIdCaseInsensitive,
+                GeometryCorruptedHandlingMode.FAIL);
+    }
+
+    public MySqlEventDeserializer(
+            DebeziumChangelogMode changelogMode,
+            boolean includeSchemaChanges,
+            List<MySqlReadableMetadata> readableMetadataList,
+            boolean includeComments,
+            boolean tinyInt1isBit,
+            boolean isTableIdCaseInsensitive,
+            GeometryCorruptedHandlingMode geometryCorruptedHandlingMode) {
         super(new MySqlSchemaDataTypeInference(), changelogMode);
         this.includeSchemaChanges = includeSchemaChanges;
         this.readableMetadataList = readableMetadataList;
         this.includeComments = includeComments;
         this.tinyInt1isBit = tinyInt1isBit;
         this.isTableIdCaseInsensitive = isTableIdCaseInsensitive;
+        this.geometryCorruptedHandlingMode = geometryCorruptedHandlingMode;
+    }
+
+    /**
+     * How to handle a GEOMETRY/POINT value that MySQL stores but that cannot be converted to
+     * GeoJSON (MySQL does not validate spatial data on write, so e.g. a self-intersecting POLYGON
+     * inserts without error but fails this conversion on every read, see FLINK-41300).
+     *
+     * <p>{@link #RAW} is the only mode that preserves the original value instead of discarding it:
+     * WKB (Well-Known Binary) is a standard spatial interchange format already understood by
+     * PostGIS, GEOS, Shapely, and JTS (which Flink CDC itself depends on), so a downstream
+     * transform UDF can recover the geometry from the raw bytes using any of those libraries,
+     * without this connector (or MySQL) ever needing to parse it successfully. The trade-off,
+     * documented alongside the {@code scan.geometry.corrupted.handling-mode} option, is that the
+     * column's JSON shape then differs between successfully- and unsuccessfully-converted rows; a
+     * UDF consuming the column distinguishes the two by checking for the {@code wkb} key.
+     */
+    public enum GeometryCorruptedHandlingMode {
+        FAIL,
+        NULL,
+        RAW;
+
+        public static GeometryCorruptedHandlingMode fromConfigValue(String value) {
+            switch (value.toLowerCase()) {
+                case "fail":
+                    return FAIL;
+                case "null":
+                    return NULL;
+                case "raw":
+                    return RAW;
+                default:
+                    throw new IllegalArgumentException(
+                            String.format(
+                                    "Invalid value for option '%s'. Supported values are "
+                                            + "[fail, null, raw], but was: %s",
+                                    MySqlDataSourceOptions.SCAN_GEOMETRY_CORRUPTED_HANDLING_MODE
+                                            .key(),
+                                    value));
+            }
+        }
     }
 
     @Override
@@ -213,12 +278,12 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
         // a String with Json format
         if (Point.LOGICAL_NAME.equals(schema.name())
                 || Geometry.LOGICAL_NAME.equals(schema.name())) {
+            Struct geometryStruct = (Struct) dbzObj;
+            byte[] wkb = geometryStruct.getBytes("wkb");
+            Optional<Integer> srid = Optional.ofNullable(geometryStruct.getInt32("srid"));
             try {
-                Struct geometryStruct = (Struct) dbzObj;
-                byte[] wkb = geometryStruct.getBytes("wkb");
                 String geoJson = OGCGeometry.fromBinary(ByteBuffer.wrap(wkb)).asGeoJson();
                 JsonNode originGeoNode = OBJECT_MAPPER.readTree(geoJson);
-                Optional<Integer> srid = Optional.ofNullable(geometryStruct.getInt32("srid"));
                 Map<String, Object> geometryInfo = new HashMap<>();
                 String geometryType = originGeoNode.get("type").asText();
                 geometryInfo.put("type", geometryType);
@@ -231,11 +296,64 @@ public class MySqlEventDeserializer extends DebeziumEventDeserializationSchema {
                 return BinaryStringData.fromString(
                         OBJECT_MAPPER.writer().writeValueAsString(geometryInfo));
             } catch (Exception e) {
-                throw new IllegalArgumentException(
-                        String.format("Failed to convert %s to geometry JSON.", dbzObj), e);
+                String errorDetail =
+                        String.format(
+                                "Failed to convert value of column '%s' in table '%s' to geometry JSON.",
+                                currentColumnName, currentTableId);
+                switch (geometryCorruptedHandlingMode) {
+                    case NULL:
+                        if (!isNullableColumn(currentTableId, currentColumnName)) {
+                            // Emitting NULL for a NOT NULL column would violate the schema the
+                            // sink was created with, so fail as if the mode were "fail".
+                            throw new IllegalArgumentException(
+                                    errorDetail
+                                            + " The column is NOT NULL, so it cannot be emitted as"
+                                            + " NULL. Use the \"raw\" mode or fix the value in"
+                                            + " MySQL.",
+                                    e);
+                        }
+                        // Log only the cause's message: a stack trace per bad row floods the logs.
+                        LOG.warn(
+                                "{} Emitting NULL for this value instead. Cause: {}",
+                                errorDetail,
+                                e.toString());
+                        return null;
+                    case RAW:
+                        // Base64-encode the exact bytes MySQL returned (read above, before the
+                        // failing conversion) rather than losing them: a downstream transform UDF
+                        // can decode this with any standard WKB-capable geometry library.
+                        LOG.warn(
+                                "{} Emitting the raw WKB bytes instead. Cause: {}",
+                                errorDetail,
+                                e.toString());
+                        String rawJson =
+                                String.format(
+                                        "{\"wkb\":\"%s\",\"srid\":%d}",
+                                        Base64.getEncoder().encodeToString(wkb), srid.orElse(0));
+                        return BinaryStringData.fromString(rawJson);
+                    case FAIL:
+                    default:
+                        throw new IllegalArgumentException(errorDetail, e);
+                }
             }
         } else {
             return BinaryStringData.fromString(dbzObj.toString());
         }
+    }
+
+    /**
+     * Whether the column is nullable in the table schema sent downstream. Debezium marks every
+     * geometry field schema as optional, so nullability is taken from the cached {@link
+     * CreateTableEvent} instead, which the record emitter fills before deserializing a record. A
+     * column of an unknown table is treated as NOT NULL.
+     */
+    private boolean isNullableColumn(TableId tableId, String columnName) {
+        CreateTableEvent createTableEvent = getCreateTableEventCache().get(toDbzTableId(tableId));
+        return createTableEvent != null
+                && createTableEvent
+                        .getSchema()
+                        .getColumn(columnName)
+                        .map(column -> column.getType().isNullable())
+                        .orElse(false);
     }
 }

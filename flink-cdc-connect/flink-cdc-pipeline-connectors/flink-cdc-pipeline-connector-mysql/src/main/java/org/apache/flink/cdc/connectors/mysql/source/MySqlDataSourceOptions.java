@@ -332,6 +332,23 @@ public class MySqlDataSourceOptions {
                                     "Whether to assign the unbounded chunks first during snapshot reading phase. This might help reduce the risk of the TaskManager experiencing an out-of-memory (OOM) error when taking a snapshot of the largest unbounded chunk.  Defaults to false.");
 
     @Experimental
+    public static final ConfigOption<String> SCAN_GEOMETRY_CORRUPTED_HANDLING_MODE =
+            ConfigOptions.key("scan.geometry.corrupted.handling-mode")
+                    .stringType()
+                    .defaultValue("fail")
+                    .withDescription(
+                            "How to handle a GEOMETRY/POINT value that cannot be converted to "
+                                    + "GeoJSON (e.g. a self-intersecting POLYGON). In every case other "
+                                    + "than \"fail\", a WARN log naming the table and column is emitted. "
+                                    + "Valid values are: \n"
+                                    + "\"fail\" (default): fail the job, as before. \n"
+                                    + "\"null\": emit NULL for that value and keep the job running; "
+                                    + "fails as in \"fail\" for a NOT NULL column. \n"
+                                    + "\"raw\": emit {\"wkb\":\"<base64-encoded raw WKB bytes>\",\"srid\":N} "
+                                    + "instead of the usual {\"type\":...,\"coordinates\":...,\"srid\":N}, "
+                                    + "preserving the original bytes for downstream decoding.");
+
+    @Experimental
     public static final ConfigOption<Boolean> SCAN_INCREMENTAL_SNAPSHOT_BACKFILL_SKIP =
             ConfigOptions.key("scan.incremental.snapshot.backfill.skip")
                     .booleanType()

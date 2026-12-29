@@ -83,7 +83,11 @@ public abstract class DebeziumEventDeserializationSchema extends SourceRecordEve
     private static final Logger LOG =
             LoggerFactory.getLogger(DebeziumEventDeserializationSchema.class);
 
-    private static final Map<DataType, DeserializationRuntimeConverter> CONVERTERS =
+    // Instance-scoped (not static): converters close over `this`, e.g. via `this::convertToString`
+    // in createNotNullConverter, so a cache shared across deserializer instances would make one
+    // instance's overridden conversion methods leak into another instance's conversions whenever
+    // both run in the same JVM (e.g. multiple parallel source readers).
+    private final Map<DataType, DeserializationRuntimeConverter> converters =
             new ConcurrentHashMap<>();
 
     /** The schema data type inference. */
@@ -93,6 +97,12 @@ public abstract class DebeziumEventDeserializationSchema extends SourceRecordEve
     protected final DebeziumChangelogMode changelogMode;
 
     private final Map<io.debezium.relational.TableId, CreateTableEvent> createTableEventCache;
+
+    /** The table currently being converted, used to enrich conversion-failure error messages. */
+    protected transient TableId currentTableId;
+
+    /** The column currently being converted, used to enrich conversion-failure error messages. */
+    protected transient String currentColumnName;
 
     public DebeziumEventDeserializationSchema(
             SchemaDataTypeInference schemaDataTypeInference, DebeziumChangelogMode changelogMode) {
@@ -110,6 +120,7 @@ public abstract class DebeziumEventDeserializationSchema extends SourceRecordEve
     public List<DataChangeEvent> deserializeDataChangeRecord(SourceRecord record) throws Exception {
         Envelope.Operation op = Envelope.operationFor(record);
         TableId tableId = getTableId(record);
+        this.currentTableId = tableId;
 
         Struct value = (Struct) record.value();
         Schema valueSchema = record.valueSchema();
@@ -160,7 +171,7 @@ public abstract class DebeziumEventDeserializationSchema extends SourceRecordEve
     }
 
     private DeserializationRuntimeConverter getOrCreateConverter(DataType type) {
-        return CONVERTERS.computeIfAbsent(type, this::createConverter);
+        return converters.computeIfAbsent(type, this::createConverter);
     }
 
     // -------------------------------------------------------------------------------------
@@ -448,6 +459,7 @@ public abstract class DebeziumEventDeserializationSchema extends SourceRecordEve
             } else {
                 Object fieldValue = struct.getWithoutDefault(fieldName);
                 Schema fieldSchema = schema.field(fieldName).schema();
+                this.currentColumnName = fieldName;
                 Object convertedField = convertField(fieldConverters[i], fieldValue, fieldSchema);
                 fields[i] = convertedField;
             }

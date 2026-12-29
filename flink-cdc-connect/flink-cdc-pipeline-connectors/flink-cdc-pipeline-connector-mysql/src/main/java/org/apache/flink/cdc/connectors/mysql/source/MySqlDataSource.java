@@ -25,6 +25,7 @@ import org.apache.flink.cdc.common.source.EventSourceProvider;
 import org.apache.flink.cdc.common.source.FlinkSourceProvider;
 import org.apache.flink.cdc.common.source.MetadataAccessor;
 import org.apache.flink.cdc.common.source.SupportedMetadataColumn;
+import org.apache.flink.cdc.connectors.mysql.source.MySqlEventDeserializer.GeometryCorruptedHandlingMode;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfigFactory;
 import org.apache.flink.cdc.connectors.mysql.source.reader.MySqlPipelineRecordEmitter;
@@ -45,6 +46,7 @@ public class MySqlDataSource implements DataSource {
     private final MySqlSourceConfig sourceConfig;
 
     private List<MySqlReadableMetadata> readableMetadataList;
+    private final GeometryCorruptedHandlingMode geometryCorruptedHandlingMode;
 
     public MySqlDataSource(MySqlSourceConfigFactory configFactory) {
         this(configFactory, new ArrayList<>());
@@ -53,9 +55,17 @@ public class MySqlDataSource implements DataSource {
     public MySqlDataSource(
             MySqlSourceConfigFactory configFactory,
             List<MySqlReadableMetadata> readableMetadataList) {
+        this(configFactory, readableMetadataList, GeometryCorruptedHandlingMode.FAIL);
+    }
+
+    public MySqlDataSource(
+            MySqlSourceConfigFactory configFactory,
+            List<MySqlReadableMetadata> readableMetadataList,
+            GeometryCorruptedHandlingMode geometryCorruptedHandlingMode) {
         this.configFactory = configFactory;
         this.sourceConfig = configFactory.createConfig(0);
         this.readableMetadataList = readableMetadataList;
+        this.geometryCorruptedHandlingMode = geometryCorruptedHandlingMode;
     }
 
     @Override
@@ -74,7 +84,8 @@ public class MySqlDataSource implements DataSource {
                         readableMetadataList,
                         includeComments,
                         sourceConfig.isTreatTinyInt1AsBoolean(),
-                        isTableIdCaseInsensitive);
+                        isTableIdCaseInsensitive,
+                        geometryCorruptedHandlingMode);
 
         MySqlSource<Event> source =
                 new MySqlSource<>(

@@ -379,6 +379,16 @@ pipeline:
         警告：增量/二进制日志阶段：速率限制可能导致连接器落后于上游变更流，在连接器赶上之前，二进制日志/WAL 可能会被清除（MySQL 数据丢失，PostgreSQL 复制槽问题）。
       </td>
     </tr>
+    <tr>
+      <td>scan.geometry.corrupted.handling-mode</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">fail</td>
+      <td>String</td>
+      <td>
+        如何处理 MySQL 已存储但无法转换为 GeoJSON 的 GEOMETRY/POINT 值（例如自相交的 POLYGON，MySQL 写入时并不会拒绝）。
+        详见下文<a href="#handling-corrupted-geometry-values">处理无法转换的几何数据</a>一节。实验性选项，默认值为 "fail"。
+      </td>
+    </tr>
     </tbody>
 </table>
 </div>
@@ -429,6 +439,31 @@ source:
 注意：
 1. Group 名称是 `namespace.schema.table`，这里的 `namespace` 是实际的数据库名称，`schema` 是实际的 schema 名称，`table` 是实际的表名称。
 2. 对于 MySQL，这里的 `namespace` 会被设置成默认值 ""，也就是一个空字符串，Group 名称的格式会类似于 `test_database.test_table`。
+
+## 处理无法转换的几何数据 {#handling-corrupted-geometry-values}
+
+MySQL 的空间类型列（`GEOMETRY`、`POINT`、`POLYGON` 等）在写入时不会校验几何数据，例如自相交的 `POLYGON` 可以正常插入。
+读取时需要把它的 WKB（Well-Known Binary）表示转换为 GeoJSON，而对于 MySQL 能存储、但并不合法的几何数据，这一转换可能失败。
+在没有处理方式的情况下，Source 会在同一条记录上反复重试并失败。
+
+配置选项 `scan.geometry.corrupted.handling-mode` 控制转换失败时的行为，有效枚举包括：
+
+- `fail`（默认）：与之前的版本一样使作业失败，错误信息中会给出出错的表和列，便于定位问题数据。
+- `null`：打印一条包含表名和列名的 `WARN` 日志，并对该值输出 `NULL`，作业继续运行。
+  声明为 `NOT NULL` 的列不能为 `NULL`，因此这类列仍会像 `fail` 模式一样使作业失败，请对这些列使用 `raw` 模式。
+- `raw`：打印一条包含表名和列名的 `WARN` 日志，并输出 `{"wkb":"<base64 编码的 WKB>","srid":N}`，
+  代替通常的 `{"type":...,"coordinates":...,"srid":N}`，从而保留几何数据的原始字节。
+  WKB 是标准的空间数据交换格式（PostGIS、GEOS、Shapely 以及 Flink CDC 自身依赖的 JTS 均可直接读取），
+  因此可以通过 [transform UDF](../../core-concept/transform.md) 对 `wkb` 字段做 base64 解码后交给这些库处理。
+  这是唯一不会丢失原始值的模式，代价是该列在转换成功和失败的行中 JSON 结构不同，消费该列的 UDF 需要通过是否存在 `wkb` 键来区分。
+
+例如，可以在 YAML 配置文件中这样指定：
+
+```yaml
+source:
+  type: mysql
+  scan.geometry.corrupted.handling-mode: raw # 保留无法转换的几何数据的原始 WKB 字节，而不是使作业失败
+```
 
 ## 数据类型映射
 
