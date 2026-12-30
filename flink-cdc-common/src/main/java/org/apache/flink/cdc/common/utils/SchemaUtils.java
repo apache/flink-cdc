@@ -25,6 +25,7 @@ import org.apache.flink.cdc.common.event.AlterColumnTypeEvent;
 import org.apache.flink.cdc.common.event.DropColumnEvent;
 import org.apache.flink.cdc.common.event.RenameColumnEvent;
 import org.apache.flink.cdc.common.event.SchemaChangeEvent;
+import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.event.visitor.SchemaChangeEventVisitor;
 import org.apache.flink.cdc.common.schema.Column;
 import org.apache.flink.cdc.common.schema.Schema;
@@ -136,44 +137,54 @@ public class SchemaUtils {
                         break;
                     }
                 case BEFORE:
-                    {
-                        Preconditions.checkNotNull(
-                                columnWithPosition.getExistedColumnName(),
-                                "existedColumnName could not be null in BEFORE type AddColumnEvent");
-                        List<String> columnNames =
-                                columns.stream().map(Column::getName).collect(Collectors.toList());
-                        int index = columnNames.indexOf(columnWithPosition.getExistedColumnName());
-                        if (index < 0) {
-                            throw new IllegalArgumentException(
-                                    String.format(
-                                            "BEFORE type AddColumnEvent error: Column %s does not exist in table %s",
-                                            columnWithPosition.getExistedColumnName(),
-                                            event.tableId()));
-                        }
-                        columns.add(index, columnWithPosition.getAddColumn());
-                        break;
-                    }
                 case AFTER:
                     {
-                        Preconditions.checkNotNull(
-                                columnWithPosition.getExistedColumnName(),
-                                "existedColumnName could not be null in AFTER type AddColumnEvent");
-                        List<String> columnNames =
-                                columns.stream().map(Column::getName).collect(Collectors.toList());
-                        int index = columnNames.indexOf(columnWithPosition.getExistedColumnName());
-                        if (index < 0) {
-                            throw new IllegalArgumentException(
-                                    String.format(
-                                            "AFTER type AddColumnEvent error: Column %s does not exist in table %s",
-                                            columnWithPosition.getExistedColumnName(),
-                                            event.tableId()));
-                        }
-                        columns.add(index + 1, columnWithPosition.getAddColumn());
+                        final String position = columnWithPosition.getPosition().name();
+                        final String name =
+                                Preconditions.checkNotNull(
+                                        columnWithPosition.getExistedColumnName(),
+                                        "existedColumnName could not be null in "
+                                                + position
+                                                + " type AddColumnEvent");
+                        final int index = findColumnIndex(columns, name, position, event.tableId());
+                        columns.add(
+                                columnWithPosition.getPosition()
+                                                == AddColumnEvent.ColumnPosition.BEFORE
+                                        ? index
+                                        : index + 1,
+                                columnWithPosition.getAddColumn());
                         break;
                     }
             }
         }
         return oldSchema.copy(columns);
+    }
+
+    private static int findColumnIndex(
+            List<Column> columns, String name, String position, TableId tableId) {
+        int match = -1;
+        boolean ambiguous = false;
+        int index = 0;
+        for (Column column : columns) {
+            if (column.getName().equals(name)) {
+                return index;
+            }
+            if (column.getName().equalsIgnoreCase(name)) {
+                ambiguous = match >= 0;
+                match = index;
+            }
+            index++;
+        }
+        if (match < 0 || ambiguous) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "%s type AddColumnEvent error: Column %s %s in table %s",
+                            position,
+                            name,
+                            ambiguous ? "is ambiguous" : "does not exist",
+                            tableId));
+        }
+        return match;
     }
 
     private static Schema applyDropColumnEvent(DropColumnEvent event, Schema oldSchema) {

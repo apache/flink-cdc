@@ -40,6 +40,44 @@ import java.util.Map;
 class SchemaUtilsTest {
 
     @Test
+    void testColumnPositionWithDifferentCase() {
+        final Schema schema =
+                Schema.newBuilder().physicalColumn("name", DataTypes.STRING()).build();
+        final AddColumnEvent event =
+                new AddColumnEvent(
+                        TableId.parse("db.table"),
+                        Arrays.asList(
+                                AddColumnEvent.after(
+                                        Column.physicalColumn("last", DataTypes.STRING()), "Name"),
+                                AddColumnEvent.before(
+                                        Column.physicalColumn("first", DataTypes.STRING()),
+                                        "LAST")));
+        Assertions.assertThat(SchemaUtils.applySchemaChangeEvent(schema, event).getColumnNames())
+                .containsExactly("name", "first", "last");
+    }
+
+    @Test
+    void testColumnPositionPrefersExactMatchAndRejectsAmbiguity() {
+        final Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("Name", DataTypes.STRING())
+                        .physicalColumn("name", DataTypes.STRING())
+                        .build();
+        final Column added = Column.physicalColumn("extra", DataTypes.STRING());
+        final TableId table = TableId.parse("db.table");
+        final AddColumnEvent exact =
+                new AddColumnEvent(table, Arrays.asList(AddColumnEvent.before(added, "name")));
+        Assertions.assertThat(SchemaUtils.applySchemaChangeEvent(schema, exact).getColumnNames())
+                .containsExactly("Name", "extra", "name");
+
+        final AddColumnEvent ambiguous =
+                new AddColumnEvent(table, Arrays.asList(AddColumnEvent.after(added, "NAME")));
+        Assertions.assertThatThrownBy(() -> SchemaUtils.applySchemaChangeEvent(schema, ambiguous))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("ambiguous");
+    }
+
+    @Test
     void testApplyColumnSchemaChangeEvent() {
         TableId tableId = TableId.parse("default.default.table1");
         Schema schema =
