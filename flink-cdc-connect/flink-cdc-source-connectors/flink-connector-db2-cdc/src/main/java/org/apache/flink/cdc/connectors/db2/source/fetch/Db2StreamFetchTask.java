@@ -56,7 +56,10 @@ public class Db2StreamFetchTask implements FetchTask<SourceSplitBase> {
     @Override
     public void execute(Context context) throws Exception {
         Db2SourceFetchTaskContext sourceFetchContext = (Db2SourceFetchTaskContext) context;
-        sourceFetchContext.getOffsetContext().preSnapshotCompletion();
+        // Only advance past the commit LSN on the initial snapshot-to-stream handoff.
+        if (split.isSnapshotCompleted()) {
+            sourceFetchContext.getOffsetContext().preSnapshotCompletion();
+        }
         taskRunning = true;
         StreamSplitReadTask streamSplitReadTask =
                 new StreamSplitReadTask(
