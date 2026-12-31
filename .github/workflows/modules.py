@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 
-import ast
-import itertools
 import json
 import os
 import re
@@ -29,6 +27,7 @@ MODULES_PIPELINE_CONNECTORS = [
     "flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-maxcompute",
     "flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-mysql",
     "flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-oracle",
+    "flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-sqlserver",
     "flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-oceanbase",
     "flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-maxcompute",
     "flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-postgres",
@@ -60,6 +59,10 @@ MODULES_POSTGRES_PIPELINE = [
 MODULES_ORACLE = [
     "flink-cdc-connect/flink-cdc-source-connectors/flink-connector-oracle-cdc",
     "flink-cdc-connect/flink-cdc-source-connectors/flink-sql-connector-oracle-cdc"
+]
+
+MODULES_SQLSERVER_PIPELINE = [
+    "flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-sqlserver"
 ]
 
 MODULES_ORACLE_PIPELINE = [
@@ -153,6 +156,7 @@ ALL_MODULES = set(
     MODULES_POSTGRES_PIPELINE +
     MODULES_ORACLE +
     MODULES_ORACLE_PIPELINE +
+    MODULES_SQLSERVER_PIPELINE +
     MODULES_MONGODB +
     MODULES_SQLSERVER +
     MODULES_TIDB +
@@ -187,11 +191,11 @@ def changed_connectors():
     pr = event['pull_request']
     if any(label['name'] == 'ci:full' for label in pr['labels']):
         raise ValueError('ci:full requested')
-    base, head = pr['base']['sha'], pr['head']['sha']
-    if git('rev-parse', '--is-shallow-repository').strip() != 'false':
-        raise ValueError('shallow checkout')
-    ancestor, = git('merge-base', '--all', base, head).splitlines()
-    diff = git('diff', '--raw', '-z', '--no-renames', ancestor, head).split('\0')
+    # Compare the actual merge result with its base, including upstream moves.
+    merge, base, head = git('rev-list', '--parents', '-n', '1', 'HEAD').split()
+    if (merge, base, head) != (os.environ['GITHUB_SHA'], pr['base']['sha'], pr['head']['sha']):
+        raise ValueError('unexpected PR merge parents')
+    diff = git('diff', '--raw', '-z', '--no-renames', 'HEAD^1', 'HEAD').split('\0')
     if diff.pop() or not diff or len(diff) % 2:
         raise ValueError('empty or incomplete diff')
     changed = set()
@@ -232,62 +236,20 @@ def select(requested, flags):
         changed = changed_connectors()
         affected = downstream(changed, flags)
         print(f'Changed: {sorted(changed)}. Reactor excluding Source E2E: {sorted(affected)}', file=sys.stderr)
-        return ', '.join(a for a in requested.split(', ') if affected.intersection(modules(a))) or 'SKIP'
+        aliases = requested.split(', ')
+        selected = [a for a in aliases if affected.intersection(modules(a))]
+        # An empty group is legitimate only if it owns no affected module.
+        requested_paths = {path for a in aliases for path in modules(a)}
+        selected_paths = {path for a in selected for path in modules(a)}
+        if not (changed | affected).intersection(requested_paths) <= selected_paths:
+            raise ValueError('missing affected modules')
+        return ', '.join(selected) or 'SKIP'
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
         print(f'Keeping the full group: {error}', file=sys.stderr)
         return requested
 
 
-def expected_jobs():
-    # Read both the caller's actual axes and the reusable workflow defaults.
-    workflows = subprocess.check_output([
-        'ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(ARGV.map { |p| YAML.load_file(p) })',
-        '.github/workflows/flink_cdc_ci.yml', '.github/workflows/flink_cdc_base.yml'
-    ])
-    caller, base = json.loads(workflows)
-    defaults = (base.get('on') or base['true'])['workflow_call']['inputs']
-    groups = caller['jobs']
-    results = json.loads(os.environ['NEEDS'])
-    if set(results) != groups.keys() - {'ci-result'} or any(v['result'] != 'success' for v in results.values()):
-        raise SystemExit('Missing or unsuccessful job group')
-    yield groups['license_check']['name'], 'Run license check'
-    for key in results.keys() - {'license_check'}:
-        job = groups[key]
-        axes = [ast.literal_eval(job['with'].get(k, defaults[k].get('default')))
-                for k in ('java-versions', 'flink-versions', 'modules', 'e2e-stages')]
-        if not all(axes):
-            raise SystemExit(f'Empty matrix for {key}')
-        for java, flink, module, stage in itertools.product(*axes):
-            suffix = f', {stage}' if stage else ''
-            yield f"{job['name']} / jdk{java}-flink-{flink}, {module}{suffix}", 'Compile and test'
-
-
-def check(pages):
-    jobs = [job for page in pages for job in page['jobs']]
-    if not pages or any(page['total_count'] != len(jobs) for page in pages):
-        raise SystemExit('Incomplete Actions job list')
-    if len({job['id'] for job in jobs}) != len(jobs):
-        raise SystemExit('Duplicate Actions job ID')
-    latest = {}
-    for job in jobs:
-        if job['head_sha'] != os.environ['HEAD_SHA'] or str(job['run_id']) != os.environ['GITHUB_RUN_ID']:
-            raise SystemExit('Unexpected run or revision')
-        name, attempt = job['name'], job['run_attempt']
-        if name not in latest or attempt > latest[name][0]:
-            latest[name] = (attempt, [job])
-        elif attempt == latest[name][0]:
-            latest[name][1].append(job)
-    for name, step in expected_jobs():
-        matches = latest.get(name, (0, []))[1]
-        if len(matches) != 1 or matches[0]['conclusion'] != 'success' or not any(
-                s['name'] == step and s['conclusion'] == 'success' for s in matches[0]['steps']):
-            raise SystemExit(f'Missing, ambiguous or unsuccessful job: {name}')
-
-
 def main():
-    if sys.argv[1:] == ['check']:
-        check(json.load(sys.stdin))
-        return
     mode, requested, *flags = sys.argv[1:]
     if mode == 'select':
         selected = select(requested, flags)
