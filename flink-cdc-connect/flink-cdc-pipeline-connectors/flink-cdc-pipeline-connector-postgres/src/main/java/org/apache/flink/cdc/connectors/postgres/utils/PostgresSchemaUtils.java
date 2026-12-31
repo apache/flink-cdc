@@ -248,9 +248,8 @@ public class PostgresSchemaUtils {
                 newPostgresValueConverterBuilder(dbzConfig).build(typeRegistry);
         List<io.debezium.relational.Column> emittedColumns = new ArrayList<>();
         for (io.debezium.relational.Column column : columns) {
-            if (columnFilter != null
-                    && !columnFilter.matches(
-                            tableId.catalog(), tableId.schema(), tableId.table(), column.name())) {
+            if (!columnFilter.matches(
+                    tableId.catalog(), tableId.schema(), tableId.table(), column.name())) {
                 continue;
             }
             // Same precedence as Debezium's TableSchemaBuilder: a custom converter wins.

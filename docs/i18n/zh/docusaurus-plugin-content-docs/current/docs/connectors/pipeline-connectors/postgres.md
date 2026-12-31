@@ -619,6 +619,8 @@ transform:
 
 注意：如果表中存在无法捕获的列类型（上表未列出的类型，或 `bytea`、`interval` 的数组），读取该表时作业会失败。如需捕获该表的其余列，可以通过 Debezium 配置项 `debezium.column.exclude.list` 排除该列，例如 `debezium.column.exclude.list: public\.products\.embedding`。被 `debezium.column.exclude.list` 或 `debezium.column.include.list` 过滤掉的列不会出现在发送给下游的表结构中。主键列不能被过滤。
 
+注意：配置 `debezium.include.unknown.datatypes: true` 后，上表未列出类型的列会以 `BYTES` 捕获，内容为 PostgreSQL 输出该值的文本形式（当 `debezium.binary.handling.mode` 为 `base64` 或 `hex` 时为 `STRING`；此类类型的数组为 `ARRAY`），而不会导致作业失败。Debezium 无法输出的数组类型（例如 `bytea`、`interval` 的数组）不适用。
+
 ### Temporal types Mapping
 除了包含时区信息的 PostgreSQL 的 TIMESTAMPTZ 数据类型之外，其他时间类型如何映射取决于连接器配置属性 <code>debezium.time.precision.mode</code> 的值。以下各节将描述这些映射关系：
 - debezium.time.precision.mode=adaptive
