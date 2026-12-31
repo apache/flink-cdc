@@ -36,7 +36,11 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidConfigException;
+import org.apache.fluss.exception.InvalidServerTypeException;
+import org.apache.fluss.exception.NetworkException;
+import org.apache.fluss.exception.NotCoordinatorLeaderException;
 import org.apache.fluss.exception.TableNotExistException;
+import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.UnknownServerException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.TableChange;
@@ -52,10 +56,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -65,7 +71,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -955,6 +964,126 @@ class FlussMetadataApplierTest {
                 Thread.interrupted();
             }
         }
+    }
+
+    @Test
+    void testRetryOnlyFailingMetadataRequest() throws Exception {
+        TablePath path = new TablePath(DATABASE_NAME, "retry");
+        AtomicInteger reads = new AtomicInteger();
+        AtomicInteger writes = new AtomicInteger();
+        Admin recovering =
+                interceptAdmin(
+                        (proxy, method, args) -> {
+                            if (method.getName().equals("getTableInfo")
+                                    && reads.incrementAndGet() == 1) {
+                                return CompletableFuture.failedFuture(
+                                        new NetworkException("disconnected"));
+                            }
+                            if (method.getName().equals("alterTable")) {
+                                int attempt = writes.incrementAndGet();
+                                if (attempt == 1) {
+                                    return CompletableFuture.failedFuture(
+                                            new NotCoordinatorLeaderException("standby"));
+                                }
+                                if (attempt == 2) {
+                                    return CompletableFuture.failedFuture(
+                                            new InvalidServerTypeException("stale endpoint"));
+                                }
+                            }
+                            return method.invoke(admin, args);
+                        });
+        try (FlussMetaDataApplier applier = newApplier()) {
+            applier.applySchemaChange(createTableEvent(path));
+            applier.applyAddColumnChanges(recovering, path, addIntColumns("extra"));
+            assertThat(reads.get()).isEqualTo(2);
+            assertThat(writes.get()).isEqualTo(3);
+            assertThat(admin.getTableInfo(path).get().getRowType().getFieldNames())
+                    .containsExactly("id", "extra");
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("writeFailures")
+    void testRetryLimitsForWrites(Exception failure, int attempts) throws Exception {
+        TablePath path = new TablePath(DATABASE_NAME, "retry_limit");
+        AtomicInteger writes = new AtomicInteger();
+        Admin failing =
+                interceptAdmin(
+                        (proxy, method, args) -> {
+                            if (method.getName().equals("alterTable")) {
+                                writes.incrementAndGet();
+                                return CompletableFuture.failedFuture(failure);
+                            }
+                            return method.invoke(admin, args);
+                        });
+        try (FlussMetaDataApplier applier = newApplier()) {
+            applier.applySchemaChange(createTableEvent(path));
+            assertThatThrownBy(
+                            () ->
+                                    applier.applyAddColumnChanges(
+                                            failing, path, addIntColumns("extra")))
+                    .hasCause(failure);
+            assertThat(writes.get()).isEqualTo(attempts);
+        }
+    }
+
+    private static Stream<Arguments> writeFailures() {
+        return Stream.of(
+                Arguments.of(new NotCoordinatorLeaderException("standby"), 3),
+                Arguments.of(new NetworkException("disconnected"), 1),
+                Arguments.of(new TimeoutException("outcome unknown"), 1),
+                Arguments.of(new InvalidConfigException("invalid option"), 1));
+    }
+
+    @Test
+    @Timeout(15)
+    void testCloseDuringMetadataRetry() throws Exception {
+        CountDownLatch firstRead = new CountDownLatch(1);
+        AtomicInteger reads = new AtomicInteger();
+        Admin failing =
+                interceptAdmin(
+                        (proxy, method, args) -> {
+                            reads.incrementAndGet();
+                            firstRead.countDown();
+                            return CompletableFuture.failedFuture(
+                                    new NetworkException("disconnected"));
+                        });
+        TablePath path = new TablePath(DATABASE_NAME, "retry_close");
+        try (FlussMetaDataApplier applier = newApplier()) {
+            FutureTask<Void> operation =
+                    new FutureTask<>(
+                            () -> {
+                                applier.applyAddColumnChanges(
+                                        failing, path, addIntColumns("extra"));
+                                return null;
+                            });
+            new Thread(operation).start();
+            assertThat(firstRead.await(5, TimeUnit.SECONDS)).isTrue();
+            applier.close();
+            assertThatThrownBy(() -> operation.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(IllegalStateException.class);
+            assertThat(reads.get()).isOne();
+        }
+    }
+
+    private static Admin interceptAdmin(InvocationHandler handler) {
+        return (Admin)
+                Proxy.newProxyInstance(
+                        Admin.class.getClassLoader(), new Class<?>[] {Admin.class}, handler);
+    }
+
+    private static FlussMetaDataApplier newApplier() {
+        return new FlussMetaDataApplier(
+                FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                Collections.emptyMap(),
+                Collections.emptyMap(),
+                Collections.emptyMap());
+    }
+
+    private static CreateTableEvent createTableEvent(TablePath path) {
+        return new CreateTableEvent(
+                TableId.tableId(path.getDatabaseName(), path.getTableName()),
+                Schema.newBuilder().physicalColumn("id", DataTypes.INT()).build());
     }
 
     private static List<TableChange> addIntColumns(String... names) {
