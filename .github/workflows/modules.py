@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 
+import ast
+import itertools
 import json
 import os
 import re
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
-from collections import defaultdict
 from pathlib import Path
 
 MODULES_CORE = [
@@ -178,224 +178,132 @@ def modules(alias):
     return globals()['MODULES_' + alias.upper().replace('-', '_').replace('.', '_')]
 
 
-# Only connectors with equivalent unit-test coverage on both Flink lines.
-SOURCES = ("mysql-source", "mongodb", "postgres-source", "oracle", "db2")
-PIPELINES = ("mysql-pipeline", "postgres-pipeline", "oracle-pipeline", "oceanbase-pipeline",
-             "starrocks", "kafka", "paimon", "iceberg", "doris", "elasticsearch", "fluss", "maxcompute")
-CONNECTORS = {modules(alias)[0]: alias for alias in SOURCES + PIPELINES}
-
-
 def git(*args):
-    return subprocess.check_output(["git", *args]).decode()
+    return subprocess.check_output(['git', *args]).decode()
 
 
-def classify(diff):
-    # --no-renames represents a rename as delete/add. Only regular-file
-    # modifications to existing files in one connector are eligible.
-    parts = diff.split("\0")
-    if parts.pop() or not parts or len(parts) % 2:
-        return "", "Empty or incomplete diff"
-    connector = ""
-    production = False
-    for meta, path in zip(parts[::2], parts[1::2]):
-        if not re.fullmatch(r":100644 100644 [a-f0-9]+ [a-f0-9]+ M", meta):
-            return "", "Unsupported change type or file mode"
-        match = re.fullmatch(r"(.+)/src/(main|test)/java/org/apache/flink/cdc/connectors/"
-                             r"(\w+)/(?:\w+/)*(\w+)\.java", path)
-        if not match:
-            return "", "Outside supported connector Java files"
-        module, scope, name, cls = match.groups()
-        if scope == "test" and not cls.endswith(("Test", "ITCase", "TestBase")):
-            return "", "Unreviewed test helper"
-        production |= scope == "main"
-        if module not in CONNECTORS or CONNECTORS[module].split("-")[0] != name:
-            return "", "Unsupported module"
-        if connector and connector != module:
-            return "", "Multiple modules"
-        connector = module
-    return connector, "main" if production else "test"
+def changed_connectors():
+    event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+    pr = event['pull_request']
+    if any(label['name'] == 'ci:full' for label in pr['labels']):
+        raise ValueError('ci:full requested')
+    base, head = pr['base']['sha'], pr['head']['sha']
+    if git('rev-parse', '--is-shallow-repository').strip() != 'false':
+        raise ValueError('shallow checkout')
+    ancestor, = git('merge-base', '--all', base, head).splitlines()
+    diff = git('diff', '--raw', '-z', '--no-renames', ancestor, head).split('\0')
+    if diff.pop() or not diff or len(diff) % 2:
+        raise ValueError('empty or incomplete diff')
+    changed = set()
+    for meta, path in zip(diff[::2], diff[1::2]):
+        module, _, source = path.partition('/src/')
+        if (not re.fullmatch(r':100644 100644 \w+ \w+ M', meta)
+                or not re.fullmatch(r'(main|test)/java/[\w/]+\.java', source)
+                or module not in ALL_MODULES or module in MODULES_CORE
+                or not module.startswith('flink-cdc-connect/')):
+            raise ValueError('shared or unsupported changes')
+        changed.add(module)
+    return changed
 
 
-def reverse_dependencies():
-    # Include profiles and dependency-plugin copies, which are not present in
-    # dependency:tree.
-    graph = defaultdict(set)
-    for path in git("ls-files", "-z", "*pom.xml").split("\0"):
-        if not path:
-            continue
-        for element in ET.parse(path).iter():
-            if element.tag.split("}")[-1] not in ("dependency", "artifactItem"):
-                continue
-            artifact = element.findtext("{*}artifactId")
-            test = (element.findtext("{*}type") == "test-jar" or
-                    element.findtext("{*}classifier") == "tests")
-            graph[artifact].add((os.path.dirname(path), test))
-    return graph
+def downstream(changed, flags):
+    # A standalone reporting goal obtains the selected reactor without running
+    # the validate lifecycle (including Spotless and Checkstyle).
+    # Include a leaf E2E module so even a standalone connector must produce a
+    # numbered build order. Never infer a single project from missing output.
+    projects = changed.union(MODULES_SOURCE_E2E)
+    log = subprocess.check_output([
+        'mvn', '-B', '--no-snapshot-updates', *flags, '-pl', ','.join(sorted(projects)), '-amd',
+        'org.apache.maven.plugins:maven-help-plugin:3.1.0:evaluate', '-Dexpression=project.artifactId'
+    ], timeout=120, text=True)
+    names = re.findall(r'^\[INFO\] (\S+) +\[(?:jar|pom)\]$', log, re.M)
+    count = re.search(r'^\[INFO\] Building .* \[1/(\d+)\]$', log, re.M)
+    affected = {m for m in ALL_MODULES if Path(m).name in names}
+    if (not count or len(affected) != int(count[1]) or len(names) != len(affected)
+            or not projects <= affected or '[INFO] BUILD SUCCESS' not in log.splitlines()):
+        raise ValueError('unrecognized Maven reactor')
+    return affected.difference(MODULES_SOURCE_E2E)
 
 
-def affected_modules(module, production, graph):
-    """Follow all reverse edges for production, only test JAR edges for tests."""
-    pending = [module]
-    seen = set()
-    while pending:
-        current = pending.pop()
-        if current in seen:
-            continue
-        seen.add(current)
-        for consumer, test in graph.get(os.path.basename(current), ()):
-            if production or test:
-                pending.append(consumer)
-    return seen
-
-
-def pipeline_stages(name, stages):
-    # Shared fixtures and connectors without an isolated suite need every stage.
-    if name in ("mysql", "starrocks"):
-        return stages
-    paths = git("grep", "-Fil", name, "--", MODULES_PIPELINE_E2E[0] + "/src/test/java")
-    selected = set()
-    for path in paths.splitlines():
-        if name == "oracle" and "/utils/" in path:
-            if name not in Path(path).read_text().lower().replace("-doracle.jdbc", ""):
-                continue
-        matches = set(Path(path).parts) & set(stages)
-        if not matches:
-            return stages
-        selected.update(matches)
-    return sorted(selected) or stages
-
-
-GROUPS = {
-    "common": ["common", "common_2_x"],
-    "source": ["source-ut", "source-ut-2-x"],
-    "pipeline": ["pipeline-ut", "pipeline-connectors-ut-2-x"],
-    "stages": ["pipeline_e2e", "pipeline_e2e_2_x"],
-    "source_e2e": ["source_e2e"],
-}
-
-
-def plan(module, scope, graph, stages):
-    affected = affected_modules(module, scope == "main", graph)
-    alias = CONNECTORS[module]
-    source = [alias] if alias in SOURCES else []
-    pipeline = [alias] if alias in PIPELINES else []
-    name = alias.split("-")[0]
-    if source and name + "-pipeline" in PIPELINES:
-        pipeline.append(name + "-pipeline")
-    if alias == "mysql-source" and scope == "main":
-        source.append("oceanbase-source")
-        pipeline.append("oceanbase-pipeline")
-
-    # Require the reviewed closure, including SQL packaging and test JARs.
-    expected = {modules(a)[0] for a in source + pipeline}
-    if scope == "main":
-        expected.update(modules(a)[1] for a in source)
-    elif alias == "oracle":
-        # Also run Oracle pipeline tests even though they use the main JAR only.
-        expected.remove(MODULES_ORACLE_PIPELINE[0])
-    if source and (scope == "main" or alias != "postgres-source"):
-        expected.update(MODULES_SOURCE_E2E)
-    if pipeline and (scope == "main" or alias not in
-                     ("elasticsearch", "fluss", "maxcompute", "oceanbase-pipeline")):
-        expected.update(MODULES_PIPELINE_E2E)
-    if affected != expected:
-        raise ValueError("Unrecognized downstream dependencies")
-    selected = []
-    if MODULES_PIPELINE_E2E[0] in affected:
-        selected = pipeline_stages(name, stages)
-    required = dict(source=source, pipeline=pipeline, stages=selected,
-                    source_e2e=MODULES_SOURCE_E2E[0] in affected)
-    skip = [job for group, jobs in GROUPS.items() if not required.get(group) for job in jobs]
-    return dict(source=source, pipeline=pipeline, stages=selected, skip=skip)
-
-
-def select(env):
-    if env.get("GITHUB_EVENT_NAME") != "pull_request" or env.get("FULL") == "true":
-        return {}, "Non-PR or full run requested"
-    base, head = env.get("BASE", ""), env.get("HEAD_SHA", "")
+def select(requested, flags):
+    if os.getenv('GITHUB_EVENT_NAME') != 'pull_request' or requested in ('core', 'pipeline_e2e', 'source_e2e'):
+        return requested
     try:
-        if not all(re.fullmatch("[a-f0-9]{40}", ref) for ref in (base, head)):
-            return {}, "Missing PR revisions"
-        if git("rev-parse", "--is-shallow-repository").strip() != "false":
-            return {}, "Shallow checkout"
-        bases = git("merge-base", "--all", base, head).splitlines()
-        if len(bases) != 1:
-            return {}, "Ambiguous merge base"
-        module, scope = classify(git("diff", "--no-renames", "--raw", "-z", bases[0], head))
-        if not module:
-            return {}, scope
-        return plan(module, scope, reverse_dependencies(), json.loads(env["STAGES"])), f"{module} ({scope})"
-    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, ET.ParseError):
-        return {}, "Cannot verify diff or dependencies"
+        changed = changed_connectors()
+        affected = downstream(changed, flags)
+        print(f'Changed: {sorted(changed)}. Reactor excluding Source E2E: {sorted(affected)}', file=sys.stderr)
+        return ', '.join(a for a in requested.split(', ') if affected.intersection(modules(a))) or 'SKIP'
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        print(f'Keeping the full group: {error}', file=sys.stderr)
+        return requested
 
 
-def check(needs, jobs, env):
-    groups = {job for jobs in GROUPS.values() for job in jobs}
-    if needs.keys() != groups | {"selection", "license_check"}:
-        raise SystemExit("Unexpected job groups")
-    outputs = needs["selection"]["outputs"]
-    skip = json.loads(outputs.get("skip") or "[]")
-    for job, data in needs.items():
-        if data["result"] != ("skipped" if job in skip else "success"):
-            raise SystemExit(f"Unexpected result for {job}: {data['result']}")
-    # Verify reduced plans independently of the skip list used by job conditions.
-    if not skip and (outputs.get("source") or outputs.get("pipeline") or
-                     outputs.get("stages", env["STAGES"]) != env["STAGES"]):
-        raise SystemExit("Incomplete full matrix")
-    if skip:
-        plan_outputs, _ = select(env)
-        if not plan_outputs or plan_outputs != {k: json.loads(outputs[k]) for k in plan_outputs}:
-            raise SystemExit("Selection does not match the PR diff")
+def expected_jobs():
+    # Read both the caller's actual axes and the reusable workflow defaults.
+    workflows = subprocess.check_output([
+        'ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(ARGV.map { |p| YAML.load_file(p) })',
+        '.github/workflows/flink_cdc_ci.yml', '.github/workflows/flink_cdc_base.yml'
+    ])
+    caller, base = json.loads(workflows)
+    defaults = (base.get('on') or base['true'])['workflow_call']['inputs']
+    groups = caller['jobs']
+    results = json.loads(os.environ['NEEDS'])
+    if set(results) != groups.keys() - {'ci-result'} or any(v['result'] != 'success' for v in results.values()):
+        raise SystemExit('Missing or unsuccessful job group')
+    yield groups['license_check']['name'], 'Run license check'
+    for key in results.keys() - {'license_check'}:
+        job = groups[key]
+        axes = [ast.literal_eval(job['with'].get(k, defaults[k].get('default')))
+                for k in ('java-versions', 'flink-versions', 'modules', 'e2e-stages')]
+        if not all(axes):
+            raise SystemExit(f'Empty matrix for {key}')
+        for java, flink, module, stage in itertools.product(*axes):
+            suffix = f', {stage}' if stage else ''
+            yield f"{job['name']} / jdk{java}-flink-{flink}, {module}{suffix}", 'Compile and test'
 
-    flink = json.loads(env["FLINK_1"])
-    flink2 = json.loads(env["FLINK_2"])
-    expected = {"selection", "License Check"}
-    for versions, axis in [(flink, "PIPELINE"), (json.loads(env["FLINK_2_UT"]), "PIPELINE_2")]:
-        for version in versions:
-            for alias in json.loads(env["SOURCE"]) + json.loads(env[axis]):
-                expected.add(f"{version}, {alias}")
-    if not skip:
-        expected.update(f"{v}, core" for v in flink + flink2)
-    if "source_e2e" not in skip:
-        expected.update(f"{v}, source_e2e" for v in flink)
-    for stage in json.loads(outputs.get("stages") or env["STAGES"]):
-        expected.update(f"{v}, pipeline_e2e, {stage}" for v in flink + flink2)
 
-    # Partial reruns retain successes from jobs that were not rerun.
+def check(pages):
+    jobs = [job for page in pages for job in page['jobs']]
+    if not pages or any(page['total_count'] != len(jobs) for page in pages):
+        raise SystemExit('Incomplete Actions job list')
+    if len({job['id'] for job in jobs}) != len(jobs):
+        raise SystemExit('Duplicate Actions job ID')
     latest = {}
-    for job in sorted(jobs, key=lambda j: (j["run_attempt"], j["id"])):
-        coordinate = job["name"].split("-flink-", 1)[-1]
-        latest[coordinate] = job["conclusion"]
-    missing = sorted(key for key in expected if latest.get(key) != "success")
-    if missing:
-        raise SystemExit(f"Missing successful jobs: {missing}")
+    for job in jobs:
+        if job['head_sha'] != os.environ['HEAD_SHA'] or str(job['run_id']) != os.environ['GITHUB_RUN_ID']:
+            raise SystemExit('Unexpected run or revision')
+        name, attempt = job['name'], job['run_attempt']
+        if name not in latest or attempt > latest[name][0]:
+            latest[name] = (attempt, [job])
+        elif attempt == latest[name][0]:
+            latest[name][1].append(job)
+    for name, step in expected_jobs():
+        matches = latest.get(name, (0, []))[1]
+        if len(matches) != 1 or matches[0]['conclusion'] != 'success' or not any(
+                s['name'] == step and s['conclusion'] == 'success' for s in matches[0]['steps']):
+            raise SystemExit(f'Missing, ambiguous or unsuccessful job: {name}')
 
 
 def main():
-    mode = sys.argv[1]
-    if mode == "select":
-        outputs, reason = select(os.environ)
-        report = f"### CI selection: {reason}\n\n{json.dumps(outputs) if outputs else 'Full matrix'}"
-        print(report)
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-            print(report, file=summary)
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            for key, value in outputs.items():
-                print(f"{key}={json.dumps(value)}", file=out)
-    elif mode == "check":
-        jobs = [job for page in json.load(sys.stdin) for job in page["jobs"]]
-        check(json.loads(os.environ["NEEDS"]), jobs, os.environ)
-    elif mode in ("compile", "test"):
-        selected = set()
-        for alias in sys.argv[2].split(", "):
-            if mode == "compile" and alias in ("source_e2e", "pipeline_e2e"):
-                selected.update(ALL_MODULES)
+    if sys.argv[1:] == ['check']:
+        check(json.load(sys.stdin))
+        return
+    mode, requested, *flags = sys.argv[1:]
+    if mode == 'select':
+        selected = select(requested, flags)
+        print(f'Requested: {requested}. Maven flags: {flags}. Selected: {selected}', file=sys.stderr)
+        print(selected)
+    elif mode in ('compile', 'test'):
+        paths = set()
+        for alias in requested.split(', '):
+            if mode == 'compile' and alias in ('source_e2e', 'pipeline_e2e'):
+                paths.update(ALL_MODULES)
             else:
-                selected.update(modules(alias))
-        print(",".join(selected))
+                paths.update(modules(alias))
+        print(','.join(sorted(paths)))
     else:
-        raise RuntimeError(f"Unexpected mode: {mode}")
+        raise ValueError(mode)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

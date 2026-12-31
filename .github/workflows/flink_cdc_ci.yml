@@ -35,31 +35,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.number || github.run_id }}
   cancel-in-progress: true
 
-env:
-  FLINK_1: &flink1 '["1.20.6"]'
-  FLINK_2: &flink2 '["2.2.2", "2.3.1", "2.4.0"]'
-  FLINK_2_UT: &flink2_ut '["2.4.0"]'
-  BASE: ${{ github.event.pull_request.base.sha }}
-  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-  # Apply ci:full before the next PR event to request full coverage.
-  FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
-  STAGES: '["stage1", "stage2", "stage3"]'
-
 jobs:
-  selection:
-    runs-on: ubuntu-24.04
-    outputs:
-      source: ${{ steps.plan.outputs.source }}
-      pipeline: ${{ steps.plan.outputs.pipeline }}
-      stages: ${{ steps.plan.outputs.stages || env.STAGES }}
-      skip: ${{ steps.plan.outputs.skip }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: plan
-        run: python3 .github/workflows/modules.py select
   license_check:
     name: License Check
     runs-on: ubuntu-24.04
@@ -84,107 +60,83 @@ jobs:
         run: gem install rubyzip -v 2.3.0 && ./tools/ci/license_check.rb
   common:
     name: Common Unit Tests
-    needs: selection
-    if: always() && !cancelled() && !contains(fromJSON(needs.selection.outputs.skip || '[]'), 'common')
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: *flink1
       modules: "['core']"
   common_2_x:
     name: Common Unit Tests 2.x
-    needs: selection
-    if: always() && !cancelled() && !contains(fromJSON(needs.selection.outputs.skip || '[]'), 'common_2_x')
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: *flink2
+      flink-versions: "['2.2.2', '2.3.1', '2.4.0']"
       custom-maven-parameter: "-Pflink2"
       modules: "['core']"
   pipeline-ut:
     name: Pipeline Unit Tests
-    needs: selection
-    if: always() && !cancelled() && !contains(fromJSON(needs.selection.outputs.skip || '[]'), 'pipeline-ut')
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: *flink1
-      modules: &pipeline_modules ${{ needs.selection.outputs.pipeline || '["doris, elasticsearch, fluss, hudi, iceberg, kafka, maxcompute, mysql-pipeline, oceanbase-pipeline, paimon, postgres-pipeline, starrocks, oracle-pipeline"]' }}
+      modules: "['doris, elasticsearch, fluss, hudi, iceberg, kafka, maxcompute, mysql-pipeline, oceanbase-pipeline, paimon, postgres-pipeline, starrocks, oracle-pipeline']"
   pipeline-connectors-ut-2-x:
     name: Pipeline Connectors Unit Tests 2.x
-    needs: selection
-    if: always() && !cancelled() && !contains(fromJSON(needs.selection.outputs.skip || '[]'), 'pipeline-connectors-ut-2-x')
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: *flink2_ut
+      flink-versions: "['2.4.0']"
       custom-maven-parameter: "-Pflink2"
-      modules: &pipeline_modules_2 ${{ needs.selection.outputs.pipeline || '["doris, elasticsearch, fluss, iceberg, kafka, maxcompute, mysql-pipeline, oceanbase-pipeline, paimon, postgres-pipeline, starrocks, oracle-pipeline"]' }}
+      modules: "['doris, elasticsearch, fluss, iceberg, kafka, maxcompute, mysql-pipeline, oceanbase-pipeline, paimon, postgres-pipeline, starrocks, oracle-pipeline']"
   source-ut:
     name: Source Unit Tests
-    needs: selection
-    if: always() && !cancelled() && !contains(fromJSON(needs.selection.outputs.skip || '[]'), 'source-ut')
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: *flink1
-      modules: &source_modules ${{ needs.selection.outputs.source || '["mysql-source", "postgres-source, oceanbase-source, tidb, vitess", "oracle, sqlserver", "db2, mongodb"]' }}
+      modules: "['mysql-source', 'postgres-source, oceanbase-source, tidb, vitess', 'oracle, sqlserver', 'db2, mongodb']"
   source-ut-2-x:
     name: Source Unit Tests 2.x
-    needs: selection
-    if: always() && !cancelled() && !contains(fromJSON(needs.selection.outputs.skip || '[]'), 'source-ut-2-x')
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: *flink2_ut
+      flink-versions: "['2.4.0']"
       custom-maven-parameter: "-Pflink2"
-      modules: *source_modules
+      modules: "['mysql-source', 'postgres-source, oceanbase-source, tidb, vitess', 'oracle, sqlserver', 'db2, mongodb']"
   pipeline_e2e:
     name: Pipeline E2E Tests
-    needs: selection
-    if: always() && !cancelled() && !contains(fromJSON(needs.selection.outputs.skip || '[]'), 'pipeline_e2e')
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: *flink1
+      flink-versions: "['1.20.6']"
       modules: "['pipeline_e2e']"
-      e2e-stages: ${{ needs.selection.outputs.stages || '[""]' }}
+      e2e-stages: "['stage1', 'stage2', 'stage3']"
   pipeline_e2e_2_x:
     name: Pipeline E2E Tests 2.x
-    needs: selection
-    if: always() && !cancelled() && !contains(fromJSON(needs.selection.outputs.skip || '[]'), 'pipeline_e2e_2_x')
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: *flink2
+      flink-versions: "['2.2.2', '2.3.1', '2.4.0']"
       custom-maven-parameter: "-Pflink2"
       modules: "['pipeline_e2e']"
-      e2e-stages: ${{ needs.selection.outputs.stages || '[""]' }}
+      e2e-stages: "['stage1', 'stage2', 'stage3']"
   source_e2e:
     name: Source E2E Tests
-    needs: selection
-    if: always() && !cancelled() && !contains(fromJSON(needs.selection.outputs.skip || '[]'), 'source_e2e')
     uses: ./.github/workflows/flink_cdc_base.yml
     with:
       java-versions: "[11]"
-      flink-versions: *flink1
+      flink-versions: "['1.20.6']"
       modules: "['source_e2e']"
   ci-result:
     if: always()
-    needs: [selection, license_check, common, common_2_x, pipeline-ut, pipeline-connectors-ut-2-x,
+    needs: [license_check, common, common_2_x, pipeline-ut, pipeline-connectors-ut-2-x,
             source-ut, source-ut-2-x, pipeline_e2e, pipeline_e2e_2_x, source_e2e]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Require the planned jobs
+      - name: Require every matrix cell to succeed
         env:
           NEEDS: ${{ toJSON(needs) }}
-          SOURCE: *source_modules
-          PIPELINE: *pipeline_modules
-          PIPELINE_2: *pipeline_modules_2
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail

@@ -97,6 +97,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           submodules: true
+          fetch-depth: 0
 
       - name: Set JDK
         uses: actions/setup-java@v5
@@ -127,13 +128,19 @@ jobs:
           echo "JVM timezone is set to $jvm_timezone"
           set -o pipefail
 
-          modules=$(./.github/workflows/modules.py test "${{ matrix.module }}")
-          compile_modules=$(./.github/workflows/modules.py compile "${{ matrix.module }}")
-
           # Use the same Flink line for the reactor build and the test runtime.
           flink_version="${{ matrix.flink-version }}"
           flink_line="${flink_version%.*}"
           flink_parameters="-Dflink.major.version=$flink_line -Dflink.$flink_line.version=$flink_version ${{ inputs.custom-maven-parameter }}"
+          selected=$(./.github/workflows/modules.py select "${{ matrix.module }}" $flink_parameters)
+          if [ "$selected" = SKIP ]; then
+            echo "No affected modules in ${{ matrix.module }}. Skipping compile and test." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          modules=$(./.github/workflows/modules.py test "$selected")
+          compile_modules=$(./.github/workflows/modules.py compile "$selected")
+          test -n "$modules" && test -n "$compile_modules" || exit 1
+
           build_maven_parameter="$flink_parameters -DspecifiedFlinkVersion=$flink_version -DspecifiedMongoVersion=8.0.14"
 
           # Pipeline E2E stage filter: when matrix.stage is set, restrict surefire to the
@@ -147,8 +154,8 @@ jobs:
             fi
           fi
 
-          mvn --no-snapshot-updates -B -DskipTests $flink_parameters -pl $compile_modules -am install
-          mvn --no-snapshot-updates -B $build_maven_parameter -pl $modules -Duser.timezone=$jvm_timezone verify
+          mvn --no-snapshot-updates -B -DskipTests $flink_parameters -pl "$compile_modules" -am install
+          mvn --no-snapshot-updates -B $build_maven_parameter -pl "$modules" -Duser.timezone=$jvm_timezone verify
 
       - name: Print JVM thread dumps when cancelled
         if: ${{ failure() }}
