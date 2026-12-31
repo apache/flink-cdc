@@ -25,6 +25,8 @@ import org.apache.flink.cdc.common.types.DataTypes;
 import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConfig;
 import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConfigFactory;
 
+import io.debezium.connector.postgresql.PostgresType;
+import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.relational.Column;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
@@ -34,6 +36,9 @@ import org.postgresql.core.Oid;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /** Tests for upsert schema evolution. */
 class PostgresChangelogSchemaTest {
@@ -89,7 +94,10 @@ class PostgresChangelogSchemaTest {
     }
 
     private static List<SchemaChangeEvent> infer(Table before, Table after) {
-        return SchemaChangeUtil.inferSchemaChangeEvent(TABLE_ID, before, after, config(), null);
+        TypeRegistry typeRegistry = mock(TypeRegistry.class);
+        when(typeRegistry.get(anyInt())).thenReturn(PostgresType.UNKNOWN);
+        return SchemaChangeUtil.inferSchemaChangeEvent(
+                TABLE_ID, before, after, config(), typeRegistry);
     }
 
     private static Table table() {

@@ -19,6 +19,7 @@ package org.apache.flink.cdc.connectors.postgres.utils;
 
 import org.apache.flink.cdc.common.types.DataType;
 import org.apache.flink.cdc.common.types.DataTypes;
+import org.apache.flink.cdc.connectors.postgres.source.PostgresSchemaDataTypeInference;
 import org.apache.flink.table.types.logical.DecimalType;
 
 import io.debezium.config.CommonConnectorConfig;
@@ -29,8 +30,10 @@ import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.jdbc.JdbcValueConverters;
 import io.debezium.jdbc.TemporalPrecisionMode;
 import io.debezium.relational.Column;
+import org.apache.kafka.connect.data.SchemaBuilder;
 
 import static io.debezium.connector.postgresql.PostgresConnectorConfig.MONEY_FRACTION_DIGITS;
+import static io.debezium.connector.postgresql.PostgresObjectUtils.newPostgresValueConverterBuilder;
 
 /** A utility class for converting Postgres types to Flink types. */
 public class PostgresTypeUtils {
@@ -197,11 +200,52 @@ public class PostgresTypeUtils {
                 if (resolvedType.isEnumType()) {
                     return DataTypes.STRING();
                 }
+                DataType unknownDataType = unknownDataType(column, dbzConfig, typeRegistry);
+                if (unknownDataType != null) {
+                    return unknownDataType;
+                }
                 throw new UnsupportedOperationException(
                         String.format(
-                                "Doesn't support Postgres type '%s', Postgres oid '%d' yet",
-                                column.typeName(), column.nativeType()));
+                                "Doesn't support Postgres type '%s', Postgres oid '%d' yet (column '%s'). To capture the other columns of the table, exclude this column with 'debezium.column.exclude.list'.",
+                                column.typeName(), column.nativeType(), column.name()));
         }
+    }
+
+    /**
+     * Returns the type of a column that Debezium only emits because {@code
+     * include.unknown.datatypes} is enabled, or null if this is not such a column.
+     *
+     * <p>Debezium emits these columns as binary (or as an array of binary), following {@code
+     * binary.handling.mode}. The type is derived from the schema Debezium builds for the column,
+     * the same way the rows are deserialized, so that schema and rows agree. Types Debezium knows
+     * but this connector does not map stay unsupported.
+     */
+    private static DataType unknownDataType(
+            Column column, PostgresConnectorConfig dbzConfig, TypeRegistry typeRegistry) {
+        if (!dbzConfig.getConfig().getBoolean(PostgresConnectorConfig.INCLUDE_UNKNOWN_DATATYPES)) {
+            return null;
+        }
+        PostgresConnectorConfig withoutUnknownDatatypes =
+                new PostgresConnectorConfig(
+                        dbzConfig
+                                .getConfig()
+                                .edit()
+                                .with(PostgresConnectorConfig.INCLUDE_UNKNOWN_DATATYPES, false)
+                                .build());
+        if (newPostgresValueConverterBuilder(withoutUnknownDatatypes)
+                        .build(typeRegistry)
+                        .schemaBuilder(column)
+                != null) {
+            return null;
+        }
+        SchemaBuilder schemaBuilder =
+                newPostgresValueConverterBuilder(dbzConfig)
+                        .build(typeRegistry)
+                        .schemaBuilder(column);
+        if (schemaBuilder == null) {
+            return null;
+        }
+        return new PostgresSchemaDataTypeInference().infer(null, schemaBuilder.optional().build());
     }
 
     public static DataType handleNumericWithDecimalMode(

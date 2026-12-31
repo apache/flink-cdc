@@ -624,6 +624,10 @@ transform:
 
 Note: Since the Debezium version does not support multidimensional arrays, only PostgreSQL single-dimensional arrays are currently supported, such as :'ARRAY[1,2,3]', 'int[]'.
 
+Note: A column whose type cannot be captured (a type that is not listed above, or an array of `bytea` or `interval`) makes the job fail when the table is read. To capture the remaining columns of such a table, exclude the column with the Debezium option `debezium.column.exclude.list`, for example `debezium.column.exclude.list: public\.products\.embedding`. Columns filtered out by `debezium.column.exclude.list` or `debezium.column.include.list` are not part of the table schema sent downstream. Primary key columns cannot be filtered out.
+
+Note: With `debezium.include.unknown.datatypes: true`, a column of a type that is not listed above is captured as `BYTES` holding the value as PostgreSQL prints it (or as `STRING` when `debezium.binary.handling.mode` is `base64` or `hex`; arrays of such types become `ARRAY`), instead of failing the job. This does not apply to the array types Debezium cannot emit (for example arrays of `bytea` or `interval`).
+
 ### Temporal types Mapping
 Other than PostgreSQL’s TIMESTAMPTZ data types, which contain time zone information, how temporal types are mapped depends on the value of <code>debezium.time.precision.mode</code> connector configuration property. The following sections describe these mappings:
 - debezium.time.precision.mode=adaptive
