@@ -38,6 +38,7 @@ import org.apache.flink.cdc.composer.flink.FlinkPipelineComposer;
 import org.apache.flink.cdc.connectors.values.factory.ValuesDataFactory;
 import org.apache.flink.cdc.connectors.values.source.ValuesDataSourceHelper;
 import org.apache.flink.cdc.connectors.values.source.ValuesDataSourceOptions;
+import org.apache.flink.cdc.runtime.operators.transform.SchemaMetadataTransform;
 import org.apache.flink.cdc.runtime.typeutils.BinaryRecordDataGenerator;
 import org.apache.flink.runtime.testutils.MiniClusterResourceConfiguration;
 import org.apache.flink.table.api.EnvironmentSettings;
@@ -47,9 +48,13 @@ import org.apache.flink.test.junit5.MiniClusterExtension;
 import org.apache.flink.types.Row;
 import org.apache.flink.util.CloseableIterator;
 
+import org.apache.fluss.client.Connection;
+import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.MemorySize;
-import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -57,6 +62,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -152,8 +158,9 @@ public class FlussSinkPipelineITCase {
         tBatchEnv.executeSql(String.format("drop database %s cascade", DEFAULT_DB));
     }
 
-    @Test
-    void testSinglePrimaryTable() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSinglePrimaryTable(boolean indexed) throws Exception {
         List<List<Event>> eventOfSplits = new ArrayList<>();
         List<Event> split1 = new ArrayList<>();
         Schema schema =
@@ -161,6 +168,10 @@ public class FlussSinkPipelineITCase {
                         .physicalColumn("col1", DataTypes.STRING())
                         .physicalColumn("col2", DataTypes.STRING())
                         .primaryKey("col1")
+                        .options(
+                                indexed
+                                        ? Map.of("secondary-index.by_col2.columns", "col2")
+                                        : Map.of())
                         .build();
         CreateTableEvent createTableEvent = new CreateTableEvent(TABLE_1, schema);
         split1.add(createTableEvent);
@@ -390,13 +401,7 @@ public class FlussSinkPipelineITCase {
 
     @Test
     void testWrongTableOptions() {
-        Map<String, String> sinkOption = new HashMap<>();
-        sinkOption.put(BOOTSTRAP_SERVERS.key(), getBootstrapServers());
-        sinkOption.put(BOOTSTRAP_SERVERS.key(), getBootstrapServers());
-        sinkOption.put("properties.client.security.protocol", "sasl");
-        sinkOption.put("properties.client.security.sasl.mechanism", "PLAIN");
-        sinkOption.put("properties.client.security.sasl.username", "guest");
-        sinkOption.put("properties.client.security.sasl.password", "password2");
+        Map<String, String> sinkOption = sinkOptions();
         sinkOption.put("properties.table.non-key", "non-key-value");
         assertThatThrownBy(
                         () ->
@@ -406,6 +411,74 @@ public class FlussSinkPipelineITCase {
                                         new Configuration()))
                 .rootCause()
                 .hasMessageContaining("'table.non-key' is not a recognized Fluss table property");
+    }
+
+    @Test
+    void testTransformTableOptionsOverrideSinkOptions() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("tenant", DataTypes.INT().notNull())
+                        .physicalColumn("id", DataTypes.INT().notNull())
+                        .physicalColumn("item", DataTypes.INT().notNull())
+                        .physicalColumn("user_id", DataTypes.BIGINT())
+                        .physicalColumn("amount", DataTypes.INT())
+                        .primaryKey("tenant", "id", "item")
+                        .build();
+        SchemaMetadataTransform transform =
+                new SchemaMetadataTransform(
+                        null,
+                        null,
+                        "secondary-index.by_user.columns=user_id,amount; bucket.num=5;bucket.key=tenant,id",
+                        ";");
+        Schema orderSchema =
+                Schema.newBuilder()
+                        .setColumns(schema.getColumns())
+                        .primaryKey(schema.primaryKeys())
+                        .options(transform.getOptions())
+                        .build();
+        List<Event> events =
+                List.of(
+                        new CreateTableEvent(TableId.tableId(DEFAULT_DB, "orders"), orderSchema),
+                        new CreateTableEvent(TableId.tableId(DEFAULT_DB, "items"), schema),
+                        new CreateTableEvent(TableId.tableId(DEFAULT_DB, "other"), schema));
+        Map<String, String> options = sinkOptions();
+        options.put("default.bucket.num", "2");
+        options.put("bucket.num", DEFAULT_DB + ".orders:3;" + DEFAULT_DB + ".items:4");
+        options.put("bucket.key", DEFAULT_DB + ".orders:tenant;" + DEFAULT_DB + ".items:id");
+        options.put("secondary-index.by_user.columns", "user_id");
+        composeAndExecute(
+                List.of(events),
+                options,
+                new Configuration().set(PIPELINE_SCHEMA_CHANGE_BEHAVIOR, EVOLVE));
+
+        try (Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig());
+                Admin admin = connection.getAdmin()) {
+            TableInfo orders = admin.getTableInfo(TablePath.of(DEFAULT_DB, "orders")).get();
+            assertThat(orders.getNumBuckets()).isEqualTo(5);
+            assertThat(orders.getBucketKeys()).containsExactly("tenant", "id");
+            assertThat(orders.getSchema().getIndexes())
+                    .singleElement()
+                    .satisfies(
+                            index -> {
+                                assertThat(index.getIndexName()).isEqualTo("by_user");
+                                assertThat(index.getColumnNames())
+                                        .containsExactly("user_id", "amount");
+                            });
+
+            TableInfo items = admin.getTableInfo(TablePath.of(DEFAULT_DB, "items")).get();
+            assertThat(items.getNumBuckets()).isEqualTo(4);
+            assertThat(items.getBucketKeys()).containsExactly("id");
+            assertThat(items.getSchema().getIndexes())
+                    .singleElement()
+                    .satisfies(
+                            index -> assertThat(index.getColumnNames()).containsExactly("user_id"));
+
+            TableInfo other = admin.getTableInfo(TablePath.of(DEFAULT_DB, "other")).get();
+            assertThat(other.getNumBuckets()).isEqualTo(2);
+            assertThat(other.getBucketKeys()).containsExactly("tenant", "id", "item");
+        }
     }
 
     @Test
@@ -748,13 +821,17 @@ public class FlussSinkPipelineITCase {
 
     private void composeAndExecute(
             List<List<Event>> customSourceEvents, Configuration pipelineConfig) throws Exception {
+        composeAndExecute(customSourceEvents, sinkOptions(), pipelineConfig);
+    }
+
+    private Map<String, String> sinkOptions() {
         Map<String, String> sinkOption = new HashMap<>();
         sinkOption.put(BOOTSTRAP_SERVERS.key(), getBootstrapServers());
         sinkOption.put("properties.client.security.protocol", "sasl");
         sinkOption.put("properties.client.security.sasl.mechanism", "PLAIN");
         sinkOption.put("properties.client.security.sasl.username", "guest");
         sinkOption.put("properties.client.security.sasl.password", "password2");
-        composeAndExecute(customSourceEvents, sinkOption, pipelineConfig);
+        return sinkOption;
     }
 
     private void composeAndExecute(
@@ -813,8 +890,6 @@ public class FlussSinkPipelineITCase {
         conf.set(ConfigOptions.KV_SNAPSHOT_INTERVAL, Duration.ofSeconds(1));
         // set a shorter max lag time to make tests in FlussFailServerTableITCase faster
         conf.set(ConfigOptions.LOG_REPLICA_MAX_LAG_TIME, Duration.ofSeconds(10));
-        // set default datalake format for the cluster and enable datalake tables
-        conf.set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.PAIMON);
 
         conf.set(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE, MemorySize.parse("1mb"));
         conf.set(ConfigOptions.CLIENT_WRITER_BATCH_SIZE, MemorySize.parse("1kb"));

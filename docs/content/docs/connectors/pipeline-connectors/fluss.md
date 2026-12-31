@@ -143,7 +143,21 @@ Pipeline Connector Options
       <td>optional</td>
       <td style="word-wrap: break-word;">(none)</td>
       <td>String</td>
-      <td>The number of buckets of each Fluss table.Tables are separated by ';'.Format: database1.table1:4;database1.table2:8. </td>
+      <td>Bucket counts by table, for example <code>database1.table1:4;database1.table2:8</code>.</td>
+    </tr>
+    <tr>
+      <td>default.bucket.num</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">(none)</td>
+      <td>Integer</td>
+      <td>Positive bucket count for new tables without an explicit bucket count. If unset, Fluss uses the cluster default.</td>
+    </tr>
+    <tr>
+      <td>secondary-index.&lt;name&gt;.*</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">(none)</td>
+      <td>String</td>
+      <td>Secondary index options for all tables created by this sink. Use a transform rule to configure an index for a specific table.</td>
     </tr>
     <tr>
       <td>properties.table.*</td>
@@ -202,7 +216,41 @@ sink:
 In this example, the Fluss table created for `inventory.products` has a replication factor of 2
 and a log retention time of 7 days. Other tables use a replication factor of 3.
 These options apply when creating tables and do not update the properties of existing tables.
-Continue to configure bucket keys and bucket counts with the sink options `bucket.key` and `bucket.num`.
+As in Fluss SQL, the sink treats storage options such as `table.log.ttl` as table properties
+and passes other properties such as `paimon.file.format` as custom properties.
+
+### Bucket keys, bucket counts and secondary indexes
+
+In a transform rule, `bucket.key` and `bucket.num` each override the corresponding sink mapping
+for the matched table. Use `table-options.delimiter: ";"` to keep commas in column lists.
+
+```yaml
+transform:
+  - source-table: inventory.orders
+    projection: "*"
+    table-options.delimiter: ";"
+    table-options: >-
+      bucket.key=tenant_id,order_id;
+      bucket.num=16;
+      secondary-index.by_user_amount.columns=user_id,amount
+
+sink:
+  type: fluss
+  bootstrap.servers: localhost:9123
+  bucket.num: "inventory.orders:8;inventory.customers:8"
+  default.bucket.num: 4
+```
+
+Here, `inventory.orders` has the primary key `(tenant_id, order_id)`. The sink creates it with
+16 buckets and a secondary index on `(user_id, amount)`. The sink mapping gives
+`inventory.customers` 8 buckets. All other tables use the default of 4 buckets.
+
+Declare secondary indexes when creating primary key tables on a Fluss cluster that supports them.
+Table options override sink options with the same key. For each index, set
+`secondary-index.<name>.columns` to a comma-separated list of columns. Optionally set
+`secondary-index.<name>.visibility` to `sync` (default) or `async` and
+`secondary-index.<name>.bucket.num` to a positive integer. By default, the index uses the
+main table's bucket count.
 
 ## Usage Notes
 
@@ -257,7 +305,7 @@ their existing expiry and close handling remain in effect.
 
 * For creating table automatically
   * There is no partition key
-  * The number of buckets is controlled by `bucket.num`
+  * If no table option or sink mapping specifies `bucket.num`, the sink uses `default.bucket.num` or the cluster default.
   * The distribution keys are controlled by option `bucket.key`. For primary key table and a bucket key is not specified, the bucket key will be used as primary key(excluding the partition key). For log table has no primary key and the bucket key is not specified, the data will be distributed to each bucket randomly. 
 
 * Supports schema change synchronization in `lenient` mode with `schema.change.behavior: lenient`. The following schema change events are supported:

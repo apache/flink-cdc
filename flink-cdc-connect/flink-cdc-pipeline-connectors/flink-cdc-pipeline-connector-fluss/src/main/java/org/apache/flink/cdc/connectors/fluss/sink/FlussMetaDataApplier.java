@@ -50,7 +50,6 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +59,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.flink.cdc.common.event.SchemaChangeEventType.CREATE_TABLE;
 import static org.apache.flink.cdc.common.event.SchemaChangeEventType.DROP_TABLE;
+import static org.apache.flink.cdc.connectors.fluss.sink.FlussDataSinkOptions.BUCKET_KEY;
 import static org.apache.flink.cdc.connectors.fluss.utils.FlussConversions.toCdcSchema;
 import static org.apache.flink.cdc.connectors.fluss.utils.FlussConversions.toCdcType;
 import static org.apache.flink.cdc.connectors.fluss.utils.FlussConversions.toFlussTable;
@@ -172,10 +172,8 @@ public class FlussMetaDataApplier implements MetadataApplier, ExistingTableSchem
             String tableIdentifier = tablePath.getDatabaseName() + "." + tablePath.getTableName();
             List<String> bucketKeys = bucketKeysMap.get(tableIdentifier);
             Integer bucketNum = bucketNumMap.get(tableIdentifier);
-            Map<String, String> fullTableProperties = new HashMap<>(tableProperties);
-            fullTableProperties.putAll(event.getSchema().options());
             TableDescriptor inferredFlussTable =
-                    toFlussTable(event.getSchema(), bucketKeys, bucketNum, fullTableProperties);
+                    toFlussTable(event.getSchema(), bucketKeys, bucketNum, tableProperties);
             admin.createDatabase(tablePath.getDatabaseName(), DatabaseDescriptor.EMPTY, true);
             if (!admin.tableExists(tablePath).get()) {
                 admin.createTable(tablePath, inferredFlussTable, false).get();
@@ -185,7 +183,8 @@ public class FlussMetaDataApplier implements MetadataApplier, ExistingTableSchem
                 sanityCheck(
                         inferredFlussTable,
                         currentTableInfo,
-                        bucketKeysMap.containsKey(tableIdentifier));
+                        bucketKeys != null
+                                || event.getSchema().options().containsKey(BUCKET_KEY.key()));
             }
         } catch (Exception e) {
             LOG.error("Failed to apply schema change {}", event, e);
