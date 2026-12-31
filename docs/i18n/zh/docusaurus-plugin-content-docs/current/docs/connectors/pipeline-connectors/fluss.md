@@ -140,7 +140,21 @@ Pipeline Connector Options
       <td>optional</td>
       <td style="word-wrap: break-word;">(none)</td>
       <td>String</td>
-      <td>每个 Fluss 表的桶数量。表之间用 ';' 分隔。格式：database1.table1:4;database1.table2:8。 </td>
+      <td>按表指定桶数，例如 <code>database1.table1:4;database1.table2:8</code>。</td>
+    </tr>
+    <tr>
+      <td>default.bucket.num</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">(none)</td>
+      <td>Integer</td>
+      <td>未单独指定桶数的新表使用的默认桶数，必须为正整数。未设置时使用 Fluss 集群的默认值。</td>
+    </tr>
+    <tr>
+      <td>secondary-index.&lt;name&gt;.*</td>
+      <td>optional</td>
+      <td style="word-wrap: break-word;">(none)</td>
+      <td>String</td>
+      <td>为此 Sink 创建的所有表配置二级索引。若只为特定表配置索引，请使用 transform 规则。</td>
     </tr>
     <tr>
       <td>properties.table.*</td>
@@ -197,7 +211,37 @@ sink:
 
 在此示例中，为 `inventory.products` 创建的 Fluss 表副本数为 2，日志保留时间为 7 天，其他表的副本数为 3。
 这些参数仅在建表时生效，不会修改已有表的属性。
-分桶键和桶数量仍通过 sink 的 `bucket.key` 和 `bucket.num` 配置。
+与 Fluss SQL 一致，Sink 将 `table.log.ttl` 等存储选项作为表属性，将 `paimon.file.format` 等其他属性作为自定义属性传递。
+
+### 分桶键、桶数和二级索引
+
+transform 规则中的 `bucket.key` 和 `bucket.num` 分别覆盖 Sink 为匹配表配置的分桶键和桶数。
+使用 `table-options.delimiter: ";"` 可以保留列名之间的逗号。
+
+```yaml
+transform:
+  - source-table: inventory.orders
+    projection: "*"
+    table-options.delimiter: ";"
+    table-options: >-
+      bucket.key=tenant_id,order_id;
+      bucket.num=16;
+      secondary-index.by_user_amount.columns=user_id,amount
+
+sink:
+  type: fluss
+  bootstrap.servers: localhost:9123
+  bucket.num: "inventory.orders:8;inventory.customers:8"
+  default.bucket.num: 4
+```
+
+示例中，`inventory.orders` 的主键为 `(tenant_id, order_id)`。Sink 为该表创建 16 个桶，并在
+`(user_id, amount)` 上创建联合二级索引。`inventory.customers` 按 Sink 中的配置使用 8 个桶，其余表使用默认的 4 个桶。
+
+在支持二级索引的 Fluss 集群上，可以在创建主键表时声明二级索引。表选项会覆盖 Sink 中的同名选项。
+每个索引都需要通过 `secondary-index.<name>.columns` 指定列名，多列用逗号分隔。
+可通过 `secondary-index.<name>.visibility` 设置可见性，支持 `sync`（默认）和 `async`。
+索引桶数默认与主表相同，也可通过 `secondary-index.<name>.bucket.num` 指定正整数。
 
 ## 使用说明
 
@@ -244,7 +288,7 @@ Flink CDC 允许支持的数据湖前缀下的任意参数名和值，由 Fluss 
 
 * 关于自动建表
   * 没有分区键
-  * 桶数量由 `bucket.num` 选项控制
+  * 如果表选项和 Sink 的按表配置都未指定 `bucket.num`，则使用 `default.bucket.num` 或集群默认值。
   * 数据分布由 `bucket.key` 选项控制。对于主键表，若未指定分桶键，则分桶键默认为主键（不含分区键）；对于无主键的日志表，若未指定分桶键，则数据将随机分配到各个桶中。 
 
 * 支持在 `lenient` 模式下进行 Schema 变更同步，通过 `schema.change.behavior: lenient` 配置。支持以下 Schema 变更事件：

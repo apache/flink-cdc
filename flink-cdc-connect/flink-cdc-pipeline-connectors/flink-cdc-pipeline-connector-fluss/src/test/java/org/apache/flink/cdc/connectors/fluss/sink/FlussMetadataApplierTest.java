@@ -1211,6 +1211,21 @@ class FlussMetadataApplierTest {
             assertThat(tableInfo.getTableId()).isEqualTo(originalTableInfo.getTableId());
             assertThat(tableInfo.getBucketKeys()).containsExactlyElementsOf(currentBucketKeys);
             assertThat(tableInfo.getNumBuckets()).isEqualTo(2);
+
+            Schema explicitKeys =
+                    Schema.newBuilder()
+                            .setColumns(schema.getColumns())
+                            .primaryKey(schema.primaryKeys())
+                            .option("bucket.key", "id,tenant")
+                            .build();
+            assertThatThrownBy(
+                            () ->
+                                    applier.applySchemaChange(
+                                            new CreateTableEvent(event.tableId(), explicitKeys)))
+                    .rootCause()
+                    .isInstanceOf(ValidationException.class)
+                    .hasMessageContaining("New Fluss table's bucket keys : [id, tenant]")
+                    .hasMessageContaining("Current Fluss's bucket keys: " + currentBucketKeys);
         }
 
         try (FlussMetaDataApplier applier =
@@ -1273,13 +1288,14 @@ class FlussMetadataApplierTest {
         try (FlussMetaDataApplier applier =
                 new FlussMetaDataApplier(
                         FLUSS_CLUSTER_EXTENSION.getClientConfig(),
-                        Collections.singletonMap("key", "value"),
+                        Collections.singletonMap("table.unknown", "value"),
                         Collections.emptyMap(),
                         Collections.emptyMap())) {
             assertThatThrownBy(() -> applier.applySchemaChange(createTableEvent))
                     .rootCause()
                     .isExactlyInstanceOf(InvalidConfigException.class)
-                    .hasMessageContaining("'key' is not a Fluss table property");
+                    .hasMessageContaining(
+                            "'table.unknown' is not a recognized Fluss table property");
         }
         try (FlussMetaDataApplier applier =
                 new FlussMetaDataApplier(
@@ -1341,7 +1357,7 @@ class FlussMetadataApplierTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"key", "properties.table.replication.factor"})
-    void testCreateTableWithInvalidSchemaOptions(String optionKey) throws Exception {
+    void testCreateTableWithCustomSchemaOptions(String optionKey) throws Exception {
         Schema schema =
                 Schema.newBuilder()
                         .physicalColumn("id", DataTypes.INT().notNull())
@@ -1354,16 +1370,14 @@ class FlussMetadataApplierTest {
                         Collections.emptyMap(),
                         Collections.emptyMap(),
                         Collections.emptyMap())) {
-            assertThatThrownBy(
-                            () ->
-                                    applier.applySchemaChange(
-                                            new CreateTableEvent(
-                                                    TableId.tableId(DATABASE_NAME, "table1"),
-                                                    schema)))
-                    .rootCause()
-                    .isExactlyInstanceOf(InvalidConfigException.class)
-                    .hasMessageContaining("'" + optionKey + "' is not a Fluss table property");
-            assertThat(admin.tableExists(new TablePath(DATABASE_NAME, "table1")).get()).isFalse();
+            applier.applySchemaChange(
+                    new CreateTableEvent(TableId.tableId(DATABASE_NAME, "table1"), schema));
+            TableDescriptor descriptor =
+                    admin.getTableInfo(new TablePath(DATABASE_NAME, "table1"))
+                            .get()
+                            .toTableDescriptor();
+            assertThat(descriptor.getCustomProperties()).containsEntry(optionKey, "2");
+            assertThat(descriptor.getProperties()).doesNotContainKey(optionKey);
         }
     }
 }

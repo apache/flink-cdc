@@ -202,51 +202,28 @@ class FlussDataSinkFactoryTest {
         Assertions.assertThat(dataSink).isInstanceOf(FlussDataSink.class);
     }
 
-    @Test
-    void testWrongBucketKeyAndBucketNum() {
-        DataSinkFactory sinkFactory =
-                FactoryDiscoveryUtils.getFactoryByIdentifier("fluss", DataSinkFactory.class);
-        Assertions.assertThat(sinkFactory).isInstanceOf(FlussDataSinkFactory.class);
-        assertThatThrownBy(
-                        () ->
-                                sinkFactory.createDataSink(
-                                        new FactoryHelper.DefaultContext(
-                                                Configuration.fromMap(
-                                                        ImmutableMap.<String, String>builder()
-                                                                .put(
-                                                                        FlussDataSinkOptions
-                                                                                .BOOTSTRAP_SERVERS
-                                                                                .key(),
-                                                                        "localhost:9123")
-                                                                .put(
-                                                                        FlussDataSinkOptions
-                                                                                .BUCKET_KEY
-                                                                                .key(),
-                                                                        "database1.table1;a,b")
-                                                                .build()),
-                                                new Configuration(),
-                                                Thread.currentThread().getContextClassLoader())))
-                .hasMessageContaining("Invalid bucket key configuration: database1.table1;a,b");
-        assertThatThrownBy(
-                        () ->
-                                sinkFactory.createDataSink(
-                                        new FactoryHelper.DefaultContext(
-                                                Configuration.fromMap(
-                                                        ImmutableMap.<String, String>builder()
-                                                                .put(
-                                                                        FlussDataSinkOptions
-                                                                                .BOOTSTRAP_SERVERS
-                                                                                .key(),
-                                                                        "localhost:9123")
-                                                                .put(
-                                                                        FlussDataSinkOptions
-                                                                                .BUCKET_NUMBER
-                                                                                .key(),
-                                                                        "database1.table1: 11a")
-                                                                .build()),
-                                                new Configuration(),
-                                                Thread.currentThread().getContextClassLoader())))
-                .hasMessageContaining("Invalid bucket number configuration: database1.table1: 11a");
+    @ParameterizedTest
+    @CsvSource({
+        "bucket.key, 'database1.table1;a,b', 'Invalid bucket key configuration: database1.table1;a,b'",
+        "bucket.num, 'database1.table1: 11a', 'Invalid bucket number configuration: database1.table1: 11a'",
+        "bucket.num, database1.table1:0, Invalid bucket number configuration",
+        "default.bucket.num, -1, default.bucket.num",
+        "default.bucket.num, 0, default.bucket.num"
+    })
+    void testInvalidBucketOptions(String key, String value, String error) {
+        Configuration conf =
+                Configuration.fromMap(
+                        Map.of(
+                                FlussDataSinkOptions.BOOTSTRAP_SERVERS.key(),
+                                "localhost:9123",
+                                key,
+                                value));
+        FactoryHelper.DefaultContext context =
+                new FactoryHelper.DefaultContext(
+                        conf, conf, Thread.currentThread().getContextClassLoader());
+        assertThatThrownBy(() -> new FlussDataSinkFactory().createDataSink(context))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(error);
     }
 
     private Configuration createValidConfiguration() {

@@ -26,6 +26,7 @@ public class FlussDataSinkOptions {
     // prefix for passing properties for fluss options.
     public static final String TABLE_PROPERTIES_PREFIX = "properties.table.";
     public static final String CLIENT_PROPERTIES_PREFIX = "properties.client.";
+    public static final String SECONDARY_INDEX_PREFIX = "secondary-index.";
 
     public static final ConfigOption<String> BOOTSTRAP_SERVERS =
             ConfigOptions.key("bootstrap.servers")
@@ -49,7 +50,7 @@ public class FlussDataSinkOptions {
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "Specific the distribution policy of each Fluss table. "
+                            "Specifies the bucket keys of each Fluss table unless overridden by its bucket.key table option. "
                                     + "Tables are separated by ';', and bucket keys are separated by ','. "
                                     + "Format: database1.table1:key1,key2;database1.table2:key3. \""
                                     + "Data will be distributed to each bucket according to the hash value of bucket-key (It must be a subset of the primary keys excluding partition keys of the primary key table). "
@@ -62,9 +63,17 @@ public class FlussDataSinkOptions {
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "The number of buckets of each Fluss table."
+                            "The number of buckets of each Fluss table unless overridden by its bucket.num table option. "
                                     + "Tables are separated by ';'. "
                                     + "Format: database1.table1:4;database1.table2:8.");
+
+    public static final ConfigOption<Integer> DEFAULT_BUCKET_NUMBER =
+            ConfigOptions.key("default.bucket.num")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Bucket count for new tables without a bucket.num table option or a matching sink bucket.num entry. "
+                                    + "If unset, Fluss uses the cluster default.");
 
     /** The shuffle strategy for fluss sink. */
     public enum SinkPartitioningStrategy {

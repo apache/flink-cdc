@@ -20,13 +20,18 @@ package org.apache.flink.cdc.connectors.fluss.utils;
 import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.common.types.DataTypes;
 
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
+import org.apache.fluss.metadata.Schema.Index;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.types.RowType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -193,8 +198,9 @@ class FlussConversionsTest {
         assertThat(descriptor.getSchema().getPrimaryKeyColumnNames()).containsExactly("id");
     }
 
-    @Test
-    void testToFlussTableWithBucketKeys() {
+    @ParameterizedTest
+    @CsvSource({", 4", "8, 8"})
+    void testToFlussTableWithBucketMapping(Integer mappedBuckets, int expectedBuckets) {
         Schema cdcSchema =
                 Schema.newBuilder()
                         .physicalColumn("id", DataTypes.INT().notNull())
@@ -204,9 +210,13 @@ class FlussConversionsTest {
 
         TableDescriptor descriptor =
                 FlussConversions.toFlussTable(
-                        cdcSchema, Arrays.asList("id"), 8, Collections.emptyMap());
+                        cdcSchema, List.of("id"), mappedBuckets, Map.of("bucket.num", "4"));
 
         assertThat(descriptor.getBucketKeys()).containsExactly("id");
+        assertThat(descriptor.getTableDistribution().get().getBucketCount())
+                .contains(expectedBuckets);
+        assertThat(descriptor.getProperties()).isEmpty();
+        assertThat(descriptor.getCustomProperties()).isEmpty();
     }
 
     @Test
@@ -215,12 +225,14 @@ class FlussConversionsTest {
                 Schema.newBuilder()
                         .physicalColumn("id", DataTypes.INT().notNull())
                         .primaryKey("id")
+                        .option("owner", "orders")
                         .build();
 
         Map<String, String> properties = new HashMap<>();
         properties.put("table.replication.factor", "3");
         properties.put("paimon.file.format", "orc");
         properties.put("iceberg.write.format.default", "parquet");
+        properties.put("owner", "default");
 
         TableDescriptor descriptor =
                 FlussConversions.toFlussTable(cdcSchema, null, null, properties);
@@ -229,9 +241,85 @@ class FlussConversionsTest {
                 .containsExactlyEntriesOf(
                         Collections.singletonMap("table.replication.factor", "3"));
         assertThat(descriptor.getCustomProperties())
-                .hasSize(2)
+                .hasSize(3)
+                .containsEntry("owner", "orders")
                 .containsEntry("paimon.file.format", "orc")
                 .containsEntry("iceberg.write.format.default", "parquet");
+    }
+
+    @Test
+    void testTableOptionsOverrideDistributionAndSecondaryIndexes() {
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.INT())
+                        .physicalColumn("tenant", DataTypes.INT())
+                        .physicalColumn("user_id", DataTypes.BIGINT())
+                        .physicalColumn("amount", DataTypes.INT())
+                        .primaryKey("id", "tenant")
+                        .option("bucket.key", "tenant, id")
+                        .option("bucket.num", "5")
+                        .option("secondary-index.by_user.columns", "user_id, amount")
+                        .option("secondary-index.by_user.visibility", "AsYnC")
+                        .build();
+        Map<String, String> sinkOptions =
+                Map.of(
+                        "bucket.num", "4",
+                        "secondary-index.by_user.columns", "user_id",
+                        "secondary-index.by_user.bucket.num", "3",
+                        "secondary-index.by_amount.columns", "amount");
+        TableDescriptor descriptor =
+                FlussConversions.toFlussTable(schema, List.of("id"), 8, sinkOptions);
+
+        assertThat(descriptor.getBucketKeys()).containsExactly("tenant", "id");
+        assertThat(descriptor.getTableDistribution().get().getBucketCount()).contains(5);
+        List<Index> indexes = descriptor.getSchema().getIndexes();
+        assertThat(indexes).extracting(Index::getIndexName).containsExactly("by_amount", "by_user");
+        assertThat(indexes.get(0).getVisibility()).isEqualTo(IndexVisibility.SYNC);
+        assertThat(indexes.get(0).getBucketCount()).isNull();
+        assertThat(indexes.get(1).getIndexType()).isEqualTo(IndexType.SECONDARY);
+        assertThat(indexes.get(1).getColumnNames()).containsExactly("user_id", "amount");
+        assertThat(indexes.get(1).getVisibility()).isEqualTo(IndexVisibility.ASYNC);
+        assertThat(indexes.get(1).getBucketCount()).isEqualTo(3);
+        assertThat(descriptor.getProperties()).isEmpty();
+        assertThat(descriptor.getCustomProperties()).isEmpty();
+        assertThat(schema.options()).hasSize(4);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "secondary-index..columns, id",
+        "secondary-index.invalid, id",
+        "secondary-index.idx.unknown, id",
+        "secondary-index.idx.columns, 'id,'",
+        "secondary-index.idx.columns, 'id, ,id'",
+        "secondary-index.idx.visibility, invalid",
+        "secondary-index.idx.bucket.num, unknown",
+        "secondary-index.idx.bucket.num, 0",
+        "bucket.key, 'id,'",
+        "bucket.num, invalid",
+        "bucket.num, -1"
+    })
+    void testInvalidTableOptions(String key, String value) {
+        Schema schema =
+                Schema.newBuilder()
+                        .physicalColumn("id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option(key, value)
+                        .build();
+        Map<String, String> options = Map.of("secondary-index.idx.columns", "id");
+        assertThatThrownBy(() -> FlussConversions.toFlussTable(schema, null, null, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(key);
+    }
+
+    @Test
+    void testMissingIndexColumns() {
+        Schema schema =
+                Schema.newBuilder().physicalColumn("id", DataTypes.INT()).primaryKey("id").build();
+        Map<String, String> options = Map.of("secondary-index.idx.visibility", "sync");
+        assertThatThrownBy(() -> FlussConversions.toFlussTable(schema, null, null, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("secondary-index.idx.columns");
     }
 
     @Test

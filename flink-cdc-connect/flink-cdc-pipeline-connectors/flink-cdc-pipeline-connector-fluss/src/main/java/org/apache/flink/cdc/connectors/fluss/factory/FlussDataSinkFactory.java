@@ -35,10 +35,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
 
+import static org.apache.flink.cdc.common.utils.Preconditions.checkArgument;
 import static org.apache.flink.cdc.connectors.fluss.sink.FlussDataSinkOptions.BOOTSTRAP_SERVERS;
 import static org.apache.flink.cdc.connectors.fluss.sink.FlussDataSinkOptions.BUCKET_KEY;
 import static org.apache.flink.cdc.connectors.fluss.sink.FlussDataSinkOptions.BUCKET_NUMBER;
 import static org.apache.flink.cdc.connectors.fluss.sink.FlussDataSinkOptions.CLIENT_PROPERTIES_PREFIX;
+import static org.apache.flink.cdc.connectors.fluss.sink.FlussDataSinkOptions.DEFAULT_BUCKET_NUMBER;
+import static org.apache.flink.cdc.connectors.fluss.sink.FlussDataSinkOptions.SECONDARY_INDEX_PREFIX;
 import static org.apache.flink.cdc.connectors.fluss.sink.FlussDataSinkOptions.SINK_PARTITIONING_STRATEGY;
 import static org.apache.flink.cdc.connectors.fluss.sink.FlussDataSinkOptions.TABLE_PROPERTIES_PREFIX;
 import static org.apache.flink.cdc.connectors.fluss.utils.FlussConfigUtils.parseBucketKeys;
@@ -61,18 +64,27 @@ public class FlussDataSinkFactory implements DataSinkFactory {
         FactoryHelper.createFactoryHelper(this, context)
                 .validateExcept(
                         Stream.concat(
-                                        Stream.of(CLIENT_PROPERTIES_PREFIX),
+                                        Stream.of(CLIENT_PROPERTIES_PREFIX, SECONDARY_INDEX_PREFIX),
                                         Arrays.stream(TABLE_PROPERTIES_PREFIXES))
                                 .toArray(String[]::new));
         org.apache.flink.cdc.common.configuration.Configuration factoryConfiguration =
                 context.getFactoryConfiguration();
 
-        Configuration flussClientConfig = toFlussClientConfig(factoryConfiguration.toMap());
-        Map<String, String> tableProperties = toFlussTableOptions(factoryConfiguration.toMap());
+        Map<String, String> options = factoryConfiguration.toMap();
+        Configuration flussClientConfig = toFlussClientConfig(options);
+        Map<String, String> tableProperties = toFlussTableOptions(options);
         Map<String, List<String>> bucketKeysMap =
                 parseBucketKeys(factoryConfiguration.get(BUCKET_KEY));
         Map<String, Integer> bucketNumMap =
                 parseBucketNumber(factoryConfiguration.get(BUCKET_NUMBER));
+        Integer defaultBucketNum = factoryConfiguration.get(DEFAULT_BUCKET_NUMBER);
+        if (defaultBucketNum != null) {
+            checkArgument(
+                    defaultBucketNum > 0,
+                    "Option '%s' must be positive.",
+                    DEFAULT_BUCKET_NUMBER.key());
+            tableProperties.put(BUCKET_NUMBER.key(), defaultBucketNum.toString());
+        }
         return new FlussDataSink(
                 flussClientConfig,
                 tableProperties,
@@ -98,6 +110,7 @@ public class FlussDataSinkFactory implements DataSinkFactory {
         Set<ConfigOption<?>> options = new HashSet<>();
         options.add(BUCKET_KEY);
         options.add(BUCKET_NUMBER);
+        options.add(DEFAULT_BUCKET_NUMBER);
         options.add(SINK_PARTITIONING_STRATEGY);
         return options;
     }
@@ -122,7 +135,9 @@ public class FlussDataSinkFactory implements DataSinkFactory {
         // Forward Fluss and data lake table properties without validating individual options.
         tableOptions.forEach(
                 (key, value) -> {
-                    if (Arrays.stream(TABLE_PROPERTIES_PREFIXES).anyMatch(key::startsWith)) {
+                    if (key.startsWith(SECONDARY_INDEX_PREFIX)) {
+                        flussTableConfig.put(key, value);
+                    } else if (Arrays.stream(TABLE_PROPERTIES_PREFIXES).anyMatch(key::startsWith)) {
                         flussTableConfig.put(key.substring(PROPERTIES_PREFIX.length()), value);
                     }
                 });

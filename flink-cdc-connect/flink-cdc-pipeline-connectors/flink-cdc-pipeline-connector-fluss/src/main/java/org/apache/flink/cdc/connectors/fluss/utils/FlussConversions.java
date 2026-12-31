@@ -42,18 +42,21 @@ import org.apache.flink.cdc.common.types.ZonedTimestampType;
 import org.apache.flink.cdc.common.utils.Preconditions;
 import org.apache.flink.util.CollectionUtil;
 
-import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+
+import static org.apache.flink.cdc.connectors.fluss.sink.FlussDataSinkOptions.BUCKET_KEY;
+import static org.apache.flink.cdc.connectors.fluss.sink.FlussDataSinkOptions.BUCKET_NUMBER;
+import static org.apache.fluss.config.FlussConfigUtils.isTableStorageConfig;
 
 /** Converter between Flink CDC types and Fluss types. */
 public class FlussConversions {
@@ -160,39 +163,38 @@ public class FlussConversions {
 
     public static TableDescriptor toFlussTable(
             org.apache.flink.cdc.common.schema.Schema cdcSchema,
-            List<String> bucketKeys,
+            @Nullable List<String> bucketKeys,
             @Nullable Integer bucketNum,
             Map<String, String> tableProperties) {
-        // first build schema with cdc columns
-        Schema schema = toFlussSchema(cdcSchema);
-
-        if (CollectionUtil.isNullOrEmpty(bucketKeys)) {
-            // use primary keys - partition keys
-            bucketKeys =
-                    schema.getPrimaryKey()
-                            .map(
-                                    pk -> {
-                                        List<String> keys = new ArrayList<>(pk.getColumnNames());
-                                        keys.removeAll(cdcSchema.partitionKeys());
-                                        return keys;
-                                    })
-                            .orElse(Collections.emptyList());
+        Map<String, String> options = new HashMap<>(tableProperties);
+        options.putAll(cdcSchema.options());
+        String keys = options.remove(BUCKET_KEY.key());
+        if (keys != null) {
+            bucketKeys = FlussConfigUtils.parseColumnNames(BUCKET_KEY.key(), keys);
+        }
+        String count = options.remove(BUCKET_NUMBER.key());
+        // A sink mapping overrides the default, but an upstream bucket count always wins.
+        if (bucketNum == null || cdcSchema.options().containsKey(BUCKET_NUMBER.key())) {
+            bucketNum = FlussConfigUtils.parseBucketCount(BUCKET_NUMBER.key(), count);
         }
 
+        Schema.Builder schema = toFlussSchemaBuilder(cdcSchema);
+        FlussConfigUtils.extractSecondaryIndexes(options, schema);
+        // Fluss derives the default bucket keys from the primary key excluding partition keys.
         TableDescriptor.Builder builder =
                 TableDescriptor.builder()
-                        .schema(schema)
+                        .schema(schema.build())
                         .partitionedBy(cdcSchema.partitionKeys())
-                        .distributedBy(bucketNum, bucketKeys)
+                        .distributedBy(
+                                bucketNum,
+                                bucketKeys == null ? Collections.emptyList() : bucketKeys)
                         .comment(cdcSchema.comment());
-        tableProperties.forEach(
+        options.forEach(
                 (key, value) -> {
-                    if (Arrays.stream(DataLakeFormat.values())
-                            .anyMatch(format -> key.startsWith(format + "."))) {
-                        // Lake options must use custom properties to pass Fluss table validation.
-                        builder.customProperty(key, value);
-                    } else {
+                    if (isTableStorageConfig(key)) {
                         builder.property(key, value);
+                    } else {
+                        builder.customProperty(key, value);
                     }
                 });
         return builder.build();
@@ -200,22 +202,27 @@ public class FlussConversions {
 
     public static org.apache.fluss.metadata.Schema toFlussSchema(
             org.apache.flink.cdc.common.schema.Schema cdcSchema) {
-        Schema.Builder schemBuilder = Schema.newBuilder();
+        return toFlussSchemaBuilder(cdcSchema).build();
+    }
+
+    private static Schema.Builder toFlussSchemaBuilder(
+            org.apache.flink.cdc.common.schema.Schema cdcSchema) {
+        Schema.Builder schemaBuilder = Schema.newBuilder();
         if (!CollectionUtil.isNullOrEmpty(cdcSchema.primaryKeys())) {
-            schemBuilder.primaryKey(cdcSchema.primaryKeys());
+            schemaBuilder.primaryKey(cdcSchema.primaryKeys());
         }
 
-        // use schemBuilder.column rather than schemBuilder.fromColumns to reassign nested row id.
+        // Assign fresh field IDs to nested rows.
         cdcSchema
                 .getColumns()
                 .forEach(
                         column ->
-                                schemBuilder
+                                schemaBuilder
                                         .column(
                                                 column.getName(),
                                                 column.getType().accept(TO_FLUSS_TYPE_INSTANCE))
                                         .withComment(column.getComment()));
-        return schemBuilder.build();
+        return schemaBuilder;
     }
 
     public static org.apache.fluss.types.DataType toFlussType(
