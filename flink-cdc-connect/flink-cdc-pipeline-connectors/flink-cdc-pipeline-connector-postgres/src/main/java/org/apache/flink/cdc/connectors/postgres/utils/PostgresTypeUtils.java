@@ -199,8 +199,8 @@ public class PostgresTypeUtils {
                 }
                 throw new UnsupportedOperationException(
                         String.format(
-                                "Doesn't support Postgres type '%s', Postgres oid '%d' yet",
-                                column.typeName(), column.nativeType()));
+                                "Doesn't support Postgres type '%s', Postgres oid '%d' yet (column '%s'). To capture the other columns of the table, exclude this column with 'debezium.column.exclude.list'.",
+                                column.typeName(), column.nativeType(), column.name()));
         }
     }
 

@@ -94,8 +94,15 @@ public class SchemaChangeUtil {
                         sourceConfig.getDatabaseList().get(0),
                         sourceConfig.isIncludeDatabaseInTableId());
         PostgresConnectorConfig dbzConfig = sourceConfig.getDbzConnectorConfig();
+        // Compare only the columns visible downstream, see PostgresSchemaUtils#emittedColumns.
         return inferMinimalSchemaChanges(
-                cdcTableId, tableBefore.columns(), tableAfter.columns(), dbzConfig, typeRegistry);
+                cdcTableId,
+                PostgresSchemaUtils.emittedColumns(
+                        dbzTableId, tableBefore.columns(), dbzConfig, typeRegistry),
+                PostgresSchemaUtils.emittedColumns(
+                        dbzTableId, tableAfter.columns(), dbzConfig, typeRegistry),
+                dbzConfig,
+                typeRegistry);
     }
 
     private static CreateTableEvent toCreateTableEvent(

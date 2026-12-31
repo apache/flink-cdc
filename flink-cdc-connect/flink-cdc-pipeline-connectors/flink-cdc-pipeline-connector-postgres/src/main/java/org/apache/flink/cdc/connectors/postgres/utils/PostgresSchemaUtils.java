@@ -27,11 +27,13 @@ import io.debezium.connector.postgresql.PostgresConnectorConfig;
 import io.debezium.connector.postgresql.PostgresObjectUtils;
 import io.debezium.connector.postgresql.PostgresSchema;
 import io.debezium.connector.postgresql.PostgresTopicSelector;
+import io.debezium.connector.postgresql.PostgresValueConverter;
 import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
 import io.debezium.connector.postgresql.connection.ServerInfo.ReplicaIdentity;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.Table;
+import io.debezium.relational.Tables;
 import io.debezium.schema.TopicSelector;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -199,8 +201,24 @@ public class PostgresSchemaUtils {
 
     public static Schema toSchema(
             Table table, PostgresConnectorConfig dbzConfig, TypeRegistry typeRegistry) {
+        List<io.debezium.relational.Column> emittedColumns =
+                emittedColumns(table.id(), table.columns(), dbzConfig, typeRegistry);
+        Set<String> emittedColumnNames =
+                emittedColumns.stream()
+                        .map(io.debezium.relational.Column::name)
+                        .collect(Collectors.toSet());
+        List<String> filteredPrimaryKeys =
+                table.primaryKeyColumnNames().stream()
+                        .filter(primaryKey -> !emittedColumnNames.contains(primaryKey))
+                        .collect(Collectors.toList());
+        if (!filteredPrimaryKeys.isEmpty()) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "The primary key columns %s of PostgreSQL table '%s' are filtered out by 'debezium.column.include.list' or 'debezium.column.exclude.list'. Primary key columns must be captured.",
+                            filteredPrimaryKeys, table.id()));
+        }
         List<Column> columns =
-                table.columns().stream()
+                emittedColumns.stream()
                         .map(column -> toColumn(column, dbzConfig, typeRegistry))
                         .collect(Collectors.toList());
 
@@ -209,6 +227,60 @@ public class PostgresSchemaUtils {
                 .primaryKey(table.primaryKeyColumnNames())
                 .comment(table.comment())
                 .build();
+    }
+
+    /**
+     * Returns the columns that Debezium puts into the value of a change record, in table order.
+     *
+     * <p>Rows are deserialized from the Debezium record and read by position downstream, so the
+     * schema sent downstream must list exactly these columns. Debezium leaves out the columns
+     * rejected by the column filter (column.include.list / column.exclude.list), which are skipped
+     * here as well. It also leaves out the columns it has no converter for; such a column fails
+     * here unless it is filtered out, because dropping it silently would lose data.
+     */
+    public static List<io.debezium.relational.Column> emittedColumns(
+            io.debezium.relational.TableId tableId,
+            List<io.debezium.relational.Column> columns,
+            PostgresConnectorConfig dbzConfig,
+            TypeRegistry typeRegistry) {
+        Tables.ColumnNameFilter columnFilter = dbzConfig.getColumnFilter();
+        PostgresValueConverter valueConverter =
+                newPostgresValueConverterBuilder(dbzConfig).build(typeRegistry);
+        List<io.debezium.relational.Column> emittedColumns = new ArrayList<>();
+        for (io.debezium.relational.Column column : columns) {
+            if (columnFilter != null
+                    && !columnFilter.matches(
+                            tableId.catalog(), tableId.schema(), tableId.table(), column.name())) {
+                continue;
+            }
+            // Same precedence as Debezium's TableSchemaBuilder: a custom converter wins.
+            boolean emitted =
+                    dbzConfig
+                                    .customConverterRegistry()
+                                    .registerConverterFor(tableId, column, null)
+                                    .isPresent()
+                            || valueConverter.schemaBuilder(column) != null;
+            if (!emitted) {
+                throw new UnsupportedOperationException(
+                        String.format(
+                                "Column '%s' of PostgreSQL table '%s' has type '%s', which cannot be captured. %s",
+                                column.name(),
+                                tableId,
+                                column.typeName(),
+                                excludeColumnHint(tableId, column.name())));
+            }
+            emittedColumns.add(column);
+        }
+        return emittedColumns;
+    }
+
+    public static String excludeColumnHint(
+            io.debezium.relational.TableId tableId, String columnName) {
+        return String.format(
+                "To capture the other columns of the table, exclude this column with 'debezium.column.exclude.list' (e.g. '%s\\.%s\\.%s').",
+                tableId.schema() == null ? "public" : tableId.schema(),
+                tableId.table(),
+                columnName);
     }
 
     public static String replicaIdentityHint(io.debezium.relational.TableId tableId) {

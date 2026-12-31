@@ -617,6 +617,8 @@ transform:
 
 注意：由于 Debezium 版本不支持多维数组，目前只支持 PostgreSQL 的单维数组，如：'ARRAY[1,2,3]'，'int[]'。
 
+注意：如果表中存在无法捕获的列类型（上表未列出的类型，或 `bytea`、`interval` 的数组），读取该表时作业会失败。如需捕获该表的其余列，可以通过 Debezium 配置项 `debezium.column.exclude.list` 排除该列，例如 `debezium.column.exclude.list: public\.products\.embedding`。被 `debezium.column.exclude.list` 或 `debezium.column.include.list` 过滤掉的列不会出现在发送给下游的表结构中。主键列不能被过滤。
+
 ### Temporal types Mapping
 除了包含时区信息的 PostgreSQL 的 TIMESTAMPTZ 数据类型之外，其他时间类型如何映射取决于连接器配置属性 <code>debezium.time.precision.mode</code> 的值。以下各节将描述这些映射关系：
 - debezium.time.precision.mode=adaptive
