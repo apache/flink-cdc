@@ -516,6 +516,52 @@ class MySqlSnapshotSplitAssignerTest extends MySqlSourceTestBase {
     }
 
     @Test
+    void testAddBackFinishedSplitWithParallelismGreaterThanOne() {
+        MySqlSnapshotSplitAssigner assigner =
+                new MySqlSnapshotSplitAssigner(
+                        createConfiguration(Collections.singletonList("customers_even_dist")),
+                        2,
+                        new ArrayList<>(),
+                        true,
+                        getMySqlSplitEnumeratorContext());
+        assigner.open();
+
+        List<MySqlSplit> assigned = new ArrayList<>();
+        Optional<MySqlSplit> split;
+        while ((split = assigner.getNext()).isPresent()) {
+            assigned.add(split.get());
+            assigner.onFinishedSplits(
+                    Collections.singletonMap(split.get().splitId(), BinlogOffset.ofLatest()));
+        }
+        assertThat(assigned).isNotEmpty();
+
+        // checkpoint N records all splits finished but is aborted
+        assigner.snapshotState(1L);
+        assertThat(assigner.getAssignerStatus()).isEqualTo(AssignerStatus.INITIAL_ASSIGNING);
+
+        MySqlSplit returnedSplit = assigned.get(0);
+        assigner.addSplits(Collections.singletonList(returnedSplit));
+
+        Optional<MySqlSplit> reassigned = assigner.getNext();
+        assertThat(reassigned).isPresent();
+        assertThat(reassigned.get().splitId()).isEqualTo(returnedSplit.splitId());
+
+        // checkpoint N+1 snapshots before the replacement finishes
+        assigner.snapshotState(2L);
+        assigner.onFinishedSplits(
+                Collections.singletonMap(returnedSplit.splitId(), BinlogOffset.ofLatest()));
+        assigner.notifyCheckpointComplete(2L);
+        assertThat(assigner.getAssignerStatus()).isEqualTo(AssignerStatus.INITIAL_ASSIGNING);
+
+        // only a checkpoint capturing the new finish report can advance the phase
+        assigner.snapshotState(3L);
+        assigner.notifyCheckpointComplete(3L);
+        assertThat(assigner.getAssignerStatus())
+                .isEqualTo(AssignerStatus.INITIAL_ASSIGNING_FINISHED);
+        assigner.close();
+    }
+
+    @Test
     void testSplitEvenlySizedChunksEndingFirst() {
         List<String> expected =
                 Arrays.asList(
