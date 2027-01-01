@@ -254,6 +254,9 @@ When `debezium-json.include-schema.enabled` is true, the output format will be:
 ```
 
 #### canal-json
+
+With `value.format: canal-json`, the Boolean option `canal-json.serialize.update.keep-changed-fields-only` defaults to `false`, retaining the full UPDATE before image subject to the JSON null-field setting. Enable it to omit unchanged columns from `old`. If a changed nested field has the same name as an omitted top-level column, the event retains the full before image so the Flink Canal JSON decoder does not restore the column as null. The `data` field and INSERT, DELETE, and REPLACE behavior are unchanged.
+
 Refer to [Canal | Apache Flink](https://nightlies.apache.org/flink/flink-docs-master/docs/connectors/table/formats/canal/#available-metadata), canal-json format will contain `old`,`data`,`type`,`database`,`table`,`pkNames` elements, but `ts` is not included.\
 An output example is:
 ```json

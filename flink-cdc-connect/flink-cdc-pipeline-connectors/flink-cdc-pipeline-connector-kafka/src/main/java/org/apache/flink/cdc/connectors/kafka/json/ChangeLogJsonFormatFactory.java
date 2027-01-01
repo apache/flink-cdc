@@ -22,6 +22,7 @@ import org.apache.flink.api.common.serialization.SerializationSchema;
 import org.apache.flink.cdc.common.event.Event;
 import org.apache.flink.cdc.connectors.kafka.json.canal.CanalJsonSerializationSchema;
 import org.apache.flink.cdc.connectors.kafka.json.debezium.DebeziumJsonSerializationSchema;
+import org.apache.flink.configuration.ConfigOptions;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.formats.common.TimestampFormat;
 import org.apache.flink.formats.json.JsonFormatOptions;
@@ -29,6 +30,7 @@ import org.apache.flink.formats.json.JsonFormatOptionsUtil;
 
 import java.time.ZoneId;
 
+import static org.apache.flink.cdc.connectors.kafka.sink.KafkaDataSinkOptions.CANAL_JSON_UPDATE_KEEP_CHANGED_FIELDS_ONLY;
 import static org.apache.flink.cdc.connectors.kafka.sink.KafkaDataSinkOptions.DEBEZIUM_JSON_INCLUDE_SCHEMA_ENABLED;
 import static org.apache.flink.formats.json.JsonFormatOptions.ENCODE_DECIMAL_AS_PLAIN_NUMBER;
 import static org.apache.flink.formats.json.debezium.DebeziumJsonFormatOptions.JSON_MAP_NULL_KEY_LITERAL;
@@ -91,7 +93,16 @@ public class ChangeLogJsonFormatFactory {
                             mapNullKeyLiteral,
                             zoneId,
                             encodeDecimalAsPlainNumber,
-                            ignoreNullFields);
+                            ignoreNullFields,
+                            formatOptions.get(
+                                    ConfigOptions.key(
+                                                    CANAL_JSON_UPDATE_KEEP_CHANGED_FIELDS_ONLY
+                                                            .key()
+                                                            .substring(prefix.length()))
+                                            .booleanType()
+                                            .defaultValue(
+                                                    CANAL_JSON_UPDATE_KEEP_CHANGED_FIELDS_ONLY
+                                                            .defaultValue())));
                 }
             default:
                 {

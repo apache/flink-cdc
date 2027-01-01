@@ -101,6 +101,13 @@ public class KafkaDataSinkOptions {
                                             ". For example, we can set 'sink.tableId-to-topic.mappingg' like 'mydb.mytable1:topic1;mydb.mytable2:topic2'.")
                                     .build());
 
+    public static final ConfigOption<Boolean> CANAL_JSON_UPDATE_KEEP_CHANGED_FIELDS_ONLY =
+            key("canal-json.serialize.update.keep-changed-fields-only")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to keep only changed fields in Canal JSON UPDATE before images, except when a nested name requires the full row.");
+
     public static final ConfigOption<Boolean> DEBEZIUM_JSON_INCLUDE_SCHEMA_ENABLED =
             key("debezium-json.include-schema.enabled")
                     .booleanType()

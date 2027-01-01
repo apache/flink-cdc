@@ -75,6 +75,8 @@ public class CanalJsonSerializationSchema implements SerializationSchema<Event> 
 
     private final boolean ignoreNullFields;
 
+    private final boolean keepChangedFieldsOnly;
+
     private final ZoneId zoneId;
 
     private InitializationContext context;
@@ -86,6 +88,24 @@ public class CanalJsonSerializationSchema implements SerializationSchema<Event> 
             ZoneId zoneId,
             boolean encodeDecimalAsPlainNumber,
             boolean ignoreNullFields) {
+        this(
+                timestampFormat,
+                mapNullKeyMode,
+                mapNullKeyLiteral,
+                zoneId,
+                encodeDecimalAsPlainNumber,
+                ignoreNullFields,
+                false);
+    }
+
+    public CanalJsonSerializationSchema(
+            TimestampFormat timestampFormat,
+            JsonFormatOptions.MapNullKeyMode mapNullKeyMode,
+            String mapNullKeyLiteral,
+            ZoneId zoneId,
+            boolean encodeDecimalAsPlainNumber,
+            boolean ignoreNullFields,
+            boolean keepChangedFieldsOnly) {
         this.timestampFormat = timestampFormat;
         this.mapNullKeyMode = mapNullKeyMode;
         this.mapNullKeyLiteral = mapNullKeyLiteral;
@@ -93,6 +113,7 @@ public class CanalJsonSerializationSchema implements SerializationSchema<Event> 
         this.zoneId = zoneId;
         jsonSerializers = new HashMap<>();
         this.ignoreNullFields = ignoreNullFields;
+        this.keepChangedFieldsOnly = keepChangedFieldsOnly;
     }
 
     @Override
@@ -117,14 +138,27 @@ public class CanalJsonSerializationSchema implements SerializationSchema<Event> 
             }
             LogicalType rowType =
                     DataTypeUtils.toFlinkDataType(schema.toRowDataType()).getLogicalType();
-            JsonRowDataSerializationSchema jsonSerializer =
-                    new JsonRowDataSerializationSchema(
-                            createJsonRowType(fromLogicalToDataType(rowType)),
-                            timestampFormat,
-                            mapNullKeyMode,
-                            mapNullKeyLiteral,
-                            encodeDecimalAsPlainNumber,
-                            ignoreNullFields);
+            RowType jsonRowType = createJsonRowType(fromLogicalToDataType(rowType));
+            SerializationSchema<RowData> jsonSerializer;
+            if (keepChangedFieldsOnly) {
+                jsonSerializer =
+                        new CanalRowDataSerializationSchema(
+                                jsonRowType,
+                                timestampFormat,
+                                mapNullKeyMode,
+                                mapNullKeyLiteral,
+                                encodeDecimalAsPlainNumber,
+                                ignoreNullFields);
+            } else {
+                jsonSerializer =
+                        new JsonRowDataSerializationSchema(
+                                jsonRowType,
+                                timestampFormat,
+                                mapNullKeyMode,
+                                mapNullKeyLiteral,
+                                encodeDecimalAsPlainNumber,
+                                ignoreNullFields);
+            }
             try {
                 jsonSerializer.open(context);
             } catch (Exception e) {
