@@ -20,6 +20,7 @@ package org.apache.flink.cdc.composer.flink.translator;
 import org.apache.flink.cdc.common.annotation.Internal;
 import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.cdc.common.event.Event;
+import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.pipeline.ExistingTableSchemaExpansionMode;
 import org.apache.flink.cdc.common.pipeline.RouteMode;
 import org.apache.flink.cdc.common.pipeline.SchemaChangeBehavior;
@@ -38,9 +39,12 @@ import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /** Translator used to build {@link SchemaOperator} for schema event process. */
 @Internal
@@ -109,6 +113,24 @@ public class SchemaOperatorTranslator {
             List<RouteDef> routes,
             RouteMode routeMode) {
 
+        return translateRegular(
+                input, parallelism, isBatchMode, metadataApplier, routes, routeMode, null);
+    }
+
+    /**
+     * Translates the regular schema operator. The schema coordinator drops the schema state of
+     * tables that are not in {@code capturedTables} when it restores its state. A {@code null} set
+     * means the data source cannot tell which tables it captures, and nothing is dropped.
+     */
+    public DataStream<Event> translateRegular(
+            DataStream<Event> input,
+            int parallelism,
+            boolean isBatchMode,
+            MetadataApplier metadataApplier,
+            List<RouteDef> routes,
+            RouteMode routeMode,
+            @Nullable Set<TableId> capturedTables) {
+
         return isBatchMode
                 ? addRegularSchemaBatchOperator(
                         input, parallelism, metadataApplier, routes, routeMode, timezone)
@@ -119,7 +141,8 @@ public class SchemaOperatorTranslator {
                         routes,
                         routeMode,
                         schemaChangeBehavior,
-                        timezone);
+                        timezone,
+                        capturedTables);
     }
 
     public DataStream<Event> translateDistributed(
@@ -150,7 +173,8 @@ public class SchemaOperatorTranslator {
             List<RouteDef> routes,
             RouteMode routeMode,
             SchemaChangeBehavior schemaChangeBehavior,
-            String timezone) {
+            String timezone,
+            @Nullable Set<TableId> capturedTables) {
         List<RouteRule> routingRules = new ArrayList<>();
         for (RouteDef route : routes) {
             routingRules.add(
@@ -170,7 +194,8 @@ public class SchemaOperatorTranslator {
                                 rpcTimeOut,
                                 schemaChangeBehavior,
                                 existingTableSchemaExpansionMode,
-                                timezone));
+                                timezone,
+                                capturedTables));
         stream.uid(schemaOperatorUid).setParallelism(parallelism);
         return stream;
     }

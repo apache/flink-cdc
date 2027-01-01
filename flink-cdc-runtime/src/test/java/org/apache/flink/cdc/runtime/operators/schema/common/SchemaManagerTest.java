@@ -32,6 +32,7 @@ import org.apache.flink.shaded.guava31.com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -70,6 +71,20 @@ class SchemaManagerTest {
                                 schemaManager.applyEvolvedSchemaChange(
                                         new CreateTableEvent(CUSTOMERS, CUSTOMERS_SCHEMA)))
                 .doesNotThrowAnyException();
+    }
+
+    @Test
+    void testRemovingAllSchemasOfTables() {
+        SchemaManager schemaManager = new SchemaManager();
+        schemaManager.applyOriginalSchemaChange(new CreateTableEvent(CUSTOMERS, CUSTOMERS_SCHEMA));
+        schemaManager.applyOriginalSchemaChange(new CreateTableEvent(PRODUCTS, PRODUCTS_SCHEMA));
+        schemaManager.applyEvolvedSchemaChange(new CreateTableEvent(CUSTOMERS, CUSTOMERS_SCHEMA));
+
+        schemaManager.removeAll(
+                Collections.singletonList(CUSTOMERS), Collections.singletonList(PRODUCTS));
+
+        assertThat(schemaManager.getAllOriginalTables()).containsExactly(PRODUCTS);
+        assertThat(schemaManager.getAllEvolvedTables()).containsExactly(CUSTOMERS);
     }
 
     @Test

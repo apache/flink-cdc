@@ -1471,6 +1471,145 @@ class TransformE2eITCase extends PipelineTestEnvironment {
                 "DataChangeEvent{tableId=%s.TABLEALPHA, before=[], after=[Beginning, 3010, 10, 10, 97, Lemon, ascii test!?, 大五, 测试数据, ひびぴ, 죠주쥬, ÀÆÉ, ÓÔŐÖ, αβγδε, בבקשה, твой, ภาษาไทย, piedzimst brīvi], op=INSERT, meta=()}");
     }
 
+    /**
+     * Tests that a transformed table removed from the pipeline and added back later is handled as a
+     * newly added table again: the CreateTableEvent of its second snapshot is applied instead of
+     * being dropped as a redundant one.
+     */
+    @Test
+    void testReaddedTableIsHandledAsNewTableAfterRestore() throws Exception {
+        String databaseName = transformTestDatabase.getDatabaseName();
+        String readdedTableId = databaseName + ".READDED_BETA";
+        String readdedTableInsert = String.format("DataChangeEvent{tableId=%s, ", readdedTableId);
+        String mysqlJdbcUrl =
+                String.format(
+                        "jdbc:mysql://%s:%s/%s",
+                        MYSQL.getHost(), MYSQL.getDatabasePort(), databaseName);
+        try (Connection conn =
+                        DriverManager.getConnection(
+                                mysqlJdbcUrl, MYSQL_TEST_USER, MYSQL_TEST_PASSWORD);
+                Statement stat = conn.createStatement()) {
+            for (String table : Arrays.asList("READDED_ALPHA", "READDED_BETA")) {
+                stat.execute(
+                        String.format(
+                                "CREATE TABLE %s (ID INT NOT NULL PRIMARY KEY, NAME VARCHAR(17))",
+                                table));
+                for (int id = 1; id <= 3; id++) {
+                    stat.execute(
+                            String.format("INSERT INTO %s VALUES (%d, 'name%d')", table, id, id));
+                }
+            }
+        }
+
+        // Both tables are captured and transformed, then the job is stopped with a savepoint.
+        JobID jobId = submitPipelineJob(readdedTablePipelineJob(true));
+        waitUntilJobRunning(jobId, Duration.ofSeconds(30));
+        waitUntilStreamSplitReady(jobId, parallelism);
+        waitUntilEventCountAfter(0, 3, readdedTableInsert);
+        String firstSavepoint = stopJobWithSavepoint(jobId);
+
+        // The table is removed from the pipeline, which drops its schema state on restore.
+        int secondRoundJobManagerOffset = jobManagerConsumer.toUtf8String().length();
+        jobId = submitPipelineJob(readdedTablePipelineJob(false), firstSavepoint, false);
+        waitUntilJobRunning(jobId, Duration.ofSeconds(30));
+        waitUntilStreamSplitReady(jobId, parallelism);
+        waitUntilJobManagerLogAfter(
+                secondRoundJobManagerOffset,
+                "Dropping schema state of tables that are no longer captured");
+        String secondSavepoint = stopJobWithSavepoint(jobId);
+
+        // The table is added back. Its snapshot is taken again and its CreateTableEvent is applied.
+        int thirdRoundJobManagerOffset = jobManagerConsumer.toUtf8String().length();
+        int thirdRoundTaskManagerOffset = taskManagerConsumer.toUtf8String().length();
+        jobId = submitPipelineJob(readdedTablePipelineJob(true), secondSavepoint, false);
+        waitUntilJobRunning(jobId, Duration.ofSeconds(30));
+        waitUntilStreamSplitReady(jobId, parallelism);
+        waitUntilEventCountAfter(thirdRoundTaskManagerOffset, 3, readdedTableInsert);
+
+        // The CreateTableEvent of the second snapshot is applied instead of being dropped as a
+        // redundant one.
+        waitUntilJobManagerLogAfter(
+                thirdRoundJobManagerOffset,
+                "Successfully applied schema change event CreateTableEvent{tableId="
+                        + readdedTableId);
+    }
+
+    private String readdedTablePipelineJob(boolean captureReaddedTable) {
+        String databaseName = transformTestDatabase.getDatabaseName();
+        String tables =
+                captureReaddedTable
+                        ? databaseName + ".READDED_ALPHA," + databaseName + ".READDED_BETA"
+                        : databaseName + ".READDED_ALPHA";
+        String transform =
+                captureReaddedTable
+                        ? String.format(
+                                "%ntransform:%n"
+                                        + "  - source-table: %s.READDED_BETA%n"
+                                        + "    projection: \\*, ID AS ID_COPY",
+                                databaseName)
+                        : "";
+        return withAsyncTransform(
+                String.format(
+                        "source:\n"
+                                + "  type: mysql\n"
+                                + "  hostname: %s\n"
+                                + "  port: 3306\n"
+                                + "  username: %s\n"
+                                + "  password: %s\n"
+                                + "  scan.startup.mode: initial\n"
+                                + "  scan.newly-added-table.enabled: true\n"
+                                + "  tables: %s\n"
+                                + "  server-id: 5400-5404\n"
+                                + "  server-time-zone: UTC\n"
+                                + "\n"
+                                + "sink:\n"
+                                + "  type: values\n"
+                                + "%s"
+                                + "\n"
+                                + "pipeline:\n"
+                                + "  parallelism: %d\n"
+                                + "  flink-conf:\n"
+                                + "    execution.checkpointing.interval: 2000ms\n",
+                        INTER_CONTAINER_MYSQL_ALIAS,
+                        MYSQL_TEST_USER,
+                        MYSQL_TEST_PASSWORD,
+                        tables,
+                        transform,
+                        parallelism));
+    }
+
+    /** Waits until at least {@code expectedCount} log events containing all fragments appear. */
+    private void waitUntilEventCountAfter(int offset, int expectedCount, String... fragments)
+            throws Exception {
+        long deadline = System.currentTimeMillis() + EVENT_WAITING_TIMEOUT.toMillis();
+        while (System.currentTimeMillis() < deadline) {
+            String stdout = taskManagerConsumer.toUtf8String();
+            String output = stdout.substring(Math.min(offset, stdout.length())).replace("\r", "");
+            long count =
+                    Arrays.stream(output.split("\n"))
+                            .filter(line -> Arrays.stream(fragments).allMatch(line::contains))
+                            .count();
+            if (count >= expectedCount) {
+                return;
+            }
+            Thread.sleep(1000L);
+        }
+        throw new TimeoutException(
+                "Failed to get " + expectedCount + " events of " + Arrays.toString(fragments));
+    }
+
+    private void waitUntilJobManagerLogAfter(int offset, String fragment) throws Exception {
+        long deadline = System.currentTimeMillis() + EVENT_WAITING_TIMEOUT.toMillis();
+        while (System.currentTimeMillis() < deadline) {
+            String stdout = jobManagerConsumer.toUtf8String();
+            if (stdout.substring(Math.min(offset, stdout.length())).contains(fragment)) {
+                return;
+            }
+            Thread.sleep(1000L);
+        }
+        throw new TimeoutException("Failed to get job manager log fragment: " + fragment);
+    }
+
     private static void addRegionColumnToTableAlpha(String mysqlJdbcUrl) throws SQLException {
         try (Connection conn =
                         DriverManager.getConnection(

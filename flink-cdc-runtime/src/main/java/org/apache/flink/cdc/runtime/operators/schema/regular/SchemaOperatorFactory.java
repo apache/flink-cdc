@@ -19,6 +19,7 @@ package org.apache.flink.cdc.runtime.operators.schema.regular;
 
 import org.apache.flink.cdc.common.annotation.Internal;
 import org.apache.flink.cdc.common.event.Event;
+import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.pipeline.ExistingTableSchemaExpansionMode;
 import org.apache.flink.cdc.common.pipeline.RouteMode;
 import org.apache.flink.cdc.common.pipeline.SchemaChangeBehavior;
@@ -30,8 +31,11 @@ import org.apache.flink.streaming.api.operators.CoordinatedOperatorFactory;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperatorFactory;
 import org.apache.flink.streaming.api.operators.SimpleOperatorFactory;
 
+import javax.annotation.Nullable;
+
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
 
 /** Factory to create {@link SchemaOperator}. */
 @Internal
@@ -46,6 +50,7 @@ public class SchemaOperatorFactory extends SimpleOperatorFactory<Event>
     private final SchemaChangeBehavior schemaChangeBehavior;
     private final ExistingTableSchemaExpansionMode existingTableSchemaExpansionMode;
     private final Duration rpcTimeout;
+    @Nullable private final Set<TableId> capturedTables;
 
     public SchemaOperatorFactory(
             MetadataApplier metadataApplier,
@@ -72,6 +77,26 @@ public class SchemaOperatorFactory extends SimpleOperatorFactory<Event>
             SchemaChangeBehavior schemaChangeBehavior,
             ExistingTableSchemaExpansionMode existingTableSchemaExpansionMode,
             String timezone) {
+        this(
+                metadataApplier,
+                routingRules,
+                routeMode,
+                rpcTimeout,
+                schemaChangeBehavior,
+                existingTableSchemaExpansionMode,
+                timezone,
+                null);
+    }
+
+    public SchemaOperatorFactory(
+            MetadataApplier metadataApplier,
+            List<RouteRule> routingRules,
+            RouteMode routeMode,
+            Duration rpcTimeout,
+            SchemaChangeBehavior schemaChangeBehavior,
+            ExistingTableSchemaExpansionMode existingTableSchemaExpansionMode,
+            String timezone,
+            @Nullable Set<TableId> capturedTables) {
         super(
                 new SchemaOperator(
                         routingRules, routeMode, rpcTimeout, schemaChangeBehavior, timezone));
@@ -81,6 +106,7 @@ public class SchemaOperatorFactory extends SimpleOperatorFactory<Event>
         this.schemaChangeBehavior = schemaChangeBehavior;
         this.existingTableSchemaExpansionMode = existingTableSchemaExpansionMode;
         this.rpcTimeout = rpcTimeout;
+        this.capturedTables = capturedTables;
     }
 
     @Override
@@ -94,6 +120,7 @@ public class SchemaOperatorFactory extends SimpleOperatorFactory<Event>
                 routeMode,
                 schemaChangeBehavior,
                 existingTableSchemaExpansionMode,
-                rpcTimeout);
+                rpcTimeout,
+                capturedTables);
     }
 }

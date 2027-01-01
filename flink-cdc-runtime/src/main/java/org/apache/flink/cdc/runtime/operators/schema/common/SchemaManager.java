@@ -36,6 +36,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -103,6 +104,17 @@ public class SchemaManager {
 
     public final Set<TableId> getAllOriginalTables() {
         return originalSchemas.keySet();
+    }
+
+    public final Set<TableId> getAllEvolvedTables() {
+        return evolvedSchemas.keySet();
+    }
+
+    /** Removes all schema versions of the given tables. */
+    public final void removeAll(
+            Collection<TableId> originalTableIds, Collection<TableId> evolvedTableIds) {
+        originalTableIds.forEach(originalSchemas::remove);
+        evolvedTableIds.forEach(evolvedSchemas::remove);
     }
 
     /** Get the latest evolved schema of the specified table. */

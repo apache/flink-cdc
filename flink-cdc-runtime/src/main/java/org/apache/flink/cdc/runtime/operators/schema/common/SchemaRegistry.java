@@ -64,6 +64,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Collectors;
 
 import static org.apache.flink.cdc.runtime.operators.schema.common.CoordinationResponseUtils.wrap;
 
@@ -109,6 +110,9 @@ public abstract class SchemaRegistry implements OperatorCoordinator, Coordinatio
     protected transient TableIdRouter router;
     protected transient ExistingTableSchemaExpander existingTableSchemaExpander;
 
+    /** Tables that the data source captures, or {@code null} if the data source cannot tell. */
+    @Nullable protected final Set<TableId> capturedTables;
+
     private final Object lifecycleLock = new Object();
     private volatile boolean resetting;
     private volatile long generation;
@@ -123,6 +127,30 @@ public abstract class SchemaRegistry implements OperatorCoordinator, Coordinatio
             SchemaChangeBehavior schemaChangeBehavior,
             ExistingTableSchemaExpansionMode existingTableSchemaExpansionMode,
             Duration rpcTimeout) {
+        this(
+                context,
+                operatorName,
+                coordinatorExecutor,
+                metadataApplier,
+                routingRules,
+                routeMode,
+                schemaChangeBehavior,
+                existingTableSchemaExpansionMode,
+                rpcTimeout,
+                null);
+    }
+
+    protected SchemaRegistry(
+            OperatorCoordinator.Context context,
+            String operatorName,
+            ExecutorService coordinatorExecutor,
+            MetadataApplier metadataApplier,
+            List<RouteRule> routingRules,
+            RouteMode routeMode,
+            SchemaChangeBehavior schemaChangeBehavior,
+            ExistingTableSchemaExpansionMode existingTableSchemaExpansionMode,
+            Duration rpcTimeout,
+            @Nullable Set<TableId> capturedTables) {
         this.context = context;
         this.operatorName = operatorName;
         this.coordinatorExecutor = coordinatorExecutor;
@@ -132,6 +160,7 @@ public abstract class SchemaRegistry implements OperatorCoordinator, Coordinatio
         this.rpcTimeout = rpcTimeout;
         this.behavior = schemaChangeBehavior;
         this.existingTableSchemaExpansionMode = existingTableSchemaExpansionMode;
+        this.capturedTables = capturedTables;
     }
 
     // ---------------
@@ -426,6 +455,7 @@ public abstract class SchemaRegistry implements OperatorCoordinator, Coordinatio
             restore(checkpointData);
         }
         initializeBaseRuntimeState();
+        pruneUncapturedTables();
         initialize();
         synchronized (lifecycleLock) {
             resetting = false;
@@ -435,6 +465,42 @@ public abstract class SchemaRegistry implements OperatorCoordinator, Coordinatio
     // ---------------------------
     // Utility functions
     // ---------------------------
+    /**
+     * Drops the schema state of tables that the data source no longer captures. Without this, a
+     * table removed from the pipeline and added back later would keep its recorded schema, and the
+     * {@code CreateTableEvent} of its new snapshot would be treated as redundant.
+     */
+    private void pruneUncapturedTables() {
+        // A data source that captures nothing is unexpected, so keep the state untouched.
+        if (capturedTables == null || capturedTables.isEmpty()) {
+            return;
+        }
+        Set<TableId> obsoleteOriginalTables =
+                schemaManager.getAllOriginalTables().stream()
+                        .filter(tableId -> !capturedTables.contains(tableId))
+                        .collect(Collectors.toSet());
+
+        // An evolved schema is keyed by the routed sink table in the regular topology, and by the
+        // upstream table in the distributed topology, so keep both kinds of keys alive.
+        Set<TableId> liveEvolvedTables =
+                capturedTables.stream()
+                        .flatMap(tableId -> router.route(tableId).stream())
+                        .collect(Collectors.toSet());
+        liveEvolvedTables.addAll(capturedTables);
+        Set<TableId> obsoleteEvolvedTables =
+                schemaManager.getAllEvolvedTables().stream()
+                        .filter(tableId -> !liveEvolvedTables.contains(tableId))
+                        .collect(Collectors.toSet());
+
+        if (!obsoleteOriginalTables.isEmpty() || !obsoleteEvolvedTables.isEmpty()) {
+            LOG.info(
+                    "Dropping schema state of tables that are no longer captured: original {}, evolved {}",
+                    obsoleteOriginalTables,
+                    obsoleteEvolvedTables);
+            schemaManager.removeAll(obsoleteOriginalTables, obsoleteEvolvedTables);
+        }
+    }
+
     /**
      * Run a time-consuming task in given {@link ExecutorService}. All overridable functions have
      * been wrapped inside already, so there's no need to call this method again. However, if you're

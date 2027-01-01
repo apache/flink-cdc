@@ -19,6 +19,7 @@ package org.apache.flink.cdc.connectors.oracle.source;
 
 import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.cdc.common.configuration.Configuration;
+import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.source.DataSource;
 import org.apache.flink.cdc.common.source.EventSourceProvider;
 import org.apache.flink.cdc.common.source.FlinkSourceProvider;
@@ -36,6 +37,8 @@ import org.apache.flink.table.types.DataType;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -78,6 +81,15 @@ public class OracleDataSource implements DataSource, SupportsReadingMetadata {
                 new OracleTableSourceReader(
                         configFactory, deserializer, offsetFactory, oracleDialect);
         return FlinkSourceProvider.of(oracleChangeEventSource);
+    }
+
+    @Override
+    public Optional<Set<TableId>> getCapturedTables() {
+        return Optional.of(
+                new OracleDialect()
+                        .discoverDataCollections(sourceConfig).stream()
+                                .map(tableId -> TableId.tableId(tableId.schema(), tableId.table()))
+                                .collect(Collectors.toSet()));
     }
 
     @Override

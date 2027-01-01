@@ -102,6 +102,28 @@ public class SqlServerMetadataAccessorITCase extends SqlServerTestBase {
     }
 
     @Test
+    public void testGetCapturedTables() {
+        SqlServerDataSource dataSource =
+                new SqlServerDataSource(
+                        (SqlServerSourceConfigFactory)
+                                new SqlServerSourceConfigFactory()
+                                        .hostname(MSSQL_SERVER_CONTAINER.getHost())
+                                        .port(
+                                                MSSQL_SERVER_CONTAINER.getMappedPort(
+                                                        MS_SQL_SERVER_PORT))
+                                        .username(MSSQL_SERVER_CONTAINER.getUsername())
+                                        .password(MSSQL_SERVER_CONTAINER.getPassword())
+                                        .databaseList(DATABASE_NAME)
+                                        .tableList("dbo.full_types", "dbo.time_types")
+                                        .serverTimeZone("UTC"));
+
+        assertThat(dataSource.getCapturedTables().get())
+                .containsExactlyInAnyOrder(
+                        TableId.tableId(DATABASE_NAME, "dbo", "full_types"),
+                        TableId.tableId(DATABASE_NAME, "dbo", "time_types"));
+    }
+
+    @Test
     public void testListTablesFiltersBySchemaName() throws Exception {
         try (Connection connection = getJdbcConnection();
                 Statement statement = connection.createStatement()) {

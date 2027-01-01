@@ -18,6 +18,7 @@
 package org.apache.flink.cdc.runtime.operators.schema.regular;
 
 import org.apache.flink.cdc.common.annotation.Internal;
+import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.pipeline.ExistingTableSchemaExpansionMode;
 import org.apache.flink.cdc.common.pipeline.RouteMode;
 import org.apache.flink.cdc.common.pipeline.SchemaChangeBehavior;
@@ -27,8 +28,11 @@ import org.apache.flink.cdc.runtime.operators.schema.common.CoordinatorExecutorT
 import org.apache.flink.runtime.jobgraph.OperatorID;
 import org.apache.flink.runtime.operators.coordination.OperatorCoordinator;
 
+import javax.annotation.Nullable;
+
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -45,6 +49,7 @@ public class SchemaCoordinatorProvider implements OperatorCoordinator.Provider {
     private final SchemaChangeBehavior schemaChangeBehavior;
     private final ExistingTableSchemaExpansionMode existingTableSchemaExpansionMode;
     private final Duration rpcTimeout;
+    @Nullable private final Set<TableId> capturedTables;
 
     public SchemaCoordinatorProvider(
             OperatorID operatorID,
@@ -74,6 +79,28 @@ public class SchemaCoordinatorProvider implements OperatorCoordinator.Provider {
             SchemaChangeBehavior schemaChangeBehavior,
             ExistingTableSchemaExpansionMode existingTableSchemaExpansionMode,
             Duration rpcTimeout) {
+        this(
+                operatorID,
+                operatorName,
+                metadataApplier,
+                routingRules,
+                routeMode,
+                schemaChangeBehavior,
+                existingTableSchemaExpansionMode,
+                rpcTimeout,
+                null);
+    }
+
+    public SchemaCoordinatorProvider(
+            OperatorID operatorID,
+            String operatorName,
+            MetadataApplier metadataApplier,
+            List<RouteRule> routingRules,
+            RouteMode routeMode,
+            SchemaChangeBehavior schemaChangeBehavior,
+            ExistingTableSchemaExpansionMode existingTableSchemaExpansionMode,
+            Duration rpcTimeout,
+            @Nullable Set<TableId> capturedTables) {
         this.operatorID = operatorID;
         this.operatorName = operatorName;
         this.metadataApplier = metadataApplier;
@@ -82,6 +109,7 @@ public class SchemaCoordinatorProvider implements OperatorCoordinator.Provider {
         this.schemaChangeBehavior = schemaChangeBehavior;
         this.existingTableSchemaExpansionMode = existingTableSchemaExpansionMode;
         this.rpcTimeout = rpcTimeout;
+        this.capturedTables = capturedTables;
     }
 
     @Override
@@ -105,6 +133,7 @@ public class SchemaCoordinatorProvider implements OperatorCoordinator.Provider {
                 routeMode,
                 schemaChangeBehavior,
                 existingTableSchemaExpansionMode,
-                rpcTimeout);
+                rpcTimeout,
+                capturedTables);
     }
 }
