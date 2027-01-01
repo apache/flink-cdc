@@ -432,7 +432,6 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                         StarRocksContainer.STARROCKS_TABLE_NAME);
 
         runJobWithEvents(generateAlterColumnTypeEvents(tableId));
-        waitAlterDone(tableId, 60000L);
         List<String> actual = inspectTableSchema(tableId);
 
         List<String> expected =
@@ -442,6 +441,38 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                         "name | varchar(57) | YES | false | null");
 
         assertEqualsInOrder(expected, actual);
+    }
+
+    @Test
+    void testWideningBinaryColumnsDoesNotNarrowConnectorCreatedColumns() throws Exception {
+        TableId tableId =
+                TableId.tableId(
+                        StarRocksContainer.STARROCKS_DATABASE_NAME,
+                        StarRocksContainer.STARROCKS_TABLE_NAME);
+        Schema schema =
+                Schema.newBuilder()
+                        .column(new PhysicalColumn("id", DataTypes.INT().notNull(), null))
+                        .column(new PhysicalColumn("payload", DataTypes.VARBINARY(17), "bytes"))
+                        .column(new PhysicalColumn("digest", DataTypes.BINARY(17), null))
+                        .column(new PhysicalColumn("label", DataTypes.VARCHAR(10), null))
+                        .primaryKey("id")
+                        .build();
+        Map<String, DataType> changes = new LinkedHashMap<>();
+        changes.put("payload", DataTypes.VARBINARY(32));
+        changes.put("digest", DataTypes.BINARY(32));
+        changes.put("label", DataTypes.VARCHAR(20));
+
+        runJobWithEvents(
+                List.of(
+                        new CreateTableEvent(tableId, schema),
+                        new AlterColumnTypeEvent(tableId, changes)));
+
+        Assertions.assertThat(inspectTableSchema(tableId))
+                .containsExactly(
+                        "id | int | NO | true | null",
+                        "payload | varbinary | YES | false | null",
+                        "digest | varbinary | YES | false | null",
+                        "label | varchar(60) | YES | false | null");
     }
 
     @Test
@@ -952,17 +983,10 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
         typeMapping.put("special_default", DataTypes.VARCHAR(19));
         typeMapping.put("no_default", DataTypes.VARCHAR(19));
 
-        // StarRocks runs schema changes asynchronously, so apply one column per job and wait for
-        // each MODIFY COLUMN to finish before submitting the next one.
-        for (Map.Entry<String, DataType> entry : typeMapping.entrySet()) {
-            runJobWithEvents(
-                    Arrays.asList(
-                            new CreateTableEvent(tableId, schema),
-                            new AlterColumnTypeEvent(
-                                    tableId,
-                                    Collections.singletonMap(entry.getKey(), entry.getValue()))));
-            waitAlterDone(tableId, 60000L);
-        }
+        runJobWithEvents(
+                Arrays.asList(
+                        new CreateTableEvent(tableId, schema),
+                        new AlterColumnTypeEvent(tableId, typeMapping)));
 
         List<String> actual = inspectTableSchema(tableId);
         List<String> expected =
@@ -1004,7 +1028,6 @@ class StarRocksMetadataApplierITCase extends StarRocksSinkTestBase {
                         new CreateTableEvent(tableId, schema),
                         new AlterColumnTypeEvent(
                                 tableId, Collections.singletonMap("B", DataTypes.VARCHAR(19)))));
-        waitAlterDone(tableId, 60000L);
 
         Assertions.assertThat(inspectTableSchema(tableId))
                 .containsExactly(

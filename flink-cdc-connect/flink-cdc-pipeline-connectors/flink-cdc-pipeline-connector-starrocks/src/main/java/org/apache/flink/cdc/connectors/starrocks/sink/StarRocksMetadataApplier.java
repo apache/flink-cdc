@@ -358,6 +358,11 @@ public class StarRocksMetadataApplier implements MetadataApplier {
             TableId tableId = event.tableId();
             Map<String, DataType> typeMapping = event.getTypeMapping();
 
+            if (typeMapping.isEmpty()) {
+                return;
+            }
+
+            List<StarRocksColumn> columns = new ArrayList<>();
             for (Map.Entry<String, DataType> entry : typeMapping.entrySet()) {
                 StarRocksColumn.Builder builder =
                         new StarRocksColumn.Builder().setColumnName(entry.getKey());
@@ -366,9 +371,13 @@ public class StarRocksMetadataApplier implements MetadataApplier {
                         false,
                         builder,
                         tableCreateConfig.getUnicodeCharMaxBytes());
-                catalog.alterColumnType(
-                        tableId.getSchemaName(), tableId.getTableName(), builder.build());
+                columns.add(builder.build());
             }
+            catalog.alterColumnTypes(
+                    tableId.getSchemaName(),
+                    tableId.getTableName(),
+                    columns,
+                    schemaChangeConfig.getTimeoutSecond());
         } catch (Exception e) {
             throw new SchemaEvolveException(event, "fail to apply alter column type event", e);
         }
