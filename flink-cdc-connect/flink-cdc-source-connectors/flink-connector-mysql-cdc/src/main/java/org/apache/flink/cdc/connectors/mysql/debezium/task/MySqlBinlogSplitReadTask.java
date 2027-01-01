@@ -94,6 +94,11 @@ public class MySqlBinlogSplitReadTask extends MySqlStreamingChangeEventSource {
         if (errorHandler.getProducerThrowable() != null || !eventFilter.test(event)) {
             return;
         }
+        // Nobody polls the queue after the end of a bounded read. Further events could fill it and
+        // block this thread, so that the binlog client cannot disconnect.
+        if (!context.isRunning() && isBoundedRead()) {
+            return;
+        }
         super.handleEvent(partition, offsetContext, event);
         // check do we need to stop for read binlog for snapshot split.
         if (isBoundedRead() && errorHandler.getProducerThrowable() == null) {

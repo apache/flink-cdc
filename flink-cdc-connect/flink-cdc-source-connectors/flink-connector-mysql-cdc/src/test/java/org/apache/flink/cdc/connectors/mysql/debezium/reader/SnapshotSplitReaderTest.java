@@ -47,6 +47,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.apache.flink.cdc.connectors.mysql.testutils.MetricsUtils.getMySqlSplitEnumeratorContext;
 
@@ -638,6 +639,67 @@ class SnapshotSplitReaderTest extends MySqlSourceTestBase {
                         mySqlSplits.size(),
                         dataType,
                         snapshotHooks);
+        assertEqualsInAnyOrder(Arrays.asList(expected), actual);
+    }
+
+    @Test
+    void testManyBinlogEventsAfterHighWatermark() throws Exception {
+        String tableName = "customers_even_dist";
+        String tableId = customerDatabase.getDatabaseName() + "." + tableName;
+        MySqlSourceConfig sourceConfig = getConfig(customerDatabase, new String[] {tableName}, 4);
+        StatefulTaskContext statefulTaskContext =
+                new StatefulTaskContext(sourceConfig, binaryLogClient, mySqlConnection);
+
+        // Hook to make highWatermark > lowWatermark, enforcing backfill phase
+        SnapshotPhaseHooks snapshotHooks = new SnapshotPhaseHooks();
+        snapshotHooks.setPreHighWatermarkAction(
+                (mySqlConnection, split) -> {
+                    if (split.splitId().equals(tableId + ":0")) {
+                        mySqlConnection.execute(
+                                "UPDATE " + tableId + " SET address = 'Hangzhou' WHERE id = 101");
+                        mySqlConnection.commit();
+                    }
+                });
+        // More events than the queue of the split can hold
+        String[] changingDataSql =
+                IntStream.range(0, 1000)
+                        .mapToObj(
+                                i ->
+                                        String.format(
+                                                "UPDATE %s SET address = '%d' WHERE id = 101",
+                                                tableId, i))
+                        .toArray(String[]::new);
+        snapshotHooks.setPostHighWatermarkAction(
+                (mySqlConnection, split) -> {
+                    if (split.splitId().equals(tableId + ":0")) {
+                        mySqlConnection.execute(changingDataSql);
+                        mySqlConnection.commit();
+                    }
+                });
+
+        final DataType dataType =
+                DataTypes.ROW(
+                        DataTypes.FIELD("id", DataTypes.BIGINT()),
+                        DataTypes.FIELD("name", DataTypes.STRING()),
+                        DataTypes.FIELD("address", DataTypes.STRING()),
+                        DataTypes.FIELD("phone_number", DataTypes.STRING()));
+        List<MySqlSplit> mySqlSplits = getMySqlSplits(sourceConfig);
+
+        String[] expected =
+                new String[] {
+                    "+I[101, user_1, Hangzhou, 123567891234]",
+                    "+I[102, user_2, Shanghai, 123567891234]",
+                    "+I[103, user_3, Shanghai, 123567891234]",
+                    "+I[104, user_4, Shanghai, 123567891234]",
+                    "+I[105, user_5, Shanghai, 123567891234]",
+                    "+I[106, user_6, Shanghai, 123567891234]",
+                    "+I[107, user_7, Shanghai, 123567891234]",
+                    "+I[108, user_8, Shanghai, 123567891234]"
+                };
+
+        List<String> actual =
+                readTableSnapshotSplits(
+                        mySqlSplits, statefulTaskContext, 2, dataType, snapshotHooks);
         assertEqualsInAnyOrder(Arrays.asList(expected), actual);
     }
 
