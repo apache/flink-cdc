@@ -43,11 +43,14 @@ import org.apache.flink.cdc.connectors.mysql.testutils.UniqueDatabase;
 import org.apache.flink.core.testutils.CommonTestUtils;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.types.DataType;
+import org.apache.flink.util.function.ThrowingConsumer;
 
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.github.shyiko.mysql.binlog.event.Event;
+import com.github.shyiko.mysql.binlog.event.EventData;
 import com.github.shyiko.mysql.binlog.event.EventHeaderV4;
 import com.github.shyiko.mysql.binlog.event.EventType;
+import com.github.shyiko.mysql.binlog.event.QueryEventData;
 import com.github.shyiko.mysql.binlog.event.TableMapEventData;
 import com.github.shyiko.mysql.binlog.event.WriteRowsEventData;
 import io.debezium.DebeziumException;
@@ -58,6 +61,7 @@ import io.debezium.connector.mysql.MySqlPartition;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.relational.TableId;
+import io.debezium.relational.history.HistoryRecord;
 import io.debezium.relational.history.TableChanges;
 import io.debezium.relational.history.TableChanges.TableChange;
 import org.apache.kafka.connect.data.Struct;
@@ -70,6 +74,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.lifecycle.Startables;
 
 import java.sql.Connection;
@@ -87,7 +92,6 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -1304,6 +1308,76 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
         }
     }
 
+    @ParameterizedTest(name = "targetSchemaKnown = {0}, mode = {1}")
+    @CsvSource({"true,fail", "false,fail", "false,warn", "false,skip", "false,ignore"})
+    void testCreateTableLikeIfNotExistsPreservesOriginalSchema(
+            boolean targetSchemaKnown, String mode) throws Exception {
+        customerDatabase.createAndInitialize();
+        try (Connection connection = customerDatabase.getJdbcConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE orders_1 (id INT PRIMARY KEY)");
+            statement.execute("CREATE TABLE other_template (id INT PRIMARY KEY, b INT, a INT)");
+            statement.execute("CREATE TABLE orders_template (id INT PRIMARY KEY, a INT, b INT)");
+            Properties props = new Properties();
+            props.setProperty("resolve.create.table.like.schema", "true");
+            props.setProperty("inconsistent.schema.handling.mode", mode);
+            MySqlSourceConfig config =
+                    getConfigFactory(
+                                    MYSQL_CONTAINER,
+                                    customerDatabase,
+                                    new String[] {"orders_[0-9]+"},
+                                    false)
+                            .startupOptions(StartupOptions.latest())
+                            .debeziumProperties(props)
+                            .createConfig(0);
+            binaryLogClient = DebeziumUtils.createBinaryClient(config.getDbzConfiguration());
+            mySqlConnection = DebeziumUtils.createMySqlConnection(config);
+            BinlogSplitReader reader = createBinlogReader(config);
+            try {
+                reader.submitSplit(createBinlogSplit(config));
+                statement.execute("INSERT INTO orders_1 VALUES (1)");
+                waitForOrder(reader, 1);
+
+                // An inline comment prevents the first DDL from triggering the template lookup.
+                statement.execute(
+                        targetSchemaKnown
+                                ? "CREATE TABLE orders_2 LIKE other_template"
+                                : "CREATE TABLE orders_2 LIKE /* original */ other_template");
+                // MySQL keeps the original column order (id, b, a).
+                statement.execute("CREATE TABLE IF NOT EXISTS orders_2 LIKE orders_template");
+                statement.execute("INSERT INTO orders_2 (id, a, b) VALUES (3, 11, 22)");
+                statement.execute("INSERT INTO orders_1 VALUES (4)");
+
+                if (!targetSchemaKnown && "fail".equals(mode)) {
+                    assertThatThrownBy(() -> waitForOrder(reader, 4))
+                            .rootCause()
+                            .isInstanceOf(DebeziumException.class)
+                            .hasMessageContaining("orders_2 whose schema isn't known");
+                    return;
+                }
+                List<SourceRecord> records = new ArrayList<>();
+                CommonTestUtils.waitUtil(
+                        () ->
+                                records.addAll(
+                                        pollRecordsFromReader(
+                                                reader, RecordUtils::isDataChangeRecord)),
+                        DEFAULT_TIMEOUT,
+                        "Timed out waiting for the first row after IF NOT EXISTS");
+                Struct after = ((Struct) records.get(0).value()).getStruct("after");
+                if (targetSchemaKnown) {
+                    assertThat(after.getInt32("id")).isEqualTo(3);
+                    assertThat(after.getInt32("a")).isEqualTo(11);
+                    assertThat(after.getInt32("b")).isEqualTo(22);
+                } else {
+                    // Non-fatal modes must skip the unknown row and continue with orders_1.
+                    assertThat(after.getInt32("id")).isEqualTo(4);
+                }
+            } finally {
+                reader.close();
+            }
+        }
+    }
+
     private void waitForOrder(BinlogSplitReader reader, int id) throws Exception {
         CommonTestUtils.waitUtil(
                 () ->
@@ -1318,11 +1392,258 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
                 "Timed out waiting for order " + id);
     }
 
+    @ParameterizedTest(name = "quoteShowCreate = {0}, storeOnlyCapturedTablesDdl = {1}")
+    @CsvSource({"0, false", "1, false", "1, true"})
+    void testResolveCreateTableLike(int quoteShowCreate, boolean storeOnlyCapturedTablesDdl)
+            throws Exception {
+        Properties props = new Properties();
+        props.setProperty("resolve.create.table.like.schema", "true");
+        props.setProperty(
+                "database.history.store.only.captured.tables.ddl",
+                String.valueOf(storeOnlyCapturedTablesDdl));
+        withRunningBinlogReader(
+                BinlogOffset.ofNonStopping(),
+                mock(SignalEventDispatcher.class),
+                props,
+                context -> {
+                    context.getConnection()
+                            .execute("SET SESSION sql_quote_show_create = " + quoteShowCreate);
+                    String database = customerDatabase.getDatabaseName();
+                    TableId target = new TableId(database, null, "customers_new");
+                    TableId template = new TableId(database, null, "prefix_customers");
+                    // Only the template exists in MySQL. The target exists solely in the binlog.
+                    emitQuery(
+                            "/* trace */ /* shard */ CREATE TABLE `customers_new` LIKE `"
+                                    + database
+                                    + "`.`prefix_customers` /* audit */;");
+                    assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                    assertThat(context.getDatabaseSchema().tableFor(template)).isNull();
+                    assertThat(context.getDatabaseSchema().tableFor(target).primaryKeyColumnNames())
+                            .containsExactly("id");
+                    HistoryRecord history =
+                            RecordUtils.getHistoryRecord(
+                                    context.getQueue().poll().get(0).getRecord());
+                    assertThat(history.document().getString(HistoryRecord.Fields.DDL_STATEMENTS))
+                            .contains("customers_new", "DEFAULT 'flink'")
+                            .doesNotContain("prefix_customers");
+                    emitTableMap("customers_new", 200);
+                    assertThat(context.getDatabaseSchema().getTableId(42L)).isEqualTo(target);
+                });
+    }
+
+    @Test
+    void testPreserveDatabaseDdlAndHandleCrossDatabaseAndInMemoryTemplates() throws Exception {
+        UniqueDatabase referenceDatabase =
+                new UniqueDatabase(MYSQL_CONTAINER, "customer", TEST_USER, TEST_PASSWORD);
+        referenceDatabase.createAndInitialize();
+        try {
+            Properties props = new Properties();
+            props.setProperty("resolve.create.table.like.schema", "true");
+            props.setProperty("database.history.store.only.captured.tables.ddl", "false");
+            withRunningBinlogReader(
+                    BinlogOffset.ofNonStopping(),
+                    mock(SignalEventDispatcher.class),
+                    props,
+                    context -> {
+                        String database = customerDatabase.getDatabaseName();
+                        TableId target = new TableId(database, null, "customers_new");
+                        TableId crossDbTemplate =
+                                new TableId(
+                                        referenceDatabase.getDatabaseName(),
+                                        null,
+                                        "prefix_customers");
+
+                        // 1) Genuine database-level DDL must not be dropped when storing all DDL.
+                        String alterDbSql =
+                                "ALTER DATABASE `" + database + "` CHARACTER SET utf8mb4";
+                        emitQuery(alterDbSql);
+                        assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                        HistoryRecord alterDbHistory =
+                                RecordUtils.getHistoryRecord(
+                                        context.getQueue().poll().get(0).getRecord());
+                        assertThat(
+                                        alterDbHistory
+                                                .document()
+                                                .getString(HistoryRecord.Fields.DDL_STATEMENTS))
+                                .isEqualTo(alterDbSql);
+
+                        // 2) Cross-database missing template under default false ([DATABASE] path).
+                        emitQuery(
+                                "CREATE TABLE `customers_new` LIKE `"
+                                        + referenceDatabase.getDatabaseName()
+                                        + "`.`prefix_customers`");
+                        assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                        assertThat(context.getDatabaseSchema().tableFor(crossDbTemplate)).isNull();
+                        assertThat(
+                                        context.getDatabaseSchema()
+                                                .tableFor(target)
+                                                .primaryKeyColumnNames())
+                                .containsExactly("id");
+                        HistoryRecord createHistory =
+                                RecordUtils.getHistoryRecord(
+                                        context.getQueue().poll().get(0).getRecord());
+                        assertThat(
+                                        createHistory
+                                                .document()
+                                                .getString(HistoryRecord.Fields.DDL_STATEMENTS))
+                                .contains("customers_new")
+                                .doesNotContain("prefix_customers");
+
+                        // 3) Repeating CREATE TABLE IF NOT EXISTS when target is already in memory.
+                        emitQuery(
+                                "CREATE TABLE IF NOT EXISTS `customers_new` LIKE `"
+                                        + referenceDatabase.getDatabaseName()
+                                        + "`.`prefix_customers`");
+                        assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                        context.getQueue().poll();
+                        assertThat(
+                                        context.getDatabaseSchema()
+                                                .tableFor(target)
+                                                .primaryKeyColumnNames())
+                                .containsExactly("id");
+
+                        // 4) Drop target and recreate LIKE a captured template already in memory.
+                        emitQuery("DROP TABLE `customers_new`");
+                        context.getQueue().poll();
+                        assertThat(context.getDatabaseSchema().tableFor(target)).isNull();
+
+                        emitQuery("CREATE TABLE `customers_new` LIKE `customers`");
+                        assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                        context.getQueue().poll();
+                        assertThat(
+                                        context.getDatabaseSchema()
+                                                .tableFor(target)
+                                                .primaryKeyColumnNames())
+                                .containsExactly("id");
+                        emitTableMap("customers_new", 200);
+                        assertThat(context.getDatabaseSchema().getTableId(42L)).isEqualTo(target);
+                    });
+        } finally {
+            referenceDatabase.dropDatabase();
+        }
+    }
+
+    @Test
+    void testResolveCreateTableLikeWithSpacedDotAndSameNamedLocalTable() throws Exception {
+        UniqueDatabase referenceDatabase =
+                new UniqueDatabase(MYSQL_CONTAINER, "customer", TEST_USER, TEST_PASSWORD);
+        referenceDatabase.createAndInitialize();
+        try {
+            Properties props = new Properties();
+            props.setProperty("resolve.create.table.like.schema", "true");
+            withRunningBinlogReader(
+                    BinlogOffset.ofNonStopping(),
+                    mock(SignalEventDispatcher.class),
+                    props,
+                    context -> {
+                        String database = customerDatabase.getDatabaseName();
+                        String refDbName = referenceDatabase.getDatabaseName();
+                        try (Connection conn = customerDatabase.getJdbcConnection();
+                                Statement stmt = conn.createStatement()) {
+                            // Uncached local table sharing the exact name of the remote database.
+                            stmt.execute(
+                                    "CREATE TABLE `" + refDbName + "` (wrong_id INT PRIMARY KEY)");
+                        }
+                        TableId localDecoy = new TableId(database, null, refDbName);
+                        TableId target = new TableId(database, null, "customers_new");
+
+                        emitQuery(
+                                "CREATE TABLE `customers_new` LIKE `"
+                                        + refDbName
+                                        + "` . prefix_customers");
+                        assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                        assertThat(context.getDatabaseSchema().tableFor(localDecoy)).isNull();
+                        assertThat(
+                                        context.getDatabaseSchema()
+                                                .tableFor(target)
+                                                .primaryKeyColumnNames())
+                                .containsExactly("id");
+                        assertThat(
+                                        context
+                                                .getDatabaseSchema()
+                                                .tableFor(target)
+                                                .columns()
+                                                .stream()
+                                                .map(io.debezium.relational.Column::name))
+                                .contains("id", "name")
+                                .doesNotContain("wrong_id");
+                    });
+        } finally {
+            referenceDatabase.dropDatabase();
+        }
+    }
+
+    @Test
+    void testResolveCreateTableLikeAfterJdbcDisconnect() throws Exception {
+        Properties props = new Properties();
+        props.setProperty("resolve.create.table.like.schema", "true");
+        withRunningBinlogReader(
+                BinlogOffset.ofNonStopping(),
+                mock(SignalEventDispatcher.class),
+                props,
+                context -> {
+                    // Terminate only the reader's JDBC session, leaving its binlog client live.
+                    long id =
+                            context.getConnection()
+                                    .queryAndMap(
+                                            "SELECT CONNECTION_ID()",
+                                            rs -> {
+                                                rs.next();
+                                                return rs.getLong(1);
+                                            });
+                    try (Connection other = customerDatabase.getJdbcConnection();
+                            Statement statement = other.createStatement()) {
+                        statement.execute("KILL CONNECTION " + id);
+                    }
+                    assertThat(context.getConnection().isConnected()).isTrue();
+                    emitQuery("CREATE TABLE customers_new LIKE prefix_customers");
+                    assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                    emitTableMap("customers_new", 200);
+                    assertThat(context.getDatabaseSchema().getTableId(42L))
+                            .isEqualTo(
+                                    new TableId(
+                                            customerDatabase.getDatabaseName(),
+                                            null,
+                                            "customers_new"));
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fail", "warn", "skip", "ignore"})
+    void testCreateTableLikeLookupFailure(String mode) throws Exception {
+        Properties props = new Properties();
+        props.setProperty("resolve.create.table.like.schema", "true");
+        props.setProperty("inconsistent.schema.handling.mode", mode);
+        withRunningBinlogReader(
+                BinlogOffset.ofNonStopping(),
+                mock(SignalEventDispatcher.class),
+                props,
+                context -> {
+                    emitQuery("CREATE TABLE excluded LIKE missing_template");
+                    assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                    emitQuery("CREATE TABLE customers_new LIKE missing_template");
+                    assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                    // A missing template is only fatal when an unknown table is actually read.
+                    emitTableMap("customers_new", 200);
+                    if ("fail".equals(mode)) {
+                        assertThat(context.getErrorHandler().getProducerThrowable())
+                                .hasRootCauseInstanceOf(DebeziumException.class)
+                                .hasStackTraceContaining("customers_new whose schema isn't known");
+                    } else {
+                        assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                        emitTableMap("customers", 300);
+                        assertThat(context.getDatabaseSchema().getTableId(42L).table())
+                                .isEqualTo("customers");
+                    }
+                });
+    }
+
     @Test
     void testBinlogOffsetDoesNotAdvanceAfterFailure() throws Exception {
         withRunningBinlogReader(
                 BinlogOffset.ofNonStopping(),
                 mock(SignalEventDispatcher.class),
+                new Properties(),
                 context -> {
                     failOnUnknownTable(context);
                     Map<String, ?> failedOffset =
@@ -1340,6 +1661,7 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
         withRunningBinlogReader(
                 end,
                 signals,
+                new Properties(),
                 context -> {
                     failOnUnknownTable(context);
                     assertThat(
@@ -1352,13 +1674,21 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
     }
 
     private void withRunningBinlogReader(
-            BinlogOffset end, SignalEventDispatcher signals, Consumer<StatefulTaskContext> action)
+            BinlogOffset end,
+            SignalEventDispatcher signals,
+            Properties properties,
+            ThrowingConsumer<StatefulTaskContext, Exception> action)
             throws Exception {
         customerDatabase.createAndInitialize();
         MySqlSourceConfig config =
-                getConfig(
-                        StartupOptions.specificOffset("bin.000001", 4),
-                        new String[] {"customers", "customers_new"});
+                getConfigFactory(
+                                MYSQL_CONTAINER,
+                                customerDatabase,
+                                new String[] {"customers", "customers_new"},
+                                false)
+                        .startupOptions(StartupOptions.specificOffset("bin.000001", 4))
+                        .debeziumProperties(properties)
+                        .createConfig(0);
         // execute() registers the listeners before connect() and removes them when it exits.
         // Signal readiness without opening a socket or starting a keepalive thread.
         CountDownLatch connected = new CountDownLatch(1);
@@ -1415,15 +1745,26 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
         assertThat(context.getOffsetContext().getOffset().get("pos")).isEqualTo(100L);
     }
 
+    private void emitQuery(String sql) {
+        QueryEventData data = new QueryEventData();
+        data.setDatabase(customerDatabase.getDatabaseName());
+        data.setSql(sql);
+        emitEvent(EventType.QUERY, data, 100);
+    }
+
     private void emitTableMap(String table, long nextPosition) {
-        EventHeaderV4 header = new EventHeaderV4();
-        header.setEventType(EventType.TABLE_MAP);
-        header.setEventLength(40);
-        header.setNextPosition(nextPosition);
         TableMapEventData data = new TableMapEventData();
         data.setDatabase(customerDatabase.getDatabaseName());
         data.setTable(table);
         data.setTableId(42L);
+        emitEvent(EventType.TABLE_MAP, data, nextPosition);
+    }
+
+    private void emitEvent(EventType type, EventData data, long nextPosition) {
+        EventHeaderV4 header = new EventHeaderV4();
+        header.setEventType(type);
+        header.setEventLength(40);
+        header.setNextPosition(nextPosition);
         Event event = new Event(header, data);
         List<BinaryLogClient.EventListener> listeners = binaryLogClient.getEventListeners();
         assertThat(listeners).isNotEmpty();
