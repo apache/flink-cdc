@@ -100,4 +100,9 @@ public class IncrementalSourceReaderWithCommit extends IncrementalSourceReader {
             maxCompletedCheckpointId = checkpointId;
         }
     }
+
+    @Override
+    public void notifyCheckpointAborted(long checkpointId) {
+        lastCheckpointOffsets.remove(checkpointId);
+    }
 }
