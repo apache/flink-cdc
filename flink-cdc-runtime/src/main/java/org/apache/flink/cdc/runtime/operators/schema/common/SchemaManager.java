@@ -36,6 +36,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -68,20 +69,32 @@ public class SchemaManager {
     private final Map<TableId, SortedMap<Integer, Schema>> evolvedSchemas;
 
     public SchemaManager() {
-        this(new ConcurrentHashMap<>(), new ConcurrentHashMap<>(), SchemaChangeBehavior.EVOLVE);
+        this(SchemaChangeBehavior.EVOLVE);
     }
 
     public SchemaManager(SchemaChangeBehavior schemaChangeBehavior) {
-        this(new ConcurrentHashMap<>(), new ConcurrentHashMap<>(), schemaChangeBehavior);
+        this(Collections.emptyMap(), Collections.emptyMap(), schemaChangeBehavior);
     }
 
     public SchemaManager(
             Map<TableId, SortedMap<Integer, Schema>> originalSchemas,
             Map<TableId, SortedMap<Integer, Schema>> evolvedSchemas,
             SchemaChangeBehavior behavior) {
-        this.evolvedSchemas = new ConcurrentHashMap<>(evolvedSchemas);
-        this.originalSchemas = new ConcurrentHashMap<>(originalSchemas);
+        this.evolvedSchemas = copySchemas(evolvedSchemas);
+        this.originalSchemas = copySchemas(originalSchemas);
         this.behavior = behavior;
+    }
+
+    private static Map<TableId, SortedMap<Integer, Schema>> copySchemas(
+            Map<TableId, SortedMap<Integer, Schema>> schemas) {
+        Map<TableId, SortedMap<Integer, Schema>> copy = new ConcurrentHashMap<>();
+        schemas.forEach((tableId, versions) -> copy.put(tableId, new TreeMap<>(versions)));
+        return copy;
+    }
+
+    // Copy both version histories under the writer lock, but encode them outside the lock.
+    private synchronized SchemaManager snapshot() {
+        return new SchemaManager(originalSchemas, evolvedSchemas, behavior);
     }
 
     public SchemaChangeBehavior getBehavior() {
@@ -102,7 +115,7 @@ public class SchemaManager {
     }
 
     public final Set<TableId> getAllOriginalTables() {
-        return originalSchemas.keySet();
+        return Collections.unmodifiableSet(originalSchemas.keySet());
     }
 
     /** Get the latest evolved schema of the specified table. */
@@ -221,7 +234,7 @@ public class SchemaManager {
         registerNewSchema(schemaMap, event.tableId(), event.getSchema());
     }
 
-    private void registerNewSchema(
+    private synchronized void registerNewSchema(
             final Map<TableId, SortedMap<Integer, Schema>> schemaMap,
             TableId tableId,
             Schema newSchema) {
@@ -265,11 +278,12 @@ public class SchemaManager {
 
         @Override
         public byte[] serialize(SchemaManager schemaManager) throws IOException {
+            SchemaManager snapshot = schemaManager.snapshot();
             try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
                     DataOutputStream out = new DataOutputStream(baos)) {
-                serializeSchemaMap(schemaManager.evolvedSchemas, out);
-                serializeSchemaMap(schemaManager.originalSchemas, out);
-                out.writeUTF(schemaManager.getBehavior().name());
+                serializeSchemaMap(snapshot.evolvedSchemas, out);
+                serializeSchemaMap(snapshot.originalSchemas, out);
+                out.writeUTF(snapshot.getBehavior().name());
                 return baos.toByteArray();
             }
         }
