@@ -24,6 +24,7 @@ import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.cdc.common.annotation.Experimental;
 import org.apache.flink.cdc.connectors.base.config.SourceConfig;
+import org.apache.flink.cdc.connectors.base.source.assigner.AssignerStatus;
 import org.apache.flink.cdc.connectors.base.source.assigner.HybridSplitAssigner;
 import org.apache.flink.cdc.connectors.base.source.assigner.SplitAssigner;
 import org.apache.flink.cdc.connectors.base.source.assigner.state.PendingSplitsState;
@@ -144,7 +145,15 @@ public class IncrementalSourceEnumerator
             onStreamReaderReset();
         }
         if (!CollectionUtil.isNullOrEmpty(splits)) {
+            boolean wasNewlyAddedSnapshotFinished =
+                    isNewlyAddedAssigningSnapshotFinished(splitAssigner.getAssignerStatus());
             splitAssigner.addSplits(splits);
+            if (wasNewlyAddedSnapshotFinished
+                    && splitAssigner.getAssignerStatus() == AssignerStatus.NEWLY_ADDED_ASSIGNING) {
+                // The pending update is obsolete after snapshot rollback. Request a new update
+                // once the returned splits have finished again.
+                isStreamSplitUpdateRequestAlreadySent = false;
+            }
         }
     }
 
