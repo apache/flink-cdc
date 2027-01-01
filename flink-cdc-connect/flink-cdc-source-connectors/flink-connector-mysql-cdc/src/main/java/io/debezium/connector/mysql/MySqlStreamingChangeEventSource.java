@@ -6,6 +6,8 @@
 
 package io.debezium.connector.mysql;
 
+import org.apache.flink.cdc.connectors.mysql.debezium.TableFilteringRowDeserializers;
+
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.github.shyiko.mysql.binlog.BinaryLogClient.LifecycleListener;
 import com.github.shyiko.mysql.binlog.event.DeleteRowsEventData;
@@ -72,6 +74,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -79,6 +82,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongPredicate;
 import java.util.function.Predicate;
 
 import static io.debezium.util.Strings.isNullOrEmpty;
@@ -87,20 +91,23 @@ import static io.debezium.util.Strings.isNullOrEmpty;
  * Copied from Debezium project(1.9.8.Final) to fix
  * https://github.com/ververica/flink-cdc-connectors/issues/1944.
  *
- * <p>Line 1467-1479 : Adjust GTID merging logic to support recovering from job which previously
+ * <p>Line 1499-1511 : Adjust GTID merging logic to support recovering from job which previously
  * specifying starting offset on start. Uses {@link GtidUtils#fixOldChannelsGtidSet} for shared
  * EARLIEST/LATEST logic.
  *
- * <p>Line 1481-1487 : Fix LATEST mode GTID merging to avoid replaying pre-checkpoint transactions
+ * <p>Line 1513-1519 : Fix LATEST mode GTID merging to avoid replaying pre-checkpoint transactions
  * when checkpoint GTID has non-contiguous ranges. Delegates to {@link
  * GtidUtils#computeLatestModeGtidSet}. See FLINK-39149.
  *
- * <p>Line 1539 : Add more error details for some exceptions.
+ * <p>Line 1571 : Add more error details for some exceptions.
  *
- * <p>Line 972-984 : Use iterator instead of index-based loop to avoid O(n²) complexity when
+ * <p>Line 1004-1016 : Use iterator instead of index-based loop to avoid O(n²) complexity when
  * processing LinkedList rows in handleChange method. See FLINK-38846.
  *
- * <p>Line 1289-1300 : Unregister listeners to avoid client reuse interference. See FLINK-39315.
+ * <p>Line 1321-1332 : Unregister listeners to avoid client reuse interference. See FLINK-39315.
+ *
+ * <p>Line 337, 773-780 : Skip decoding the rows of tables not captured, decided once per TABLE_MAP
+ * event. See FLINK-39200.
  */
 public class MySqlStreamingChangeEventSource
         implements StreamingChangeEventSource<MySqlPartition, MySqlOffsetContext> {
@@ -123,6 +130,10 @@ public class MySqlStreamingChangeEventSource
     private boolean skipEvent = false;
     private boolean ignoreDmlEventByGtidSource = false;
     private final Predicate<String> gtidDmlSourceFilter;
+
+    /** Table numbers of captured tables, updated from each TABLE_MAP event. */
+    private final Set<Long> capturedTableNumbers = new HashSet<>();
+
     private final AtomicLong totalRecordCounter = new AtomicLong();
     private volatile Map<String, ?> lastOffset = null;
     private com.github.shyiko.mysql.binlog.GtidSet gtidSet;
@@ -205,7 +216,8 @@ public class MySqlStreamingChangeEventSource
             ErrorHandler errorHandler,
             Clock clock,
             MySqlTaskContext taskContext,
-            MySqlStreamingChangeEventSourceMetrics metrics) {
+            MySqlStreamingChangeEventSourceMetrics metrics,
+            boolean skipBinlogDeserializationOfUnsubscribedTables) {
 
         this.taskContext = taskContext;
         this.connectorConfig = connectorConfig;
@@ -318,29 +330,44 @@ public class MySqlStreamingChangeEventSource
                     }
                 };
 
+        LOGGER.info(
+                "Skip binlog deserialization for unsubscribed tables: {}",
+                skipBinlogDeserializationOfUnsubscribedTables);
+        // TABLE_MAP events are handled before the binlog client decodes the row events that follow
+        final LongPredicate isCaptured =
+                skipBinlogDeserializationOfUnsubscribedTables
+                        ? capturedTableNumbers::contains
+                        : tableNumber -> true;
+
         // Add our custom deserializers ...
         eventDeserializer.setEventDataDeserializer(EventType.STOP, new StopEventDataDeserializer());
         eventDeserializer.setEventDataDeserializer(EventType.GTID, new GtidEventDataDeserializer());
         eventDeserializer.setEventDataDeserializer(
                 EventType.WRITE_ROWS,
-                new RowDeserializers.WriteRowsDeserializer(tableMapEventByTableId));
+                new TableFilteringRowDeserializers.WriteRowsDeserializer(
+                        tableMapEventByTableId, isCaptured));
         eventDeserializer.setEventDataDeserializer(
                 EventType.UPDATE_ROWS,
-                new RowDeserializers.UpdateRowsDeserializer(tableMapEventByTableId));
+                new TableFilteringRowDeserializers.UpdateRowsDeserializer(
+                        tableMapEventByTableId, isCaptured));
         eventDeserializer.setEventDataDeserializer(
                 EventType.DELETE_ROWS,
-                new RowDeserializers.DeleteRowsDeserializer(tableMapEventByTableId));
+                new TableFilteringRowDeserializers.DeleteRowsDeserializer(
+                        tableMapEventByTableId, isCaptured));
         eventDeserializer.setEventDataDeserializer(
                 EventType.EXT_WRITE_ROWS,
-                new RowDeserializers.WriteRowsDeserializer(tableMapEventByTableId)
+                new TableFilteringRowDeserializers.WriteRowsDeserializer(
+                                tableMapEventByTableId, isCaptured)
                         .setMayContainExtraInformation(true));
         eventDeserializer.setEventDataDeserializer(
                 EventType.EXT_UPDATE_ROWS,
-                new RowDeserializers.UpdateRowsDeserializer(tableMapEventByTableId)
+                new TableFilteringRowDeserializers.UpdateRowsDeserializer(
+                                tableMapEventByTableId, isCaptured)
                         .setMayContainExtraInformation(true));
         eventDeserializer.setEventDataDeserializer(
                 EventType.EXT_DELETE_ROWS,
-                new RowDeserializers.DeleteRowsDeserializer(tableMapEventByTableId)
+                new TableFilteringRowDeserializers.DeleteRowsDeserializer(
+                                tableMapEventByTableId, isCaptured)
                         .setMayContainExtraInformation(true));
         client.setEventDeserializer(eventDeserializer);
     }
@@ -745,7 +772,14 @@ public class MySqlStreamingChangeEventSource
         TableId tableId = new TableId(databaseName, null, tableName);
         if (taskContext.getSchema().assignTableNumber(tableNumber, tableId)) {
             LOGGER.debug("Received update table metadata event: {}", event);
+            // the schema may hold more tables than the filter captures, so check the filter too
+            if (connectorConfig.getTableFilters().dataCollectionFilter().isIncluded(tableId)) {
+                capturedTableNumbers.add(tableNumber);
+            } else {
+                capturedTableNumbers.remove(tableNumber);
+            }
         } else {
+            capturedTableNumbers.remove(tableNumber);
             informAboutUnknownTableIfRequired(partition, offsetContext, event, tableId);
         }
     }

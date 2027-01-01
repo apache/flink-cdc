@@ -74,6 +74,7 @@ public class MySqlSourceConfig implements Serializable {
     public static boolean useLegacyJsonFormat = true;
     private final boolean assignUnboundedChunkFirst;
     private final boolean releaseSnapshotMetadataEnabled;
+    private final boolean skipBinlogDeserializationOfUnsubscribedTables;
 
     // --------------------------------------------------------------------------------------------
     // Debezium Configurations
@@ -118,7 +119,8 @@ public class MySqlSourceConfig implements Serializable {
             boolean useLegacyJsonFormat,
             boolean assignUnboundedChunkFirst,
             boolean releaseSnapshotMetadataEnabled,
-            double scanRateLimitRecordsPerSecond) {
+            double scanRateLimitRecordsPerSecond,
+            boolean skipBinlogDeserializationOfUnsubscribedTables) {
         this.hostname = checkNotNull(hostname);
         this.port = port;
         this.username = checkNotNull(username);
@@ -168,6 +170,8 @@ public class MySqlSourceConfig implements Serializable {
         this.assignUnboundedChunkFirst = assignUnboundedChunkFirst;
         this.releaseSnapshotMetadataEnabled = releaseSnapshotMetadataEnabled;
         this.scanRateLimitRecordsPerSecond = scanRateLimitRecordsPerSecond;
+        this.skipBinlogDeserializationOfUnsubscribedTables =
+                skipBinlogDeserializationOfUnsubscribedTables;
     }
 
     public String getHostname() {
@@ -316,5 +320,9 @@ public class MySqlSourceConfig implements Serializable {
 
     public double getScanRateLimitRecordsPerSecond() {
         return scanRateLimitRecordsPerSecond;
+    }
+
+    public boolean isSkipBinlogDeserializationOfUnsubscribedTables() {
+        return skipBinlogDeserializationOfUnsubscribedTables;
     }
 }

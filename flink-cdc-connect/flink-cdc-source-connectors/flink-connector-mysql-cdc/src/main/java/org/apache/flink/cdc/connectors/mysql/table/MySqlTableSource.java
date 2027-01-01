@@ -102,8 +102,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
     final boolean parseOnlineSchemaChanges;
     private final boolean useLegacyJsonFormat;
     private final boolean assignUnboundedChunkFirst;
-
     private final boolean appendOnly;
+    private final boolean skipBinlogDeserializationOfUnsubscribedTables;
 
     private final double scanRateLimitRecordsPerSecond;
 
@@ -149,7 +149,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
             boolean useLegacyJsonFormat,
             boolean assignUnboundedChunkFirst,
             boolean appendOnly,
-            double scanRateLimitRecordsPerSecond) {
+            double scanRateLimitRecordsPerSecond,
+            boolean skipBinlogDeserializationOfUnsubscribedTables) {
         this.physicalSchema = physicalSchema;
         this.port = port;
         this.hostname = checkNotNull(hostname);
@@ -185,6 +186,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
         this.assignUnboundedChunkFirst = assignUnboundedChunkFirst;
         this.appendOnly = appendOnly;
         this.scanRateLimitRecordsPerSecond = scanRateLimitRecordsPerSecond;
+        this.skipBinlogDeserializationOfUnsubscribedTables =
+                skipBinlogDeserializationOfUnsubscribedTables;
     }
 
     @Override
@@ -250,6 +253,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                             .useLegacyJsonFormat(useLegacyJsonFormat)
                             .assignUnboundedChunkFirst(assignUnboundedChunkFirst)
                             .scanRateLimitRecordsPerSecond(scanRateLimitRecordsPerSecond)
+                            .skipBinlogDeserializationOfUnsubscribedTables(
+                                    skipBinlogDeserializationOfUnsubscribedTables)
                             .build();
             return SourceProvider.of(parallelSource);
         } else {
@@ -341,7 +346,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                         useLegacyJsonFormat,
                         assignUnboundedChunkFirst,
                         appendOnly,
-                        scanRateLimitRecordsPerSecond);
+                        scanRateLimitRecordsPerSecond,
+                        skipBinlogDeserializationOfUnsubscribedTables);
         source.metadataKeys = metadataKeys;
         source.producedDataType = producedDataType;
         return source;
@@ -389,7 +395,9 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                 && useLegacyJsonFormat == that.useLegacyJsonFormat
                 && assignUnboundedChunkFirst == that.assignUnboundedChunkFirst
                 && Objects.equals(appendOnly, that.appendOnly)
-                && scanRateLimitRecordsPerSecond == that.scanRateLimitRecordsPerSecond;
+                && scanRateLimitRecordsPerSecond == that.scanRateLimitRecordsPerSecond
+                && skipBinlogDeserializationOfUnsubscribedTables
+                        == that.skipBinlogDeserializationOfUnsubscribedTables;
     }
 
     @Override
@@ -428,7 +436,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                 useLegacyJsonFormat,
                 assignUnboundedChunkFirst,
                 appendOnly,
-                scanRateLimitRecordsPerSecond);
+                scanRateLimitRecordsPerSecond,
+                skipBinlogDeserializationOfUnsubscribedTables);
     }
 
     @Override

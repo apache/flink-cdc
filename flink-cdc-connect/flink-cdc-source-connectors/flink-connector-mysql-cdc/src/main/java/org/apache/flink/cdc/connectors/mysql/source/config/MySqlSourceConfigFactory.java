@@ -82,6 +82,8 @@ public class MySqlSourceConfigFactory implements Serializable {
     private boolean assignUnboundedChunkFirst = false;
     private double scanRateLimitRecordsPerSecond =
             MySqlSourceOptions.SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue();
+    private boolean skipBinlogDeserializationOfUnsubscribedTables =
+            MySqlSourceOptions.SCAN_BINLOG_SKIP_UNSUBSCRIBED_TABLES_ENABLED.defaultValue();
 
     public MySqlSourceConfigFactory hostname(String hostname) {
         this.hostname = hostname;
@@ -362,6 +364,14 @@ public class MySqlSourceConfigFactory implements Serializable {
         return this;
     }
 
+    /** Whether to skip deserialization of binlog row events for unsubscribed tables. */
+    public MySqlSourceConfigFactory skipBinlogDeserializationOfUnsubscribedTables(
+            boolean skipBinlogDeserializationOfUnsubscribedTables) {
+        this.skipBinlogDeserializationOfUnsubscribedTables =
+                skipBinlogDeserializationOfUnsubscribedTables;
+        return this;
+    }
+
     /** Creates a new {@link MySqlSourceConfig} for the given subtask {@code subtaskId}. */
     public MySqlSourceConfig createConfig(int subtaskId) {
         // hard code server name, because we don't need to distinguish it, docs:
@@ -473,6 +483,7 @@ public class MySqlSourceConfigFactory implements Serializable {
                 useLegacyJsonFormat,
                 assignUnboundedChunkFirst,
                 releaseSnapshotMetadataEnabled,
-                scanRateLimitRecordsPerSecond);
+                scanRateLimitRecordsPerSecond,
+                skipBinlogDeserializationOfUnsubscribedTables);
     }
 }

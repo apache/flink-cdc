@@ -108,9 +108,10 @@ public class MySqlTableSourceFactory implements DynamicTableSourceFactory {
         boolean useLegacyJsonFormat = config.get(MySqlSourceOptions.USE_LEGACY_JSON_FORMAT);
         boolean assignUnboundedChunkFirst =
                 config.get(MySqlSourceOptions.SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST);
-
         boolean appendOnly =
                 config.get(MySqlSourceOptions.SCAN_READ_CHANGELOG_AS_APPEND_ONLY_ENABLED);
+        boolean skipBinlogDeserializationOfUnsubscribedTables =
+                config.get(MySqlSourceOptions.SCAN_BINLOG_SKIP_UNSUBSCRIBED_TABLES_ENABLED);
 
         double scanRateLimitRecordsPerSecond =
                 config.get(MySqlSourceOptions.SCAN_RATE_LIMIT_RECORDS_PER_SECOND);
@@ -175,7 +176,8 @@ public class MySqlTableSourceFactory implements DynamicTableSourceFactory {
                 useLegacyJsonFormat,
                 assignUnboundedChunkFirst,
                 appendOnly,
-                scanRateLimitRecordsPerSecond);
+                scanRateLimitRecordsPerSecond,
+                skipBinlogDeserializationOfUnsubscribedTables);
     }
 
     @Override
@@ -227,6 +229,7 @@ public class MySqlTableSourceFactory implements DynamicTableSourceFactory {
         options.add(MySqlSourceOptions.SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST);
         options.add(MySqlSourceOptions.SCAN_READ_CHANGELOG_AS_APPEND_ONLY_ENABLED);
         options.add(MySqlSourceOptions.SCAN_RATE_LIMIT_RECORDS_PER_SECOND);
+        options.add(MySqlSourceOptions.SCAN_BINLOG_SKIP_UNSUBSCRIBED_TABLES_ENABLED);
         return options;
     }
 
