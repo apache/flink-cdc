@@ -84,6 +84,7 @@ public class MySqlSourceConfig implements Serializable {
     private final boolean treatTinyInt1AsBoolean;
 
     private final double scanRateLimitRecordsPerSecond;
+    private final boolean emitCreateTableEventsInBatchEnabled;
 
     MySqlSourceConfig(
             String hostname,
@@ -118,7 +119,8 @@ public class MySqlSourceConfig implements Serializable {
             boolean useLegacyJsonFormat,
             boolean assignUnboundedChunkFirst,
             boolean releaseSnapshotMetadataEnabled,
-            double scanRateLimitRecordsPerSecond) {
+            double scanRateLimitRecordsPerSecond,
+            boolean emitCreateTableEventsInBatchEnabled) {
         this.hostname = checkNotNull(hostname);
         this.port = port;
         this.username = checkNotNull(username);
@@ -168,6 +170,7 @@ public class MySqlSourceConfig implements Serializable {
         this.assignUnboundedChunkFirst = assignUnboundedChunkFirst;
         this.releaseSnapshotMetadataEnabled = releaseSnapshotMetadataEnabled;
         this.scanRateLimitRecordsPerSecond = scanRateLimitRecordsPerSecond;
+        this.emitCreateTableEventsInBatchEnabled = emitCreateTableEventsInBatchEnabled;
     }
 
     public String getHostname() {
@@ -316,5 +319,9 @@ public class MySqlSourceConfig implements Serializable {
 
     public double getScanRateLimitRecordsPerSecond() {
         return scanRateLimitRecordsPerSecond;
+    }
+
+    public boolean isEmitCreateTableEventsInBatchEnabled() {
+        return emitCreateTableEventsInBatchEnabled;
     }
 }

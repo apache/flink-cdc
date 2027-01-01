@@ -18,6 +18,7 @@
 package org.apache.flink.cdc.connectors.mysql.source.reader;
 
 import org.apache.flink.api.connector.source.SourceOutput;
+import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.cdc.common.event.CreateTableEvent;
 import org.apache.flink.cdc.common.event.Event;
 import org.apache.flink.cdc.common.schema.Schema;
@@ -52,8 +53,9 @@ import org.slf4j.LoggerFactory;
 
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -76,17 +78,32 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
     private final MySqlSourceConfig sourceConfig;
     private MySqlAntlrDdlParser mySqlAntlrDdlParser;
 
-    // Used when startup mode is initial
-    private Set<TableId> alreadySendCreateTableTables;
+    // Tracks tables whose CreateTableEvent has already been emitted by this emitter.
+    private final Set<TableId> alreadySendCreateTableTables;
 
-    // Used when startup mode is snapshot
-    private boolean shouldEmitAllCreateTableEventsInSnapshotMode = true;
-    private boolean isBounded = false;
+    private final boolean isBounded;
     private final boolean isTableIdCaseInsensitive;
+
+    private final boolean emitCreateTableEventsInBatch;
 
     private final DebeziumDeserializationSchema<Event> debeziumDeserializationSchema;
 
     private final Map<TableId, CreateTableEvent> createTableEventCache;
+
+    // Explicit state instead of checking cache emptiness, so an empty captured table list is
+    // fetched and emitted at most once.
+    private BatchEmissionState batchEmissionState = BatchEmissionState.NOT_PREPARED;
+
+    // Events produced by the one-shot full captured-table fetch, in generation order. Only these
+    // are emitted as the initial batch, even if the shared cache contains entries from other
+    // splits.
+    private Map<TableId, CreateTableEvent> pendingBatchCreateTableEvents = Collections.emptyMap();
+
+    private enum BatchEmissionState {
+        NOT_PREPARED,
+        PREPARED,
+        EMITTED
+    }
 
     public MySqlPipelineRecordEmitter(
             DebeziumDeserializationSchema<Event> debeziumDeserializationSchema,
@@ -107,22 +124,44 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
                         .getCreateTableEventCache();
         this.isBounded = StartupOptions.snapshot().equals(sourceConfig.getStartupOptions());
         this.isTableIdCaseInsensitive = isTableIdCaseInsensitive;
+        this.emitCreateTableEventsInBatch = sourceConfig.isEmitCreateTableEventsInBatchEnabled();
+    }
+
+    /**
+     * Also true for startup.mode=snapshot, which emits all captured tables up front regardless of
+     * the batch option.
+     */
+    private boolean shouldEmitAllCreateTableEventsUpfront() {
+        return isBounded || emitCreateTableEventsInBatch;
     }
 
     @Override
     public void applySplit(MySqlSplit split) {
-        if ((isBounded) && createTableEventCache.isEmpty() && split instanceof MySqlSnapshotSplit) {
-            // TableSchemas in MySqlSnapshotSplit only contains one table.
-            createTableEventCache.putAll(generateCreateTableEvent(sourceConfig));
-        } else {
-            for (TableChanges.TableChange tableChange : split.getTableSchemas().values()) {
-                CreateTableEvent createTableEvent =
-                        new CreateTableEvent(
-                                toCdcTableId(tableChange.getId()),
-                                buildSchemaFromTable(tableChange.getTable()));
-                ((DebeziumEventDeserializationSchema) debeziumDeserializationSchema)
-                        .applyChangeEvent(createTableEvent);
+        if (shouldEmitAllCreateTableEventsUpfront() && split instanceof MySqlSnapshotSplit) {
+            if (batchEmissionState == BatchEmissionState.NOT_PREPARED) {
+                Map<TableId, CreateTableEvent> generatedCreateTableEvents =
+                        generateCreateTableEvents();
+                createTableEventCache.putAll(generatedCreateTableEvents);
+                pendingBatchCreateTableEvents = generatedCreateTableEvents;
+                batchEmissionState = BatchEmissionState.PREPARED;
+            } else if (batchEmissionState == BatchEmissionState.EMITTED) {
+                // Keep schemas of later snapshot splits (for example newly added tables) available
+                // without triggering another full captured-table scan.
+                cacheTableSchemasFromSplit(split);
             }
+            return;
+        }
+        cacheTableSchemasFromSplit(split);
+    }
+
+    private void cacheTableSchemasFromSplit(MySqlSplit split) {
+        for (TableChanges.TableChange tableChange : split.getTableSchemas().values()) {
+            CreateTableEvent createTableEvent =
+                    new CreateTableEvent(
+                            toCdcTableId(tableChange.getId()),
+                            buildSchemaFromTable(tableChange.getTable()));
+            ((DebeziumEventDeserializationSchema) debeziumDeserializationSchema)
+                    .applyChangeEvent(createTableEvent);
         }
     }
 
@@ -130,22 +169,22 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
     protected void processElement(
             SourceRecord element, SourceOutput<Event> output, MySqlSplitState splitState)
             throws Exception {
-        if (shouldEmitAllCreateTableEventsInSnapshotMode && isBounded) {
-            // In snapshot mode, we simply emit all schemas at once.
-            createTableEventCache.forEach(
-                    (tableId, createTableEvent) -> {
-                        output.collect(createTableEvent);
-                    });
-            shouldEmitAllCreateTableEventsInSnapshotMode = false;
-        } else if (isLowWatermarkEvent(element) && splitState.isSnapshotSplitState()) {
-            // In Snapshot phase of INITIAL startup mode, we lazily send CreateTableEvent to
-            // downstream to avoid checkpoint timeout.
+        if (shouldEmitAllCreateTableEventsUpfront()
+                && splitState.isSnapshotSplitState()
+                && batchEmissionState == BatchEmissionState.PREPARED) {
+            emitAllCreateTableEvents(output);
+        }
+
+        if (isLowWatermarkEvent(element) && splitState.isSnapshotSplitState()) {
             TableId tableId = splitState.asSnapshotSplitState().toMySqlSplit().getTableId();
             if (!alreadySendCreateTableTables.contains(tableId)) {
-                try (JdbcConnection jdbc = openJdbcConnection(sourceConfig)) {
-                    sendCreateTableEvent(jdbc, tableId, output);
-                    alreadySendCreateTableTables.add(tableId);
+                CreateTableEvent createTableEvent = createTableEventCache.get(tableId);
+                if (createTableEvent == null || !shouldEmitAllCreateTableEventsUpfront()) {
+                    createTableEvent = fetchCreateTableEvent(tableId);
+                    createTableEventCache.put(tableId, createTableEvent);
                 }
+                output.collect(createTableEvent);
+                alreadySendCreateTableTables.add(tableId);
             }
         } else {
             boolean isDataChangeRecord = isDataChangeRecord(element);
@@ -162,20 +201,41 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
                 // In rare case, we may miss some CreateTableEvents before DataChangeEvents.
                 // Don't send CreateTableEvent for SchemaChangeEvents as it's the latest schema.
                 if (isDataChangeRecord && !createTableEventCache.containsKey(tableId)) {
-                    try (JdbcConnection jdbc = openJdbcConnection(sourceConfig)) {
-                        Schema schema = getSchema(jdbc, tableId);
-                        CreateTableEvent createTableEvent =
-                                new CreateTableEvent(
-                                        org.apache.flink.cdc.common.event.TableId.tableId(
-                                                tableId.catalog(), tableId.table()),
-                                        schema);
-                        output.collect(createTableEvent);
-                        createTableEventCache.put(tableId, createTableEvent);
-                    }
+                    CreateTableEvent createTableEvent = fetchCreateTableEvent(tableId);
+                    output.collect(createTableEvent);
+                    createTableEventCache.put(tableId, createTableEvent);
                 }
             }
         }
         super.processElement(element, output, splitState);
+    }
+
+    private void emitAllCreateTableEvents(SourceOutput<Event> output) {
+        for (Map.Entry<TableId, CreateTableEvent> entry :
+                pendingBatchCreateTableEvents.entrySet()) {
+            output.collect(entry.getValue());
+            alreadySendCreateTableTables.add(entry.getKey());
+        }
+        pendingBatchCreateTableEvents = Collections.emptyMap();
+        batchEmissionState = BatchEmissionState.EMITTED;
+    }
+
+    @VisibleForTesting
+    Map<TableId, CreateTableEvent> generateCreateTableEvents() {
+        try (JdbcConnection jdbc = openJdbcConnection(sourceConfig)) {
+            Map<TableId, CreateTableEvent> createTableEvents = new LinkedHashMap<>();
+            List<TableId> capturedTableIds =
+                    listTables(
+                            jdbc, sourceConfig.getDatabaseFilter(), sourceConfig.getTableFilter());
+            for (TableId tableId : capturedTableIds) {
+                createTableEvents.put(
+                        tableId,
+                        new CreateTableEvent(toCdcTableId(tableId), getSchema(jdbc, tableId)));
+            }
+            return createTableEvents;
+        } catch (SQLException e) {
+            throw new RuntimeException("Cannot start emitter to fetch table schema.", e);
+        }
     }
 
     private org.apache.flink.cdc.common.event.TableId toCdcTableId(TableId dbzTableId) {
@@ -183,14 +243,12 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
                 dbzTableId.catalog(), dbzTableId.table());
     }
 
-    private void sendCreateTableEvent(
-            JdbcConnection jdbc, TableId tableId, SourceOutput<Event> output) {
-        Schema schema = getSchema(jdbc, tableId);
-        output.collect(
-                new CreateTableEvent(
-                        org.apache.flink.cdc.common.event.TableId.tableId(
-                                tableId.catalog(), tableId.table()),
-                        schema));
+    @VisibleForTesting
+    CreateTableEvent fetchCreateTableEvent(TableId tableId) throws SQLException {
+        try (JdbcConnection jdbc = openJdbcConnection(sourceConfig)) {
+            Schema schema = getSchema(jdbc, tableId);
+            return new CreateTableEvent(toCdcTableId(tableId), schema);
+        }
     }
 
     private Schema getSchema(JdbcConnection jdbc, TableId tableId) {
@@ -318,27 +376,5 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
                             true, false, includeComments, null, Tables.TableFilter.includeAll());
         }
         return mySqlAntlrDdlParser;
-    }
-
-    private Map<TableId, CreateTableEvent> generateCreateTableEvent(
-            MySqlSourceConfig sourceConfig) {
-        try (JdbcConnection jdbc = openJdbcConnection(sourceConfig)) {
-            Map<TableId, CreateTableEvent> createTableEventCache = new HashMap<>();
-            List<TableId> capturedTableIds =
-                    listTables(
-                            jdbc, sourceConfig.getDatabaseFilter(), sourceConfig.getTableFilter());
-            for (TableId tableId : capturedTableIds) {
-                Schema schema = getSchema(jdbc, tableId);
-                createTableEventCache.put(
-                        tableId,
-                        new CreateTableEvent(
-                                org.apache.flink.cdc.common.event.TableId.tableId(
-                                        tableId.catalog(), tableId.table()),
-                                schema));
-            }
-            return createTableEventCache;
-        } catch (SQLException e) {
-            throw new RuntimeException("Cannot start emitter to fetch table schema.", e);
-        }
     }
 }

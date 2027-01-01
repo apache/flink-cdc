@@ -82,6 +82,7 @@ public class MySqlSourceConfigFactory implements Serializable {
     private boolean assignUnboundedChunkFirst = false;
     private double scanRateLimitRecordsPerSecond =
             MySqlSourceOptions.SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue();
+    private boolean emitCreateTableEventsInBatchEnabled = false;
 
     public MySqlSourceConfigFactory hostname(String hostname) {
         this.hostname = hostname;
@@ -362,6 +363,16 @@ public class MySqlSourceConfigFactory implements Serializable {
         return this;
     }
 
+    /**
+     * Whether to emit CreateTableEvents of all captured tables before processing snapshot data
+     * records. This is only used by the pipeline connector. Defaults to false.
+     */
+    public MySqlSourceConfigFactory emitCreateTableEventsInBatchEnabled(
+            boolean emitCreateTableEventsInBatchEnabled) {
+        this.emitCreateTableEventsInBatchEnabled = emitCreateTableEventsInBatchEnabled;
+        return this;
+    }
+
     /** Creates a new {@link MySqlSourceConfig} for the given subtask {@code subtaskId}. */
     public MySqlSourceConfig createConfig(int subtaskId) {
         // hard code server name, because we don't need to distinguish it, docs:
@@ -473,6 +484,7 @@ public class MySqlSourceConfigFactory implements Serializable {
                 useLegacyJsonFormat,
                 assignUnboundedChunkFirst,
                 releaseSnapshotMetadataEnabled,
-                scanRateLimitRecordsPerSecond);
+                scanRateLimitRecordsPerSecond,
+                emitCreateTableEventsInBatchEnabled);
     }
 }
