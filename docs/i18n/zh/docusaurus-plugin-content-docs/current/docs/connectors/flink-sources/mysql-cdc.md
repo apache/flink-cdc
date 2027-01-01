@@ -465,6 +465,13 @@ Flink SQL> SELECT * FROM orders;
       </td>
     </tr>
     <tr>
+      <td>scan.snapshot.filter</td>
+      <td>optional</td>
+      <td>(none)</td>
+      <td>String</td>
+      <td>快照 SELECT 查询使用的 WHERE 条件。默认读取所有行。详见<a href="#快照过滤">快照过滤</a>。</td>
+    </tr>
+    <tr>
       <td>scan.incremental.snapshot.backfill.skip</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">false</td>
@@ -732,6 +739,20 @@ MySQL CDC 默认使用主键的第一列拆分表。在 Flink SQL 中，`scan.in
 
 MySQL CDC 连接器先读取快照，再从 binlog 读取变更。使用增量快照时，回填是实现恰好一次语义的必要条件。
 设置 `scan.incremental.snapshot.backfill.skip=true` 后，连接器只能保证**至少一次**（at-least-once）语义。
+
+### 快照过滤
+
+`scan.snapshot.filter` 只过滤快照 SELECT 查询。SQL 需要开启增量快照读取。同一个条件适用于表名正则匹配的所有表。DataStream API 按 `snapshotFilters` 的调用顺序使用第一条匹配的规则。
+
+```sql
+'scan.snapshot.filter' = 'amount >= 100'
+```
+
+默认情况下，快照读取期间低水位和高水位之间的 binlog 变更会合并到快照中，合并时不会重新检查过滤条件。因此，最终快照可能包含不满足条件的行。将 `scan.incremental.snapshot.backfill.skip` 设为 `true` 后，这些变更会在增量阶段回放。后续 binlog 事件始终不过滤。
+
+例如，在 `initial` 模式下，`amount >= 100` 会排除金额为 50 的订单。快照结束后，如果金额更新为 80，随后订单被删除，下游会收到 `UPDATE` 和 `DELETE`，即使从未收到过这笔订单的 `INSERT`。
+
+从 checkpoint 或 savepoint 恢复未完成的快照时，不支持修改过滤条件。已完成的分片会保留原来的筛选结果，剩余分片可能使用新的条件。要让新条件对所有分片生效，请重新启动一次完整的快照读取。
 
 ### 启动模式
 

@@ -315,4 +315,13 @@ public class MySqlSourceOptions {
                     .withDescription(
                             "The maximum number of records emitted per second, the default value: -1, means no rate limiting. "
                                     + "This option only takes effect when 'scan.incremental.snapshot.enabled' is true.");
+
+    @Experimental
+    public static final ConfigOption<String> SCAN_SNAPSHOT_FILTER =
+            ConfigOptions.key("scan.snapshot.filter")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "SQL WHERE clause applied to the snapshot SELECT query. Binlog events, including snapshot backfill, are not filtered. "
+                                    + "By default, no filter is applied, meaning the entire table will be synchronized. e.g. `id > 100`");
 }

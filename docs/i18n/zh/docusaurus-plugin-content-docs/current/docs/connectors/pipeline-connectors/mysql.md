@@ -356,6 +356,13 @@ pipeline:
       </td>
     </tr>
     <tr>
+      <td>scan.snapshot.filters</td>
+      <td>optional</td>
+      <td>(none)</td>
+      <td>List&lt;Map&gt;</td>
+      <td>快照 SELECT 查询使用的 WHERE 条件。默认读取所有行。详见<a href="#快照过滤">快照过滤</a>。</td>
+    </tr>
+    <tr>
       <td>scan.incremental.snapshot.backfill.skip</td>
       <td>optional</td>
       <td style="word-wrap: break-word;">false</td>
@@ -398,6 +405,22 @@ pipeline:
     </tbody>
 </table>
 </div>
+
+## 快照过滤
+
+`scan.snapshot.filters` 只过滤快照 SELECT 查询。按配置顺序匹配表名，每张表只使用第一条匹配的规则。
+
+```yaml
+scan.snapshot.filters:
+  - table: mydb.orders
+    filter: 'amount >= 100'
+```
+
+默认情况下，快照读取期间低水位和高水位之间的 binlog 变更会合并到快照中，合并时不会重新检查过滤条件。因此，最终快照可能包含不满足条件的行。将 `scan.incremental.snapshot.backfill.skip` 设为 `true` 后，这些变更会在增量阶段回放。后续 binlog 事件始终不过滤。
+
+例如，在 `initial` 模式下，`amount >= 100` 会排除金额为 50 的订单。快照结束后，如果金额更新为 80，随后订单被删除，下游会收到 `UPDATE` 和 `DELETE`，即使从未收到过这笔订单的 `INSERT`。
+
+从 checkpoint 或 savepoint 恢复未完成的快照时，不支持修改过滤条件。已完成的分片会保留原来的筛选结果，剩余分片可能使用新的条件。要让新条件对所有分片生效，请重新启动一次完整的快照读取。
 
 ## 启动模式
 

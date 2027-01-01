@@ -30,6 +30,7 @@ import java.time.Duration;
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -82,6 +83,7 @@ public class MySqlSourceConfigFactory implements Serializable {
     private boolean assignUnboundedChunkFirst = false;
     private double scanRateLimitRecordsPerSecond =
             MySqlSourceOptions.SCAN_RATE_LIMIT_RECORDS_PER_SECOND.defaultValue();
+    private final Map<String, String> snapshotFilters = new LinkedHashMap<>();
 
     public MySqlSourceConfigFactory hostname(String hostname) {
         this.hostname = hostname;
@@ -362,6 +364,34 @@ public class MySqlSourceConfigFactory implements Serializable {
         return this;
     }
 
+    /**
+     * When reading a table snapshot, the rows of captured tables will be filtered using the
+     * specified SQL WHERE clause during the snapshot query. Binlog events, including snapshot
+     * backfill, are not filtered. The first matching table pattern in insertion order wins.
+     */
+    public MySqlSourceConfigFactory snapshotFilters(String table, String filter) {
+        if (filter == null || filter.isBlank()) {
+            throw new IllegalArgumentException("Snapshot filter must not be null or blank.");
+        }
+        this.snapshotFilters.put(table, filter);
+        return this;
+    }
+
+    /**
+     * When reading a table snapshot, the rows of captured tables will be filtered using the
+     * specified SQL WHERE clause during the snapshot query. Binlog events, including snapshot
+     * backfill, are not filtered. The first matching table pattern in insertion order wins.
+     *
+     * <p>New table patterns are appended in the iteration order of the supplied map. Use an
+     * insertion-ordered map, such as {@link LinkedHashMap}, to specify matching precedence. A
+     * {@link HashMap} does not guarantee insertion order. Replacing the filter for an existing
+     * pattern does not change its position.
+     */
+    public MySqlSourceConfigFactory snapshotFilters(Map<String, String> snapshotFilters) {
+        snapshotFilters.forEach(this::snapshotFilters);
+        return this;
+    }
+
     /** Creates a new {@link MySqlSourceConfig} for the given subtask {@code subtaskId}. */
     public MySqlSourceConfig createConfig(int subtaskId) {
         // hard code server name, because we don't need to distinguish it, docs:
@@ -473,6 +503,7 @@ public class MySqlSourceConfigFactory implements Serializable {
                 useLegacyJsonFormat,
                 assignUnboundedChunkFirst,
                 releaseSnapshotMetadataEnabled,
-                scanRateLimitRecordsPerSecond);
+                scanRateLimitRecordsPerSecond,
+                snapshotFilters);
     }
 }

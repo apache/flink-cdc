@@ -19,6 +19,7 @@ package org.apache.flink.cdc.connectors.mysql.source.config;
 
 import org.apache.flink.cdc.connectors.mysql.schema.Selectors;
 import org.apache.flink.cdc.connectors.mysql.source.MySqlSource;
+import org.apache.flink.cdc.connectors.mysql.source.utils.SnapshotFilterMatcher;
 import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
 import org.apache.flink.table.catalog.ObjectPath;
 
@@ -33,6 +34,8 @@ import javax.annotation.Nullable;
 
 import java.io.Serializable;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -74,6 +77,8 @@ public class MySqlSourceConfig implements Serializable {
     public static boolean useLegacyJsonFormat = true;
     private final boolean assignUnboundedChunkFirst;
     private final boolean releaseSnapshotMetadataEnabled;
+    private final Map<String, String> snapshotFilters;
+    private transient SnapshotFilterMatcher snapshotFilterMatcher;
 
     // --------------------------------------------------------------------------------------------
     // Debezium Configurations
@@ -118,7 +123,8 @@ public class MySqlSourceConfig implements Serializable {
             boolean useLegacyJsonFormat,
             boolean assignUnboundedChunkFirst,
             boolean releaseSnapshotMetadataEnabled,
-            double scanRateLimitRecordsPerSecond) {
+            double scanRateLimitRecordsPerSecond,
+            Map<String, String> snapshotFilters) {
         this.hostname = checkNotNull(hostname);
         this.port = port;
         this.username = checkNotNull(username);
@@ -168,6 +174,7 @@ public class MySqlSourceConfig implements Serializable {
         this.assignUnboundedChunkFirst = assignUnboundedChunkFirst;
         this.releaseSnapshotMetadataEnabled = releaseSnapshotMetadataEnabled;
         this.scanRateLimitRecordsPerSecond = scanRateLimitRecordsPerSecond;
+        this.snapshotFilters = Collections.unmodifiableMap(new LinkedHashMap<>(snapshotFilters));
     }
 
     public String getHostname() {
@@ -316,5 +323,20 @@ public class MySqlSourceConfig implements Serializable {
 
     public double getScanRateLimitRecordsPerSecond() {
         return scanRateLimitRecordsPerSecond;
+    }
+
+    @Nullable
+    public String getSnapshotFilter(TableId tableId) {
+        if (snapshotFilters.isEmpty()) {
+            return null;
+        }
+        if (snapshotFilterMatcher == null) {
+            snapshotFilterMatcher = new SnapshotFilterMatcher(snapshotFilters);
+        }
+        return snapshotFilterMatcher.getSnapshotFilter(tableId);
+    }
+
+    public Map<String, String> getSnapshotFilters() {
+        return snapshotFilters;
     }
 }

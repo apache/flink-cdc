@@ -23,6 +23,8 @@ import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.ConfigOptions;
 
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 
 /** Configurations for {@link MySqlDataSource}. */
 @PublicEvolving
@@ -345,4 +347,21 @@ public class MySqlDataSourceOptions {
                     .defaultValue(-1d)
                     .withDescription(
                             "The maximum number of records emitted per second, the default value: -1, means no rate limiting.");
+
+    @Experimental
+    public static final ConfigOption<List<Map<String, String>>> SCAN_SNAPSHOT_FILTERS =
+            ConfigOptions.key("scan.snapshot.filters")
+                    .mapType()
+                    .asList()
+                    .noDefaultValue()
+                    .withDescription(
+                            "SQL WHERE clauses applied to snapshot SELECT queries. Binlog events, including snapshot backfill, are not filtered. The first matching table pattern in configuration order wins. "
+                                    + "By default, no filter is applied, meaning the entire table will be synchronized. "
+                                    + "This option expects a list of maps, where each map specifies a table pattern and its filter expression. "
+                                    + "The configuration format in YAML looks like:\n"
+                                    + "scan.snapshot.filters:\n"
+                                    + "  - table: db1.user_table_[0-9]+\n"
+                                    + "    filter: id > 100\n"
+                                    + "  - table: db[1-2].[app|web]_order_\\.*\n"
+                                    + "    filter: city != 'China:beijing'\n");
 }

@@ -20,6 +20,7 @@ package org.apache.flink.cdc.connectors.mysql.table;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.cdc.connectors.mysql.source.MySqlSource;
+import org.apache.flink.cdc.connectors.mysql.source.MySqlSourceBuilder;
 import org.apache.flink.cdc.debezium.DebeziumDeserializationSchema;
 import org.apache.flink.cdc.debezium.DebeziumSourceFunction;
 import org.apache.flink.cdc.debezium.table.MetadataConverter;
@@ -104,6 +105,7 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
     private final boolean assignUnboundedChunkFirst;
 
     private final boolean appendOnly;
+    private final String snapshotFilter;
 
     private final double scanRateLimitRecordsPerSecond;
 
@@ -149,7 +151,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
             boolean useLegacyJsonFormat,
             boolean assignUnboundedChunkFirst,
             boolean appendOnly,
-            double scanRateLimitRecordsPerSecond) {
+            double scanRateLimitRecordsPerSecond,
+            @Nullable String snapshotFilter) {
         this.physicalSchema = physicalSchema;
         this.port = port;
         this.hostname = checkNotNull(hostname);
@@ -185,6 +188,7 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
         this.assignUnboundedChunkFirst = assignUnboundedChunkFirst;
         this.appendOnly = appendOnly;
         this.scanRateLimitRecordsPerSecond = scanRateLimitRecordsPerSecond;
+        this.snapshotFilter = snapshotFilter;
     }
 
     @Override
@@ -215,7 +219,7 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                         .setAppendOnly(appendOnly)
                         .build();
         if (enableParallelRead) {
-            MySqlSource<RowData> parallelSource =
+            MySqlSourceBuilder<RowData> builder =
                     MySqlSource.<RowData>builder()
                             .hostname(hostname)
                             .port(port)
@@ -249,9 +253,12 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                             .parseOnLineSchemaChanges(parseOnlineSchemaChanges)
                             .useLegacyJsonFormat(useLegacyJsonFormat)
                             .assignUnboundedChunkFirst(assignUnboundedChunkFirst)
-                            .scanRateLimitRecordsPerSecond(scanRateLimitRecordsPerSecond)
-                            .build();
-            return SourceProvider.of(parallelSource);
+                            .scanRateLimitRecordsPerSecond(scanRateLimitRecordsPerSecond);
+            if (snapshotFilter != null) {
+                // Debezium already selected the tables using the original SQL regular expressions.
+                builder.snapshotFilters("\\.*.\\.*", snapshotFilter);
+            }
+            return SourceProvider.of(builder.build());
         } else {
             org.apache.flink.cdc.connectors.mysql.MySqlSource.Builder<RowData> builder =
                     org.apache.flink.cdc.connectors.mysql.MySqlSource.<RowData>builder()
@@ -341,7 +348,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                         useLegacyJsonFormat,
                         assignUnboundedChunkFirst,
                         appendOnly,
-                        scanRateLimitRecordsPerSecond);
+                        scanRateLimitRecordsPerSecond,
+                        snapshotFilter);
         source.metadataKeys = metadataKeys;
         source.producedDataType = producedDataType;
         return source;
@@ -389,7 +397,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                 && useLegacyJsonFormat == that.useLegacyJsonFormat
                 && assignUnboundedChunkFirst == that.assignUnboundedChunkFirst
                 && Objects.equals(appendOnly, that.appendOnly)
-                && scanRateLimitRecordsPerSecond == that.scanRateLimitRecordsPerSecond;
+                && scanRateLimitRecordsPerSecond == that.scanRateLimitRecordsPerSecond
+                && Objects.equals(snapshotFilter, that.snapshotFilter);
     }
 
     @Override
@@ -428,7 +437,8 @@ public class MySqlTableSource implements ScanTableSource, SupportsReadingMetadat
                 useLegacyJsonFormat,
                 assignUnboundedChunkFirst,
                 appendOnly,
-                scanRateLimitRecordsPerSecond);
+                scanRateLimitRecordsPerSecond,
+                snapshotFilter);
     }
 
     @Override

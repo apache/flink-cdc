@@ -53,8 +53,10 @@ import java.time.Duration;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -85,6 +87,7 @@ import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOption
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_NEWLY_ADDED_TABLE_ENABLED;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_RATE_LIMIT_RECORDS_PER_SECOND;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_SNAPSHOT_FETCH_SIZE;
+import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_SNAPSHOT_FILTERS;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_STARTUP_MODE;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_STARTUP_SPECIFIC_OFFSET_FILE;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_STARTUP_SPECIFIC_OFFSET_GTID_SET;
@@ -114,13 +117,19 @@ public class MySqlDataSourceFactory implements DataSourceFactory {
     private static final Logger LOG = LoggerFactory.getLogger(MySqlDataSourceFactory.class);
 
     public static final String IDENTIFIER = "mysql";
+    public static final String SNAPSHOT_FILTER_TABLE_KEY = "table";
+    public static final String SNAPSHOT_FILTER_FILTER_KEY = "filter";
 
     @Override
     public DataSource createDataSource(Context context) {
+        final Configuration config = context.getFactoryConfiguration();
+        // Validate nested values before FactoryHelper converts the options to strings.
+        List<?> entries = config.get(SCAN_SNAPSHOT_FILTERS);
+        Map<String, String> snapshotFilters =
+                entries == null ? Collections.emptyMap() : parseAndValidateSnapshotFilters(entries);
         FactoryHelper.createFactoryHelper(this, context)
                 .validateExcept(PROPERTIES_PREFIX, DEBEZIUM_OPTIONS_PREFIX);
 
-        final Configuration config = context.getFactoryConfiguration();
         String hostname = config.get(HOSTNAME);
         int port = config.get(PORT);
 
@@ -291,9 +300,45 @@ public class MySqlDataSourceFactory implements DataSourceFactory {
             LOG.info("Add chunkKeyColumn {}.", chunkKeyColumnMap);
             configFactory.chunkKeyColumn(chunkKeyColumnMap);
         }
+
+        if (!snapshotFilters.isEmpty()) {
+            configFactory.snapshotFilters(snapshotFilters);
+        }
+
         String metadataList = config.get(METADATA_LIST);
         List<MySqlReadableMetadata> readableMetadataList = listReadableMetadata(metadataList);
         return new MySqlDataSource(configFactory, readableMetadataList);
+    }
+
+    private Map<String, String> parseAndValidateSnapshotFilters(List<?> snapshotFilters) {
+        Map<String, String> result = new LinkedHashMap<>();
+        for (int i = 0; i < snapshotFilters.size(); i++) {
+            String location = "Option '" + SCAN_SNAPSHOT_FILTERS.key() + "' at index " + i;
+            Object item = snapshotFilters.get(i);
+            if (!(item instanceof Map)) {
+                throw new ValidationException(
+                        location + " must be a map with 'table' and 'filter' keys.");
+            }
+            Map<?, ?> entry = (Map<?, ?>) item;
+            String table = requiredString(entry, SNAPSHOT_FILTER_TABLE_KEY, location);
+            String filter = requiredString(entry, SNAPSHOT_FILTER_FILTER_KEY, location);
+            if (result.putIfAbsent(table, filter) != null) {
+                throw new ValidationException(
+                        location + ": Duplicate table pattern '" + table + "'.");
+            }
+        }
+        return result;
+    }
+
+    private static String requiredString(Map<?, ?> entry, String key, String location) {
+        Object value = entry.get(key);
+        if (value == null) {
+            throw new ValidationException(location + " is missing required key '" + key + "'.");
+        }
+        if (!(value instanceof String) || ((String) value).isBlank()) {
+            throw new ValidationException(location + ": '" + key + "' must be a non-blank string.");
+        }
+        return (String) value;
     }
 
     private List<MySqlReadableMetadata> listReadableMetadata(String metadataList) {
@@ -367,6 +412,7 @@ public class MySqlDataSourceFactory implements DataSourceFactory {
         options.add(SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST_ENABLED);
         options.add(SCAN_INCREMENTAL_SNAPSHOT_BACKFILL_SKIP);
         options.add(SCAN_RATE_LIMIT_RECORDS_PER_SECOND);
+        options.add(SCAN_SNAPSHOT_FILTERS);
         return options;
     }
 

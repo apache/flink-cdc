@@ -111,6 +111,7 @@ public class MySqlTableSourceFactory implements DynamicTableSourceFactory {
 
         boolean appendOnly =
                 config.get(MySqlSourceOptions.SCAN_READ_CHANGELOG_AS_APPEND_ONLY_ENABLED);
+        String snapshotFilter = config.get(MySqlSourceOptions.SCAN_SNAPSHOT_FILTER);
 
         double scanRateLimitRecordsPerSecond =
                 config.get(MySqlSourceOptions.SCAN_RATE_LIMIT_RECORDS_PER_SECOND);
@@ -140,6 +141,8 @@ public class MySqlTableSourceFactory implements DynamicTableSourceFactory {
             validateDurationOption(
                     MySqlSourceOptions.CONNECT_TIMEOUT, connectTimeout, Duration.ofMillis(250));
         }
+
+        validateSnapshotFilter(snapshotFilter, enableParallelRead);
 
         OptionUtils.printOptions(IDENTIFIER, config.toMap());
 
@@ -175,7 +178,8 @@ public class MySqlTableSourceFactory implements DynamicTableSourceFactory {
                 useLegacyJsonFormat,
                 assignUnboundedChunkFirst,
                 appendOnly,
-                scanRateLimitRecordsPerSecond);
+                scanRateLimitRecordsPerSecond,
+                snapshotFilter);
     }
 
     @Override
@@ -227,6 +231,7 @@ public class MySqlTableSourceFactory implements DynamicTableSourceFactory {
         options.add(MySqlSourceOptions.SCAN_INCREMENTAL_SNAPSHOT_UNBOUNDED_CHUNK_FIRST);
         options.add(MySqlSourceOptions.SCAN_READ_CHANGELOG_AS_APPEND_ONLY_ENABLED);
         options.add(MySqlSourceOptions.SCAN_RATE_LIMIT_RECORDS_PER_SECOND);
+        options.add(MySqlSourceOptions.SCAN_SNAPSHOT_FILTER);
         return options;
     }
 
@@ -404,6 +409,30 @@ public class MySqlTableSourceFactory implements DynamicTableSourceFactory {
                         0.0d,
                         1.0d,
                         distributionFactorLower));
+    }
+
+    private void validateSnapshotFilter(
+            @Nullable String snapshotFilter, boolean enableParallelRead) {
+        if (snapshotFilter == null) {
+            return;
+        }
+        if (snapshotFilter.isBlank()) {
+            throw new ValidationException(
+                    "Option '"
+                            + MySqlSourceOptions.SCAN_SNAPSHOT_FILTER.key()
+                            + "' must not be blank.");
+        }
+        if (!enableParallelRead) {
+            throw new ValidationException(
+                    String.format(
+                            "Option '%s' can only be used when '%s' is enabled. "
+                                    + "Either enable parallel snapshot reading by setting '%s' to true, "
+                                    + "or remove the '%s' option.",
+                            MySqlSourceOptions.SCAN_SNAPSHOT_FILTER.key(),
+                            MySqlSourceOptions.SCAN_INCREMENTAL_SNAPSHOT_ENABLED.key(),
+                            MySqlSourceOptions.SCAN_INCREMENTAL_SNAPSHOT_ENABLED.key(),
+                            MySqlSourceOptions.SCAN_SNAPSHOT_FILTER.key()));
+        }
     }
 
     /** Replaces the default timezone placeholder with session timezone, if applicable. */
