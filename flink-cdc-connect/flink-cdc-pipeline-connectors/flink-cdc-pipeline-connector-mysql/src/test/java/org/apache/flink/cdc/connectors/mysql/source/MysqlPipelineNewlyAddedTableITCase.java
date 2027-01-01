@@ -62,6 +62,8 @@ import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.shaded.com.google.common.collect.Lists;
 
 import java.nio.file.Files;
@@ -88,6 +90,7 @@ import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOption
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.PASSWORD;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.PORT;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_BINLOG_NEWLY_ADDED_TABLE_ENABLED;
+import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_BINLOG_SKIP_UNSUBSCRIBED_TABLES_ENABLED;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_NEWLY_ADDED_TABLE_ENABLED;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_STARTUP_MODE;
 import static org.apache.flink.cdc.connectors.mysql.source.MySqlDataSourceOptions.SCAN_STARTUP_TIMESTAMP_MILLIS;
@@ -156,10 +159,14 @@ class MysqlPipelineNewlyAddedTableITCase extends MySqlSourceTestBase {
         return DebeziumUtils.createMySqlConnection(configuration, new Properties());
     }
 
-    @Test
-    void testScanBinlogNewlyAddedTableEnabled() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testScanBinlogNewlyAddedTableEnabled(boolean skipUnsubscribedTables) throws Exception {
         List<String> tables = Collections.singletonList("address_\\.*");
         Map<String, String> options = new HashMap<>();
+        options.put(
+                SCAN_BINLOG_SKIP_UNSUBSCRIBED_TABLES_ENABLED.key(),
+                String.valueOf(skipUnsubscribedTables));
         options.put(SCAN_STARTUP_MODE.key(), "timestamp");
         options.put(
                 SCAN_STARTUP_TIMESTAMP_MILLIS.key(), String.valueOf(System.currentTimeMillis()));
@@ -197,6 +204,9 @@ class MysqlPipelineNewlyAddedTableITCase extends MySqlSourceTestBase {
         assertThat(tableNames).hasSize(2);
         assertThat(tableNames.get(0)).isEqualTo("address_beijing");
         assertThat(tableNames.get(1)).isEqualTo("address_shanghai");
+        // rows of tables created while reading the binlog are decoded, not skipped
+        assertThat(actual.stream().filter(event -> event instanceof DataChangeEvent).count())
+                .isEqualTo(6);
     }
 
     @Test

@@ -345,4 +345,12 @@ public class MySqlDataSourceOptions {
                     .defaultValue(-1d)
                     .withDescription(
                             "The maximum number of records emitted per second, the default value: -1, means no rate limiting.");
+
+    @Experimental
+    public static final ConfigOption<Boolean> SCAN_BINLOG_SKIP_UNSUBSCRIBED_TABLES_ENABLED =
+            ConfigOptions.key("scan.binlog.skip-unsubscribed-tables.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to skip deserialization of binlog row events for unsubscribed tables.");
 }
