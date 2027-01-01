@@ -15,6 +15,7 @@ import com.github.shyiko.mysql.binlog.event.EventHeader;
 import com.github.shyiko.mysql.binlog.event.EventHeaderV4;
 import com.github.shyiko.mysql.binlog.event.EventType;
 import com.github.shyiko.mysql.binlog.event.GtidEventData;
+import com.github.shyiko.mysql.binlog.event.PreviousGtidSetEventData;
 import com.github.shyiko.mysql.binlog.event.QueryEventData;
 import com.github.shyiko.mysql.binlog.event.RotateEventData;
 import com.github.shyiko.mysql.binlog.event.RowsQueryEventData;
@@ -87,20 +88,24 @@ import static io.debezium.util.Strings.isNullOrEmpty;
  * Copied from Debezium project(1.9.8.Final) to fix
  * https://github.com/ververica/flink-cdc-connectors/issues/1944.
  *
- * <p>Line 1467-1479 : Adjust GTID merging logic to support recovering from job which previously
+ * <p>Line 1515-1527 : Adjust GTID merging logic to support recovering from job which previously
  * specifying starting offset on start. Uses {@link GtidUtils#fixOldChannelsGtidSet} for shared
  * EARLIEST/LATEST logic.
  *
- * <p>Line 1481-1487 : Fix LATEST mode GTID merging to avoid replaying pre-checkpoint transactions
+ * <p>Line 1529-1535 : Fix LATEST mode GTID merging to avoid replaying pre-checkpoint transactions
  * when checkpoint GTID has non-contiguous ranges. Delegates to {@link
  * GtidUtils#computeLatestModeGtidSet}. See FLINK-39149.
  *
- * <p>Line 1539 : Add more error details for some exceptions.
+ * <p>Line 1587 : Add more error details for some exceptions.
  *
- * <p>Line 972-984 : Use iterator instead of index-based loop to avoid O(n²) complexity when
+ * <p>Line 1013-1025 : Use iterator instead of index-based loop to avoid O(n²) complexity when
  * processing LinkedList rows in handleChange method. See FLINK-38846.
  *
- * <p>Line 1289-1300 : Unregister listeners to avoid client reuse interference. See FLINK-39315.
+ * <p>Line 1337-1348 : Unregister listeners to avoid client reuse interference. See FLINK-39315.
+ *
+ * <p>Line 578-584, 610-618, 676-678, 758, 1199-1236, 1680-1797 : Handle {@link
+ * EventType#PREVIOUS_GTIDS} once on initial file+pos startup via {@link PreviousGtidSetInitializer}
+ * so out-of-order boundary transactions do not leave permanent GTID gaps. See FLINK-42051.
  */
 public class MySqlStreamingChangeEventSource
         implements StreamingChangeEventSource<MySqlPartition, MySqlOffsetContext> {
@@ -126,6 +131,8 @@ public class MySqlStreamingChangeEventSource
     private final AtomicLong totalRecordCounter = new AtomicLong();
     private volatile Map<String, ?> lastOffset = null;
     private com.github.shyiko.mysql.binlog.GtidSet gtidSet;
+    private final PreviousGtidSetInitializer previousGtidSetInitializer =
+            new PreviousGtidSetInitializer();
     private final float heartbeatIntervalFactor = 0.8f;
     private final Map<String, Thread> binaryLogClientThreads = new ConcurrentHashMap<>(4);
     private final MySqlTaskContext taskContext;
@@ -568,8 +575,13 @@ public class MySqlStreamingChangeEventSource
         LOGGER.debug("GTID transaction: {}", event);
         GtidEventData gtidEvent = unwrapData(event);
         String gtid = gtidEvent.getGtid();
-        gtidSet.add(gtid);
-        offsetContext.startGtid(gtid, gtidSet.toString()); // rather than use the client's GTID set
+        gtidSet =
+                previousGtidSetInitializer.onGtid(
+                        offsetContext,
+                        gtidSet,
+                        gtid,
+                        connectorConfig.gtidNewChannelPosition(),
+                        connectorConfig.gtidSourceFilter());
         ignoreDmlEventByGtidSource = false;
         if (gtidDmlSourceFilter != null && gtid != null) {
             String uuid = gtid.trim().substring(0, gtid.indexOf(":"));
@@ -578,6 +590,31 @@ public class MySqlStreamingChangeEventSource
             }
         }
         metrics.onGtidChange(gtid);
+    }
+
+    /**
+     * Handle the supplied event with a {@link PreviousGtidSetEventData} that signals the set of
+     * GTIDs logged in previous binlog files before the current binlog file.
+     *
+     * <p>When starting from a binlog file+position while GTID mode is enabled, {@link #gtidSet}
+     * starts empty. Incorporating the initial {@code PREVIOUS_GTIDS} event avoids permanent
+     * internal GTID gaps caused by out-of-order transactions across binlog file boundaries.
+     *
+     * <p>When no GTID events have been observed yet, initialization is deferred to {@link
+     * #handleGtidEvent} (and until first-transaction completion under {@link
+     * GtidNewChannelPosition#LATEST} when the first GTID belongs to a new included channel UUID) so
+     * anonymous-only streams remain in file+pos mode and mid-transaction checkpoints never lose
+     * remaining rows or transactions on recovery. When starting mid-file ({@code pos > 4}), the
+     * first rotation's {@code PREVIOUS_GTIDS} event replaces {@link #gtidSet} directly.
+     */
+    protected void handlePreviousGtidSetEvent(MySqlOffsetContext offsetContext, Event event) {
+        eventHandlers.remove(EventType.PREVIOUS_GTIDS);
+        PreviousGtidSetEventData previousGtidEvent = unwrapData(event);
+        String previousGtidSetStr =
+                previousGtidEvent == null ? null : previousGtidEvent.getGtidSet();
+        gtidSet =
+                previousGtidSetInitializer.onPreviousGtidSet(
+                        offsetContext, gtidSet, previousGtidSetStr);
     }
 
     /**
@@ -635,6 +672,9 @@ public class MySqlStreamingChangeEventSource
         if (upperCasedStatementBegin.startsWith("XA ")) {
             // This is an XA transaction, and we currently ignore these and do nothing ...
             return;
+        }
+        if (!sql.equalsIgnoreCase("ROLLBACK") && offsetContext.getTransactionId() == null) {
+            previousGtidSetInitializer.onTransactionCompleted(offsetContext, gtidSet);
         }
         if (connectorConfig.getDdlFilter().test(sql)) {
             LOGGER.debug("DDL '{}' was filtered out of processing", sql);
@@ -715,6 +755,7 @@ public class MySqlStreamingChangeEventSource
         // We are completing the transaction ...
         eventDispatcher.dispatchTransactionCommittedEvent(partition, offsetContext);
         offsetContext.commitTransaction();
+        previousGtidSetInitializer.onTransactionCompleted(offsetContext, gtidSet);
         offsetContext.setBinlogThread(-1L);
         skipEvent = false;
         ignoreDmlEventByGtidSource = false;
@@ -1155,6 +1196,9 @@ public class MySqlStreamingChangeEventSource
         final boolean isGtidModeEnabled = connection.isGtidModeEnabled();
         metrics.setIsGtidModeEnabled(isGtidModeEnabled);
 
+        previousGtidSetInitializer.disable();
+        eventHandlers.remove(EventType.PREVIOUS_GTIDS);
+
         // Get the current GtidSet from MySQL so we can get a filtered/merged GtidSet based off of
         // the last Debezium checkpoint.
         String availableServerGtidStr = connection.knownGtidSet();
@@ -1186,6 +1230,10 @@ public class MySqlStreamingChangeEventSource
                 client.setBinlogFilename(effectiveOffsetContext.getSource().binlogFilename());
                 client.setBinlogPosition(effectiveOffsetContext.getSource().binlogPosition());
                 gtidSet = new com.github.shyiko.mysql.binlog.GtidSet("");
+                previousGtidSetInitializer.arm();
+                eventHandlers.put(
+                        EventType.PREVIOUS_GTIDS,
+                        (event) -> handlePreviousGtidSetEvent(effectiveOffsetContext, event));
             }
         } else {
             // The server is not using GTIDs, so start reading the binlog based upon where we last
@@ -1622,5 +1670,129 @@ public class MySqlStreamingChangeEventSource
     @FunctionalInterface
     private interface RowsProvider<E extends EventData, U> {
         List<U> getRows(E data);
+    }
+
+    /**
+     * Coordinates one-shot initialization of the connector's GTID set from the first {@link
+     * EventType#PREVIOUS_GTIDS} event when starting from a binlog file+position while GTID mode is
+     * enabled.
+     */
+    private static final class PreviousGtidSetInitializer {
+
+        private enum Phase {
+            AWAITING_PREVIOUS_GTIDS,
+            PENDING_FIRST_GTID,
+            AWAITING_FIRST_TX_COMMIT,
+            DONE
+        }
+
+        private Phase phase = Phase.DONE;
+        private com.github.shyiko.mysql.binlog.GtidSet pendingPreviousGtidSet;
+
+        void arm() {
+            phase = Phase.AWAITING_PREVIOUS_GTIDS;
+            pendingPreviousGtidSet = null;
+        }
+
+        void disable() {
+            phase = Phase.DONE;
+            pendingPreviousGtidSet = null;
+        }
+
+        com.github.shyiko.mysql.binlog.GtidSet onPreviousGtidSet(
+                MySqlOffsetContext offsetContext,
+                com.github.shyiko.mysql.binlog.GtidSet current,
+                String rawGtidSet) {
+            if (phase != Phase.AWAITING_PREVIOUS_GTIDS) {
+                return current;
+            }
+            if (isNullOrEmpty(rawGtidSet) || rawGtidSet.trim().isEmpty()) {
+                LOGGER.debug("Received empty PREVIOUS_GTIDS event");
+                disable();
+                return current;
+            }
+            String sanitized = rawGtidSet.replaceAll("\\s+", "");
+            com.github.shyiko.mysql.binlog.GtidSet previousGtidSet =
+                    new com.github.shyiko.mysql.binlog.GtidSet(sanitized);
+            if (current.getUUIDSets().isEmpty()) {
+                pendingPreviousGtidSet = previousGtidSet;
+                phase = Phase.PENDING_FIRST_GTID;
+                LOGGER.debug(
+                        "Deferred PREVIOUS_GTIDS initialization until first GTID event: {}",
+                        sanitized);
+                return current;
+            }
+            disable();
+            publish(offsetContext, previousGtidSet);
+            return previousGtidSet;
+        }
+
+        com.github.shyiko.mysql.binlog.GtidSet onGtid(
+                MySqlOffsetContext offsetContext,
+                com.github.shyiko.mysql.binlog.GtidSet current,
+                String gtid,
+                GtidNewChannelPosition policy,
+                Predicate<String> gtidSourceFilter) {
+            if (phase == Phase.AWAITING_FIRST_TX_COMMIT) {
+                onTransactionCompleted(offsetContext, current);
+            }
+            if (phase == Phase.PENDING_FIRST_GTID) {
+                com.github.shyiko.mysql.binlog.GtidSet initialized = pendingPreviousGtidSet;
+                pendingPreviousGtidSet = null;
+                if (shouldDefer(initialized, gtid, policy, gtidSourceFilter)) {
+                    initialized.add(gtid);
+                    offsetContext.startGtid(gtid, null);
+                    phase = Phase.AWAITING_FIRST_TX_COMMIT;
+                    LOGGER.debug(
+                            "Deferred publishing PREVIOUS_GTIDS until first new-channel GTID transaction {} completes",
+                            gtid);
+                    return initialized;
+                }
+                phase = Phase.DONE;
+                publish(offsetContext, initialized);
+                initialized.add(gtid);
+                offsetContext.startGtid(gtid, initialized.toString());
+                return initialized;
+            }
+            current.add(gtid);
+            offsetContext.startGtid(gtid, current.toString());
+            return current;
+        }
+
+        void onTransactionCompleted(
+                MySqlOffsetContext offsetContext, com.github.shyiko.mysql.binlog.GtidSet current) {
+            if (phase != Phase.AWAITING_FIRST_TX_COMMIT) {
+                return;
+            }
+            phase = Phase.DONE;
+            publish(offsetContext, current);
+        }
+
+        private static boolean shouldDefer(
+                com.github.shyiko.mysql.binlog.GtidSet previousGtidSet,
+                String gtid,
+                GtidNewChannelPosition policy,
+                Predicate<String> gtidSourceFilter) {
+            if (policy != GtidNewChannelPosition.LATEST || isNullOrEmpty(gtid)) {
+                return false;
+            }
+            String trimmed = gtid.trim();
+            int colon = trimmed.indexOf(':');
+            if (colon <= 0) {
+                return false;
+            }
+            String uuid = trimmed.substring(0, colon);
+            return previousGtidSet.getUUIDSet(uuid) == null
+                    && (gtidSourceFilter == null || gtidSourceFilter.test(uuid));
+        }
+
+        private static void publish(
+                MySqlOffsetContext offsetContext, com.github.shyiko.mysql.binlog.GtidSet gtidSet) {
+            String gtidSetStr = gtidSet.toString();
+            if (!gtidSetStr.isEmpty()) {
+                offsetContext.setCompletedGtidSet(gtidSetStr);
+                LOGGER.info("Initialized GTID set from PREVIOUS_GTIDS event: {}", gtidSetStr);
+            }
+        }
     }
 }
