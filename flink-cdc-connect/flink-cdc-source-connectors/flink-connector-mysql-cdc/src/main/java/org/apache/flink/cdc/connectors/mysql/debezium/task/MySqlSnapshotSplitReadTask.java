@@ -18,14 +18,20 @@
 package org.apache.flink.cdc.connectors.mysql.debezium.task;
 
 import org.apache.flink.cdc.connectors.mysql.debezium.DebeziumUtils;
+import org.apache.flink.cdc.connectors.mysql.debezium.ReadCommittedTransaction;
 import org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.EventDispatcherImpl;
 import org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.SignalEventDispatcher;
 import org.apache.flink.cdc.connectors.mysql.debezium.reader.SnapshotSplitReader;
+import org.apache.flink.cdc.connectors.mysql.schema.MySqlSchema;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange;
+import org.apache.flink.cdc.connectors.mysql.schema.TableSchemaUtils;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSnapshotSplit;
+import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplitSerializer;
 import org.apache.flink.cdc.connectors.mysql.source.utils.StatementUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.hooks.SnapshotPhaseHooks;
+import org.apache.flink.util.FlinkRuntimeException;
 
 import io.debezium.DebeziumException;
 import io.debezium.connector.mysql.MySqlConnection;
@@ -44,6 +50,8 @@ import io.debezium.relational.RelationalSnapshotChangeEventSource;
 import io.debezium.relational.SnapshotChangeRecordEmitter;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
+import io.debezium.relational.history.TableChanges.TableChange;
+import io.debezium.relational.history.TableChanges.TableChangeType;
 import io.debezium.schema.TopicSelector;
 import io.debezium.util.Clock;
 import io.debezium.util.ColumnUtils;
@@ -53,6 +61,7 @@ import org.apache.kafka.connect.errors.ConnectException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.io.UnsupportedEncodingException;
 import java.sql.Blob;
 import java.sql.PreparedStatement;
@@ -61,6 +70,7 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.time.Duration;
 import java.util.Calendar;
+import java.util.Collections;
 
 /** Task to read snapshot split of table. */
 public class MySqlSnapshotSplitReadTask
@@ -77,6 +87,7 @@ public class MySqlSnapshotSplitReadTask
     private final EventDispatcherImpl<TableId> dispatcher;
     private final Clock clock;
     private final MySqlSnapshotSplit snapshotSplit;
+    private final boolean isTableIdCaseInsensitive;
     private final TopicSelector<TableId> topicSelector;
     private final EventDispatcher.SnapshotReceiver<MySqlPartition> snapshotReceiver;
     private final SnapshotChangeEventSourceMetrics<MySqlPartition> snapshotChangeEventSourceMetrics;
@@ -95,6 +106,7 @@ public class MySqlSnapshotSplitReadTask
             EventDispatcher.SnapshotReceiver<MySqlPartition> snapshotReceiver,
             Clock clock,
             MySqlSnapshotSplit snapshotSplit,
+            boolean isTableIdCaseInsensitive,
             SnapshotPhaseHooks hooks,
             boolean isBackfillSkipped) {
         super(connectorConfig, snapshotChangeEventSourceMetrics);
@@ -104,6 +116,7 @@ public class MySqlSnapshotSplitReadTask
         this.dispatcher = dispatcher;
         this.clock = clock;
         this.snapshotSplit = snapshotSplit;
+        this.isTableIdCaseInsensitive = isTableIdCaseInsensitive;
         this.topicSelector = topicSelector;
         this.snapshotReceiver = snapshotReceiver;
         this.snapshotChangeEventSourceMetrics = snapshotChangeEventSourceMetrics;
@@ -153,13 +166,33 @@ public class MySqlSnapshotSplitReadTask
         if (hooks.getPreLowWatermarkAction() != null) {
             hooks.getPreLowWatermarkAction().accept(jdbcConnection, snapshotSplit);
         }
-        final BinlogOffset lowWatermark = DebeziumUtils.currentBinlogOffset(jdbcConnection);
+
+        // The schema of the table cannot change between the low and the high watermark, so all rows
+        // and binlog events of the split have the same schema.
+        try (ReadCommittedTransaction transaction = new ReadCommittedTransaction(jdbcConnection)) {
+            return readSplit(context, ctx, signalEventDispatcher, transaction);
+        }
+    }
+
+    private SnapshotResult<MySqlOffsetContext> readSplit(
+            ChangeEventSourceContext context,
+            MySqlSnapshotContext ctx,
+            SignalEventDispatcher signalEventDispatcher,
+            ReadCommittedTransaction transaction)
+            throws Exception {
+        final Table splitTable = databaseSchema.tableFor(snapshotSplit.getTableId());
+        final PositionedTableChange currentSchema = readCurrentSchema(ctx.partition);
+        final Table table = getTableForReading(splitTable, currentSchema.getTable());
+        databaseSchema.refresh(table);
+        final BinlogOffset lowWatermark = currentSchema.getValidFrom();
         LOG.info(
                 "Snapshot step 1 - Determining low watermark {} for split {}",
                 lowWatermark,
                 snapshotSplit);
         ((SnapshotSplitReader.SnapshotSplitChangeEventSourceContextImpl) (context))
                 .setLowWatermark(lowWatermark);
+        ((SnapshotSplitReader.SnapshotSplitChangeEventSourceContextImpl) (context))
+                .setTableSchema(new TableChange(TableChangeType.CREATE, table));
         signalEventDispatcher.dispatchWatermarkEvent(
                 snapshotSplit, lowWatermark, SignalEventDispatcher.WatermarkKind.LOW);
 
@@ -168,33 +201,15 @@ public class MySqlSnapshotSplitReadTask
         }
 
         LOG.info("Snapshot step 2 - Snapshotting data");
-        createDataEvents(ctx, snapshotSplit.getTableId());
+        final BinlogOffset highWatermark =
+                createDataEvents(ctx, snapshotSplit.getTableId(), lowWatermark, transaction);
 
-        if (hooks.getPreHighWatermarkAction() != null) {
-            hooks.getPreHighWatermarkAction().accept(jdbcConnection, snapshotSplit);
-        }
-
-        BinlogOffset highWatermark;
-        if (isBackfillSkipped) {
-            // Directly set HW = LW if backfill is skipped. Binlog events created during snapshot
-            // phase could be processed later in binlog reading phase.
-            //
-            // Note that this behaviour downgrades the delivery guarantee to at-least-once. We can't
-            // promise that the snapshot is exactly the view of the table at low watermark moment,
-            // so binlog events created during snapshot might be replayed later in binlog reading
-            // phase.
-            highWatermark = lowWatermark;
-        } else {
-            // Get the current binlog offset as HW
-            highWatermark = DebeziumUtils.currentBinlogOffset(jdbcConnection);
-        }
-
-        LOG.info(
-                "Snapshot step 3 - Determining high watermark {} for split {}",
-                highWatermark,
-                snapshotSplit);
         signalEventDispatcher.dispatchWatermarkEvent(
-                snapshotSplit, highWatermark, SignalEventDispatcher.WatermarkKind.HIGH);
+                snapshotSplit,
+                highWatermark,
+                SignalEventDispatcher.WatermarkKind.HIGH,
+                serializeSchemaAtHighWatermark(
+                        splitTable, currentSchema.getTable(), table, highWatermark));
         ((SnapshotSplitReader.SnapshotSplitChangeEventSourceContextImpl) (context))
                 .setHighWatermark(highWatermark);
 
@@ -202,6 +217,69 @@ public class MySqlSnapshotSplitReadTask
             hooks.getPostHighWatermarkAction().accept(jdbcConnection, snapshotSplit);
         }
         return SnapshotResult.completed(ctx.offset);
+    }
+
+    /** Reads the current schema of the table with the low watermark as its offset. */
+    private PositionedTableChange readCurrentSchema(MySqlPartition partition) {
+        final TableId tableId = snapshotSplit.getTableId();
+        try (MySqlSchema mySqlSchema = new MySqlSchema(sourceConfig, isTableIdCaseInsensitive)) {
+            return mySqlSchema.readPositionedTableSchema(partition, jdbcConnection, tableId);
+        } catch (SQLException e) {
+            throw new ConnectException("Snapshotting of table " + tableId + " failed", e);
+        }
+    }
+
+    /**
+     * All splits of a table in a pipeline must fit the CreateTableEvent that was sent first.
+     * Changed types are sent after the snapshot, if the pipeline sends schema changes and reads the
+     * binlog.
+     */
+    private Table getTableForReading(Table splitTable, Table currentTable) {
+        if (!sourceConfig.isFailOnSchemaChangeInSnapshot()) {
+            return currentTable;
+        }
+        final boolean haveSameColumns = TableSchemaUtils.haveSameColumns(splitTable, currentTable);
+        if (haveSameColumns && TableSchemaUtils.haveSameGeneralTypes(splitTable, currentTable)) {
+            return currentTable;
+        }
+        if (haveSameColumns
+                && sourceConfig.isIncludeSchemaChanges()
+                && !sourceConfig.getStartupOptions().isSnapshotOnly()) {
+            LOG.warn(
+                    "Split {} is read with the types that the columns had before they were "
+                            + "changed, like the other splits of the table.",
+                    snapshotSplit.splitId());
+            return splitTable;
+        }
+        throw new FlinkRuntimeException(
+                String.format(
+                        "The columns of table %s were changed while its snapshot was being read. "
+                                + "Restart the job without state to read the table with the new "
+                                + "columns.",
+                        currentTable.id()));
+    }
+
+    /**
+     * The snapshot contains the changes from before the high watermark, so the binlog is read with
+     * the current schema from there. The previous table is still needed if the split was read with
+     * its types, or if the primary key was changed, which decides which split a row belongs to.
+     */
+    private byte[] serializeSchemaAtHighWatermark(
+            Table splitTable, Table currentTable, Table table, BinlogOffset highWatermark)
+            throws IOException {
+        final boolean isSplitTableNeeded =
+                table == splitTable
+                        || !currentTable
+                                .primaryKeyColumnNames()
+                                .equals(splitTable.primaryKeyColumnNames());
+        return MySqlSplitSerializer.serializeTableSchemas(
+                Collections.singletonMap(
+                        currentTable.id(),
+                        new PositionedTableChange(
+                                new TableChange(TableChangeType.CREATE, currentTable),
+                                highWatermark,
+                                null,
+                                isSplitTableNeeded ? splitTable : null)));
     }
 
     @Override
@@ -224,20 +302,63 @@ public class MySqlSnapshotSplitReadTask
         }
     }
 
-    private void createDataEvents(MySqlSnapshotContext snapshotContext, TableId tableId)
+    /** Determines the high watermark of the split and releases the metadata lock of its table. */
+    private BinlogOffset determineHighWatermark(
+            BinlogOffset lowWatermark, ReadCommittedTransaction transaction) throws Exception {
+        if (hooks.getPreHighWatermarkAction() != null) {
+            hooks.getPreHighWatermarkAction().accept(jdbcConnection, snapshotSplit);
+        }
+
+        BinlogOffset highWatermark;
+        if (isBackfillSkipped) {
+            // Directly set HW = LW if backfill is skipped. Binlog events created during snapshot
+            // phase could be processed later in binlog reading phase.
+            //
+            // Note that this behaviour downgrades the delivery guarantee to at-least-once. We can't
+            // promise that the snapshot is exactly the view of the table at low watermark moment,
+            // so binlog events created during snapshot might be replayed later in binlog reading
+            // phase.
+            highWatermark = lowWatermark;
+        } else {
+            // Get the current binlog offset as HW
+            highWatermark = DebeziumUtils.currentBinlogOffset(jdbcConnection);
+        }
+        transaction.close();
+
+        LOG.info(
+                "Snapshot step 3 - Determining high watermark {} for split {}",
+                highWatermark,
+                snapshotSplit);
+        return highWatermark;
+    }
+
+    /** Returns the high watermark of the split. */
+    private BinlogOffset createDataEvents(
+            MySqlSnapshotContext snapshotContext,
+            TableId tableId,
+            BinlogOffset lowWatermark,
+            ReadCommittedTransaction transaction)
             throws Exception {
         LOG.debug("Snapshotting table {}", tableId);
-        createDataEventsForTable(
-                snapshotContext, snapshotReceiver, databaseSchema.tableFor(tableId));
+        final BinlogOffset highWatermark =
+                createDataEventsForTable(
+                        snapshotContext,
+                        snapshotReceiver,
+                        databaseSchema.tableFor(tableId),
+                        lowWatermark,
+                        transaction);
         snapshotReceiver.completeSnapshot();
+        return highWatermark;
     }
 
     /** Dispatches the data change events for the records of a single table. */
-    private void createDataEventsForTable(
+    private BinlogOffset createDataEventsForTable(
             MySqlSnapshotContext snapshotContext,
             EventDispatcher.SnapshotReceiver<MySqlPartition> snapshotReceiver,
-            Table table)
-            throws InterruptedException {
+            Table table,
+            BinlogOffset lowWatermark,
+            ReadCommittedTransaction transaction)
+            throws Exception {
 
         long exportStart = clock.currentTimeInMillis();
         LOG.info("Exporting data from split '{}' of table {}", snapshotSplit.splitId(), table.id());
@@ -254,6 +375,7 @@ public class MySqlSnapshotSplitReadTask
                 table.id(),
                 selectSql);
 
+        BinlogOffset highWatermark = null;
         try (PreparedStatement selectStatement =
                         StatementUtils.readTableSplitDataStatement(
                                 jdbcConnection,
@@ -267,6 +389,11 @@ public class MySqlSnapshotSplitReadTask
                 ResultSet rs = selectStatement.executeQuery()) {
 
             ColumnUtils.ColumnArray columnArray = ColumnUtils.toArray(rs, table);
+            if (selectStatement.getFetchSize() != Integer.MIN_VALUE) {
+                // The result of the query is complete, so the lock is not held while the rows are
+                // dispatched. That can take long without a backfill if the sink is slow.
+                highWatermark = determineHighWatermark(lowWatermark, transaction);
+            }
             long rows = 0;
             Threads.Timer logTimer = getTableScanLogTimer();
 
@@ -303,6 +430,10 @@ public class MySqlSnapshotSplitReadTask
         } catch (SQLException e) {
             throw new ConnectException("Snapshotting of table " + table.id() + " failed", e);
         }
+        // Rows that MySQL streams one by one have to be read before the next statement.
+        return highWatermark == null
+                ? determineHighWatermark(lowWatermark, transaction)
+                : highWatermark;
     }
 
     protected ChangeRecordEmitter<MySqlPartition> getChangeRecordEmitter(

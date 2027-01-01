@@ -24,6 +24,7 @@ import io.debezium.relational.history.TableChanges.TableChange;
 
 import javax.annotation.Nullable;
 
+import java.util.HashMap;
 import java.util.Map;
 
 /** The state of split to describe the binlog of MySql table(s). */
@@ -32,6 +33,9 @@ public class MySqlBinlogSplitState extends MySqlSplitState {
     @Nullable private BinlogOffset startingOffset;
     @Nullable private BinlogOffset endingOffset;
     private final Map<TableId, TableChange> tableSchemas;
+
+    /** The lowest high watermark of each table in the snapshot, computed when it is needed. */
+    @Nullable private Map<TableId, BinlogOffset> lowestHighWatermarks;
 
     public MySqlBinlogSplitState(MySqlBinlogSplit split) {
         super(split);
@@ -64,6 +68,35 @@ public class MySqlBinlogSplitState extends MySqlSplitState {
 
     public void recordSchema(TableId tableId, TableChange latestTableChange) {
         this.tableSchemas.put(tableId, latestTableChange);
+    }
+
+    /** Whether all snapshot splits of the table were read after the given offset. */
+    public boolean isContainedInSnapshot(TableId tableId, BinlogOffset offset) {
+        if (lowestHighWatermarks == null) {
+            lowestHighWatermarks = new HashMap<>();
+            for (FinishedSnapshotSplitInfo splitInfo :
+                    split.asBinlogSplit().getFinishedSnapshotSplitInfos()) {
+                lowestHighWatermarks.merge(
+                        splitInfo.getTableId(),
+                        splitInfo.getHighWatermark(),
+                        (left, right) -> left.isBefore(right) ? left : right);
+            }
+        }
+        BinlogOffset lowestHighWatermark = lowestHighWatermarks.get(tableId);
+        if (lowestHighWatermark == null && !tableSchemas.containsKey(tableId)) {
+            // a statement can contain the name in another case
+            lowestHighWatermark =
+                    lowestHighWatermarks.entrySet().stream()
+                            .filter(
+                                    entry ->
+                                            entry.getKey()
+                                                    .identifier()
+                                                    .equalsIgnoreCase(tableId.identifier()))
+                            .map(Map.Entry::getValue)
+                            .findFirst()
+                            .orElse(null);
+        }
+        return lowestHighWatermark != null && offset.isAtOrBefore(lowestHighWatermark);
     }
 
     public MySqlBinlogSplit toMySqlSplit() {

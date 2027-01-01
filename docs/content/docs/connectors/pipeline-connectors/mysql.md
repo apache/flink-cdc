@@ -437,6 +437,12 @@ source:
   # ...
 ```
 
+**Note:** In the `initial` and `snapshot` startup modes, do not add, drop, rename or move columns of a table until all its snapshot chunks are read. The job fails if a chunk is read with changed columns, and has to be started again without state. The same applies to changed column types in the `snapshot` startup mode, or if `schema-change.enabled` is `false`. In the `initial` startup mode, schema changes after that are sent to the downstream sinks as usual.
+
+A DDL statement on a table waits until the running snapshot queries on this table are complete. Other statements on the table wait behind the DDL statement.
+
+If gh-ost or pt-osc replaces a table with a copy that was created before the job read the binlog, for example before the job was started, the column changes are sent to the downstream sinks as schema change events. The job fails if the order of the remaining columns was changed. For copies that are created while the job is running, enable `scan.parse.online.schema.changes.enabled`.
+
 ## Available Source metrics
 
 Metrics can help understand the progress of assignments, and the following are the supported [Flink metrics](https://nightlies.apache.org/flink/flink-docs-master/docs/ops/metrics/):

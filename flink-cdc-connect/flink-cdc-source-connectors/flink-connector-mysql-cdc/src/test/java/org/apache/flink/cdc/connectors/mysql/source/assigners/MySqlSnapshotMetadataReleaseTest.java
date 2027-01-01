@@ -219,7 +219,7 @@ class MySqlSnapshotMetadataReleaseTest {
     }
 
     @Test
-    void testInlineSplitStillReleasesAfterAddBackBumpedGeneration() {
+    void testSentinelStillReleasesAfterAddBackBumpedGeneration() {
         MySqlHybridSplitAssigner assigner = buildFinishedSnapshotAssigner(false);
         MySqlSplit binlogSplit = assigner.getNext().get();
 
@@ -228,9 +228,9 @@ class MySqlSnapshotMetadataReleaseTest {
         assertThat(assigner.getBinlogAssignmentGeneration()).isGreaterThan(0L);
         assertThat(assigner.getNext()).isPresent().get().isInstanceOf(MySqlBinlogSplit.class);
 
-        // an inline reader never requests meta groups, so it never learns the bumped generation
-        // and reports COMPLETE_WITHOUT_META_GENERATION. Release must still happen, otherwise the
-        // optimization silently stops working for small tables after any failover.
+        // a reader that requested nothing, for example because it restored a complete split, never
+        // learns the bumped generation and reports COMPLETE_WITHOUT_META_GENERATION. Release must
+        // still happen, otherwise the optimization silently stops working in that case.
         assigner.onBinlogSplitMetaAssembled(
                 BinlogSplitMetaAssembledEvent.COMPLETE_WITHOUT_META_GENERATION);
         assigner.snapshotState(2L);

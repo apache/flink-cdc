@@ -18,10 +18,13 @@
 package org.apache.flink.cdc.connectors.mysql.schema;
 
 import org.apache.flink.cdc.connectors.mysql.debezium.DebeziumUtils;
+import org.apache.flink.cdc.connectors.mysql.debezium.ReadCommittedTransaction;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
+import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.connectors.mysql.source.utils.StatementUtils;
 import org.apache.flink.util.FlinkRuntimeException;
 
+import io.debezium.connector.mysql.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.connector.mysql.MySqlOffsetContext;
@@ -68,6 +71,20 @@ public class MySqlSchema implements AutoCloseable {
             schemasByTableId.put(tableId, schema);
         }
         return schema;
+    }
+
+    /**
+     * Reads the current table schema and the binlog offset it is valid from.
+     *
+     * <p>This must run in a transaction, see {@link ReadCommittedTransaction}. No DDL statement on
+     * the table can complete until the transaction ends.
+     */
+    public PositionedTableChange readPositionedTableSchema(
+            MySqlPartition partition, MySqlConnection jdbc, TableId tableId) throws SQLException {
+        jdbc.query(
+                String.format("SELECT 1 FROM %s LIMIT 0", StatementUtils.quote(tableId)), rs -> {});
+        final BinlogOffset offset = DebeziumUtils.currentBinlogOffset(jdbc);
+        return new PositionedTableChange(buildTableSchema(partition, jdbc, tableId), offset);
     }
 
     // ------------------------------------------------------------------------------------------

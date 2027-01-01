@@ -22,6 +22,7 @@ import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.cdc.common.annotation.Internal;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange;
 import org.apache.flink.cdc.connectors.mysql.source.assigners.MySqlHybridSplitAssigner;
 import org.apache.flink.cdc.connectors.mysql.source.assigners.MySqlSplitAssigner;
 import org.apache.flink.cdc.connectors.mysql.source.assigners.state.PendingSplitsState;
@@ -30,6 +31,8 @@ import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitAssignedEv
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitMetaAssembledEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitMetaEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitMetaRequestEvent;
+import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitTableSchemasEvent;
+import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitTableSchemasRequestEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitUpdateAckEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitUpdateRequestEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.FinishedSnapshotSplitsAckEvent;
@@ -41,11 +44,13 @@ import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.connectors.mysql.source.split.FinishedSnapshotSplitInfo;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlBinlogSplit;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplit;
+import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplitSerializer;
 import org.apache.flink.util.CollectionUtil;
 import org.apache.flink.util.FlinkRuntimeException;
 
 import org.apache.flink.shaded.guava31.com.google.common.collect.Lists;
 
+import io.debezium.relational.TableId;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,6 +58,8 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -71,6 +78,9 @@ import static org.apache.flink.cdc.connectors.mysql.source.assigners.AssignerSta
 public class MySqlSourceEnumerator implements SplitEnumerator<MySqlSplit, PendingSplitsState> {
     private static final Logger LOG = LoggerFactory.getLogger(MySqlSourceEnumerator.class);
     private static final long CHECK_EVENT_INTERVAL = 30_000L;
+
+    /** Keeps an event with table schemas well below the RPC frame size. */
+    private static final int TABLE_SCHEMAS_GROUP_BYTES = 1024 * 1024;
 
     private final SplitEnumeratorContext<MySqlSplit> context;
     private final MySqlSourceConfig sourceConfig;
@@ -174,6 +184,7 @@ public class MySqlSourceEnumerator implements SplitEnumerator<MySqlSplit, Pendin
                     (FinishedSnapshotSplitsReportEvent) sourceEvent;
             Map<String, BinlogOffset> finishedOffsets = reportEvent.getFinishedOffsets();
 
+            updateTableSchemas(reportEvent);
             splitAssigner.onFinishedSplits(finishedOffsets);
             requestBinlogSplitUpdateIfNeed();
 
@@ -186,6 +197,8 @@ public class MySqlSourceEnumerator implements SplitEnumerator<MySqlSplit, Pendin
                     "The enumerator receives request for binlog split meta from subtask {}.",
                     subtaskId);
             sendBinlogMeta(subtaskId, (BinlogSplitMetaRequestEvent) sourceEvent);
+        } else if (sourceEvent instanceof BinlogSplitTableSchemasRequestEvent) {
+            sendTableSchemas(subtaskId, (BinlogSplitTableSchemasRequestEvent) sourceEvent);
         } else if (sourceEvent instanceof BinlogSplitUpdateAckEvent) {
             LOG.info(
                     "The enumerator receives event that the binlog split has been updated from subtask {}. ",
@@ -347,6 +360,69 @@ public class MySqlSourceEnumerator implements SplitEnumerator<MySqlSplit, Pendin
         }
     }
 
+    private void updateTableSchemas(FinishedSnapshotSplitsReportEvent reportEvent) {
+        reportEvent
+                .getTableSchemas()
+                .forEach(
+                        (splitId, tableSchemas) -> {
+                            final BinlogOffset highWatermark =
+                                    reportEvent.getFinishedOffsets().get(splitId);
+                            try {
+                                MySqlSplitSerializer.deserializeTableSchemas(tableSchemas)
+                                        .forEach(
+                                                (tableId, tableSchema) ->
+                                                        splitAssigner.updateTableSchema(
+                                                                tableId,
+                                                                tableSchema,
+                                                                highWatermark));
+                            } catch (IOException e) {
+                                throw new FlinkRuntimeException(
+                                        "Failed to deserialize the table schema of split "
+                                                + splitId,
+                                        e);
+                            }
+                        });
+    }
+
+    /** Sends the next table schemas, up to about {@link #TABLE_SCHEMAS_GROUP_BYTES}. */
+    private void sendTableSchemas(int subTask, BinlogSplitTableSchemasRequestEvent requestEvent) {
+        final Collection<PositionedTableChange> tableSchemas =
+                splitAssigner instanceof MySqlHybridSplitAssigner
+                        ? ((MySqlHybridSplitAssigner) splitAssigner).getPositionedTableSchemas()
+                        : Collections.emptyList();
+        final String lastTable = requestEvent.getLastTable();
+        final List<byte[]> group = new ArrayList<>();
+        int groupBytes = 0;
+        boolean isLastGroup = true;
+        try {
+            for (PositionedTableChange tableSchema : tableSchemas) {
+                final TableId tableId = tableSchema.getId();
+                if (lastTable != null && tableId.identifier().compareTo(lastTable) <= 0) {
+                    continue;
+                }
+                if (groupBytes >= TABLE_SCHEMAS_GROUP_BYTES) {
+                    isLastGroup = false;
+                    break;
+                }
+                final byte[] serialized =
+                        MySqlSplitSerializer.serializeTableSchemas(
+                                Collections.singletonMap(tableId, tableSchema));
+                group.add(serialized);
+                groupBytes += serialized.length;
+            }
+        } catch (IOException e) {
+            throw new FlinkRuntimeException("Failed to serialize the table schemas.", e);
+        }
+        context.sendEventToSourceReader(
+                subTask,
+                new BinlogSplitTableSchemasEvent(
+                        requestEvent.getSplitId(),
+                        lastTable,
+                        group,
+                        isLastGroup,
+                        currentBinlogAssignmentGeneration()));
+    }
+
     private void sendBinlogMeta(int subTask, BinlogSplitMetaRequestEvent requestEvent) {
         // After the snapshot metadata has been released, the finished-split infos are gone. A meta
         // request arriving now can only come from a failed reader attempt: a live reader that has
@@ -417,7 +493,8 @@ public class MySqlSourceEnumerator implements SplitEnumerator<MySqlSplit, Pendin
 
     /**
      * The current binlog split assignment generation, or 0 when not in hybrid mode. Stamped onto
-     * the meta groups served to a reader so a stale assembled event can be filtered out.
+     * the meta groups and table schemas served to a reader so a stale assembled event can be
+     * filtered out.
      */
     private long currentBinlogAssignmentGeneration() {
         return splitAssigner instanceof MySqlHybridSplitAssigner

@@ -74,6 +74,7 @@ public class MySqlSourceConfig implements Serializable {
     public static boolean useLegacyJsonFormat = true;
     private final boolean assignUnboundedChunkFirst;
     private final boolean releaseSnapshotMetadataEnabled;
+    private final boolean failOnSchemaChangeInSnapshot;
 
     // --------------------------------------------------------------------------------------------
     // Debezium Configurations
@@ -118,6 +119,7 @@ public class MySqlSourceConfig implements Serializable {
             boolean useLegacyJsonFormat,
             boolean assignUnboundedChunkFirst,
             boolean releaseSnapshotMetadataEnabled,
+            boolean failOnSchemaChangeInSnapshot,
             double scanRateLimitRecordsPerSecond) {
         this.hostname = checkNotNull(hostname);
         this.port = port;
@@ -167,6 +169,7 @@ public class MySqlSourceConfig implements Serializable {
         this.useLegacyJsonFormat = useLegacyJsonFormat;
         this.assignUnboundedChunkFirst = assignUnboundedChunkFirst;
         this.releaseSnapshotMetadataEnabled = releaseSnapshotMetadataEnabled;
+        this.failOnSchemaChangeInSnapshot = failOnSchemaChangeInSnapshot;
         this.scanRateLimitRecordsPerSecond = scanRateLimitRecordsPerSecond;
     }
 
@@ -257,6 +260,11 @@ public class MySqlSourceConfig implements Serializable {
 
     public boolean isReleaseSnapshotMetadataEnabled() {
         return releaseSnapshotMetadataEnabled;
+    }
+
+    /** See {@link MySqlSourceConfigFactory#failOnSchemaChangeInSnapshot(boolean)}. */
+    public boolean isFailOnSchemaChangeInSnapshot() {
+        return failOnSchemaChangeInSnapshot;
     }
 
     public boolean isCloseIdleReaders() {

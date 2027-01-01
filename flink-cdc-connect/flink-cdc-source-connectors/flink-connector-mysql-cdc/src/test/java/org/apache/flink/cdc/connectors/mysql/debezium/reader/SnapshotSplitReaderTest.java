@@ -24,6 +24,7 @@ import org.apache.flink.cdc.connectors.mysql.source.assigners.MySqlSnapshotSplit
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfigFactory;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplit;
+import org.apache.flink.cdc.connectors.mysql.source.split.SourceRecords;
 import org.apache.flink.cdc.connectors.mysql.source.utils.hooks.SnapshotPhaseHooks;
 import org.apache.flink.cdc.connectors.mysql.testutils.RecordsFormatter;
 import org.apache.flink.cdc.connectors.mysql.testutils.UniqueDatabase;
@@ -40,13 +41,22 @@ import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
+import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.apache.flink.cdc.connectors.mysql.testutils.MetricsUtils.getMySqlSplitEnumeratorContext;
 
@@ -568,6 +578,99 @@ class SnapshotSplitReaderTest extends MySqlSourceTestBase {
     }
 
     @Test
+    void testSchemaChangeDoesNotWaitForSlowSinkWithoutBackfill() throws Exception {
+        String tableName = "customers_even_dist";
+        String tableId = customerDatabase.getDatabaseName() + "." + tableName;
+        MySqlSourceConfig sourceConfig =
+                getConfig(customerDatabase, new String[] {tableName}, 4, true);
+        StatefulTaskContext statefulTaskContext =
+                new StatefulTaskContext(sourceConfig, binaryLogClient, mySqlConnection);
+        List<MySqlSplit> mySqlSplits = getMySqlSplits(sourceConfig);
+
+        // More rows than the queue of the split can hold
+        String newRows =
+                IntStream.range(1000, 3000)
+                        .mapToObj(id -> "(" + id + ", 'user', 'Shanghai', '123567891234')")
+                        .collect(Collectors.joining(", "));
+        SnapshotPhaseHooks snapshotHooks = new SnapshotPhaseHooks();
+        CountDownLatch splitIsLocked = new CountDownLatch(1);
+        snapshotHooks.setPostLowWatermarkAction((connection, split) -> splitIsLocked.countDown());
+
+        List<SourceRecord> records = new ArrayList<>();
+        SnapshotSplitReader snapshotSplitReader =
+                new SnapshotSplitReader(statefulTaskContext, 0, snapshotHooks);
+        try (Connection connection = customerDatabase.getJdbcConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("INSERT INTO " + tableId + " VALUES " + newRows);
+
+            // The last split has no upper bound. Nobody polls its rows, as with a slow sink.
+            snapshotSplitReader.submitSplit(mySqlSplits.get(mySqlSplits.size() - 1));
+            Assertions.assertThat(splitIsLocked.await(30, TimeUnit.SECONDS)).isTrue();
+            statement.execute("SET SESSION lock_wait_timeout = 20");
+            Assertions.assertThatCode(
+                            () ->
+                                    statement.execute(
+                                            "ALTER TABLE " + tableId + " DROP COLUMN address"))
+                    .doesNotThrowAnyException();
+
+            Iterator<SourceRecords> batch;
+            while ((batch = snapshotSplitReader.pollSplitRecords()) != null) {
+                while (batch.hasNext()) {
+                    records.addAll(batch.next().getSourceRecordList());
+                }
+            }
+        } finally {
+            snapshotSplitReader.close();
+        }
+
+        // The rows still have the schema from before the change
+        final DataType dataType =
+                DataTypes.ROW(
+                        DataTypes.FIELD("id", DataTypes.BIGINT()),
+                        DataTypes.FIELD("address", DataTypes.STRING()));
+        List<String> expected =
+                IntStream.concat(IntStream.of(109, 110), IntStream.range(1000, 3000))
+                        .mapToObj(id -> "+I[" + id + ", Shanghai]")
+                        .collect(Collectors.toList());
+        assertEqualsInAnyOrder(expected, formatResult(records, dataType));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+    void testReadSplitsWithOtherFetchModes(boolean skipSnapshotBackfill, boolean useCursorFetch)
+            throws Exception {
+        // MySQL either keeps the result for a cursor or streams the rows one by one
+        Properties jdbcProperties = new Properties();
+        jdbcProperties.setProperty("useCursorFetch", String.valueOf(useCursorFetch));
+        MySqlSourceConfig sourceConfig =
+                getConfigFactory(
+                                customerDatabase,
+                                new String[] {"customers_even_dist"},
+                                4,
+                                skipSnapshotBackfill)
+                        .fetchSize(useCursorFetch ? 2 : Integer.MIN_VALUE)
+                        .jdbcProperties(jdbcProperties)
+                        .createConfig(0);
+        StatefulTaskContext statefulTaskContext =
+                new StatefulTaskContext(
+                        sourceConfig,
+                        binaryLogClient,
+                        DebeziumUtils.createMySqlConnection(sourceConfig));
+        final DataType dataType = DataTypes.ROW(DataTypes.FIELD("id", DataTypes.BIGINT()));
+        List<MySqlSplit> mySqlSplits = getMySqlSplits(sourceConfig);
+
+        List<String> actual =
+                readTableSnapshotSplits(
+                        mySqlSplits, statefulTaskContext, mySqlSplits.size(), dataType);
+
+        List<String> expected =
+                IntStream.rangeClosed(101, 110)
+                        .mapToObj(id -> "+I[" + id + "]")
+                        .collect(Collectors.toList());
+        assertEqualsInAnyOrder(expected, actual);
+    }
+
+    @Test
     void testMultipleSplitsWithBackfill() throws Exception {
         String tableName = "customers_even_dist";
         String tableId = customerDatabase.getDatabaseName() + "." + tableName;
@@ -726,6 +829,15 @@ class SnapshotSplitReaderTest extends MySqlSourceTestBase {
             String[] captureTables,
             int splitSize,
             boolean skipSnapshotBackfill) {
+        return getConfigFactory(database, captureTables, splitSize, skipSnapshotBackfill)
+                .createConfig(0);
+    }
+
+    private static MySqlSourceConfigFactory getConfigFactory(
+            UniqueDatabase database,
+            String[] captureTables,
+            int splitSize,
+            boolean skipSnapshotBackfill) {
         String[] captureTableIds =
                 Arrays.stream(captureTables)
                         .map(tableName -> database.getDatabaseName() + "." + tableName)
@@ -741,8 +853,7 @@ class SnapshotSplitReaderTest extends MySqlSourceTestBase {
                 .splitSize(splitSize)
                 .fetchSize(2)
                 .password(database.getPassword())
-                .skipSnapshotBackfill(skipSnapshotBackfill)
-                .createConfig(0);
+                .skipSnapshotBackfill(skipSnapshotBackfill);
     }
 
     private boolean executeSql(MySqlSourceConfig sourceConfig, String[] sqlStatements) {

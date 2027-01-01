@@ -19,16 +19,23 @@ package org.apache.flink.cdc.connectors.mysql.source.split;
 
 import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 
+import io.debezium.relational.TableId;
+import io.debezium.relational.history.TableChanges.TableChange;
+
 import javax.annotation.Nullable;
+
+import java.util.Map;
 
 /** The state of split to describe the binlog of MySql table(s). */
 public class MySqlSnapshotSplitState extends MySqlSplitState {
 
     @Nullable private BinlogOffset highWatermark;
+    private Map<TableId, TableChange> tableSchemas;
 
     public MySqlSnapshotSplitState(MySqlSnapshotSplit split) {
         super(split);
         this.highWatermark = split.getHighWatermark();
+        this.tableSchemas = split.getTableSchemas();
     }
 
     @Nullable
@@ -40,6 +47,10 @@ public class MySqlSnapshotSplitState extends MySqlSplitState {
         this.highWatermark = highWatermark;
     }
 
+    public void setTableSchemas(Map<TableId, TableChange> tableSchemas) {
+        this.tableSchemas = tableSchemas;
+    }
+
     public MySqlSnapshotSplit toMySqlSplit() {
         final MySqlSnapshotSplit snapshotSplit = split.asSnapshotSplit();
         return new MySqlSnapshotSplit(
@@ -49,7 +60,7 @@ public class MySqlSnapshotSplitState extends MySqlSplitState {
                 snapshotSplit.getSplitStart(),
                 snapshotSplit.getSplitEnd(),
                 getHighWatermark(),
-                snapshotSplit.getTableSchemas());
+                tableSchemas);
     }
 
     @Override

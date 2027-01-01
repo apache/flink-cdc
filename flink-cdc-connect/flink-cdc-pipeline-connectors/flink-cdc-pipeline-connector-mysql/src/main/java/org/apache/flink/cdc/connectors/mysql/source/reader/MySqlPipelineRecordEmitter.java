@@ -18,14 +18,22 @@
 package org.apache.flink.cdc.connectors.mysql.source.reader;
 
 import org.apache.flink.api.connector.source.SourceOutput;
+import org.apache.flink.cdc.common.event.AlterColumnTypeEvent;
 import org.apache.flink.cdc.common.event.CreateTableEvent;
 import org.apache.flink.cdc.common.event.Event;
+import org.apache.flink.cdc.common.event.SchemaChangeEvent;
 import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.common.types.DataType;
+import org.apache.flink.cdc.common.types.DataTypeFamily;
+import org.apache.flink.cdc.common.utils.SchemaMergingUtils;
+import org.apache.flink.cdc.common.utils.SchemaUtils;
 import org.apache.flink.cdc.connectors.mysql.schema.MySqlFieldDefinition;
 import org.apache.flink.cdc.connectors.mysql.schema.MySqlTableDefinition;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange.Removal;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.metrics.MySqlSourceReaderMetrics;
+import org.apache.flink.cdc.connectors.mysql.source.split.MySqlBinlogSplitState;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSnapshotSplit;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplit;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplitState;
@@ -34,7 +42,9 @@ import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
 import org.apache.flink.cdc.connectors.mysql.utils.MySqlTypeUtils;
 import org.apache.flink.cdc.debezium.DebeziumDeserializationSchema;
 import org.apache.flink.cdc.debezium.event.DebeziumEventDeserializationSchema;
+import org.apache.flink.cdc.debezium.history.FlinkJsonTableChangeSerializer;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
+import org.apache.flink.util.FlinkRuntimeException;
 
 import io.debezium.connector.mysql.antlr.MySqlAntlrDdlParser;
 import io.debezium.jdbc.JdbcConnection;
@@ -43,6 +53,7 @@ import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
+import io.debezium.relational.history.HistoryRecord;
 import io.debezium.relational.history.TableChanges;
 import io.debezium.text.ParsingException;
 import org.apache.commons.lang3.StringUtils;
@@ -50,6 +61,7 @@ import org.apache.kafka.connect.source.SourceRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -60,12 +72,15 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.flink.cdc.connectors.mysql.debezium.DebeziumUtils.openJdbcConnection;
+import static org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils.getHistoryRecord;
 import static org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils.getTableId;
 import static org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils.isDataChangeRecord;
 import static org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils.isLowWatermarkEvent;
 import static org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils.isSchemaChangeEvent;
+import static org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils.isTableSchemaUpdate;
 import static org.apache.flink.cdc.connectors.mysql.source.utils.TableDiscoveryUtils.listTables;
 
 /** The {@link RecordEmitter} implementation for pipeline mysql connector. */
@@ -87,6 +102,9 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
     private final DebeziumDeserializationSchema<Event> debeziumDeserializationSchema;
 
     private final Map<TableId, CreateTableEvent> createTableEventCache;
+
+    /** The types that were changed since the splits of a table were created. */
+    private final Map<TableId, SchemaChangeEvent> typeChanges = new HashMap<>();
 
     public MySqlPipelineRecordEmitter(
             DebeziumDeserializationSchema<Event> debeziumDeserializationSchema,
@@ -116,12 +134,20 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
             createTableEventCache.putAll(generateCreateTableEvent(sourceConfig));
         } else {
             for (TableChanges.TableChange tableChange : split.getTableSchemas().values()) {
+                if (PositionedTableChange.removalOf(tableChange) == Removal.DROPPED) {
+                    // it is sent with its next schema if it is created again
+                    continue;
+                }
                 CreateTableEvent createTableEvent =
                         new CreateTableEvent(
                                 toCdcTableId(tableChange.getId()),
                                 buildSchemaFromTable(tableChange.getTable()));
                 ((DebeziumEventDeserializationSchema) debeziumDeserializationSchema)
                         .applyChangeEvent(createTableEvent);
+                final Table splitTable = PositionedTableChange.splitTableOf(tableChange);
+                if (splitTable != null && split.isBinlogSplit()) {
+                    addTypeChanges(tableChange.getId(), splitTable, createTableEvent.getSchema());
+                }
             }
         }
     }
@@ -140,10 +166,11 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
         } else if (isLowWatermarkEvent(element) && splitState.isSnapshotSplitState()) {
             // In Snapshot phase of INITIAL startup mode, we lazily send CreateTableEvent to
             // downstream to avoid checkpoint timeout.
-            TableId tableId = splitState.asSnapshotSplitState().toMySqlSplit().getTableId();
+            MySqlSnapshotSplit split = splitState.asSnapshotSplitState().toMySqlSplit();
+            TableId tableId = split.getTableId();
             if (!alreadySendCreateTableTables.contains(tableId)) {
                 try (JdbcConnection jdbc = openJdbcConnection(sourceConfig)) {
-                    sendCreateTableEvent(jdbc, tableId, output);
+                    sendCreateTableEvent(jdbc, split, output);
                     alreadySendCreateTableTables.add(tableId);
                 }
             }
@@ -158,6 +185,10 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
                         output.collect(createTableEvent);
                     }
                     alreadySendCreateTableTables.add(tableId);
+                }
+                final SchemaChangeEvent typeChange = typeChanges.remove(tableId);
+                if (typeChange != null) {
+                    output.collect(typeChange);
                 }
                 // In rare case, we may miss some CreateTableEvents before DataChangeEvents.
                 // Don't send CreateTableEvent for SchemaChangeEvents as it's the latest schema.
@@ -175,7 +206,72 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
                 }
             }
         }
+        if (isSchemaChangeEvent(element)
+                && splitState.isBinlogSplitState()
+                && sourceConfig.isIncludeSchemaChanges()) {
+            emitChangesOfReplacedTable(element, output, splitState.asBinlogSplitState());
+        }
         super.processElement(element, output, splitState);
+    }
+
+    private void addTypeChanges(TableId tableId, Table splitTable, Schema schema) {
+        if (sourceConfig.isIncludeSchemaChanges()) {
+            SchemaMergingUtils.getSchemaDifference(
+                            toCdcTableId(tableId),
+                            withCurrentColumns(buildSchemaFromTable(splitTable), schema),
+                            schema)
+                    .stream()
+                    .filter(event -> event instanceof AlterColumnTypeEvent)
+                    .forEach(event -> typeChanges.put(tableId, event));
+        }
+    }
+
+    /**
+     * The copy that an online schema change tool made of a table can have other columns, but no
+     * statement in the binlog tells them if the copy was created before the job started.
+     */
+    private void emitChangesOfReplacedTable(
+            SourceRecord element, SourceOutput<Event> output, MySqlBinlogSplitState splitState)
+            throws IOException {
+        final HistoryRecord historyRecord = getHistoryRecord(element);
+        if (!isTableSchemaUpdate(historyRecord)) {
+            return;
+        }
+        for (TableChanges.TableChange tableChange :
+                new FlinkJsonTableChangeSerializer()
+                        .deserialize(
+                                historyRecord
+                                        .document()
+                                        .getArray(HistoryRecord.Fields.TABLE_CHANGES),
+                                true)) {
+            if (tableChange.getType() == TableChanges.TableChangeType.DROP) {
+                continue;
+            }
+            final TableChanges.TableChange previous =
+                    splitState.getTableSchemas().get(tableChange.getId());
+            final Schema schema = buildSchemaFromTable(tableChange.getTable());
+            final org.apache.flink.cdc.common.event.TableId tableId =
+                    toCdcTableId(tableChange.getId());
+            Schema evolvedSchema =
+                    previous == null || PositionedTableChange.removalOf(previous) == Removal.DROPPED
+                            ? null
+                            : buildSchemaFromTable(previous.getTable());
+            final List<SchemaChangeEvent> events =
+                    SchemaMergingUtils.getSchemaDifference(tableId, evolvedSchema, schema);
+            for (SchemaChangeEvent event : events) {
+                evolvedSchema = SchemaUtils.applySchemaChangeEvent(evolvedSchema, event);
+            }
+            if (evolvedSchema != null
+                    && !evolvedSchema.getColumnNames().equals(schema.getColumnNames())) {
+                throw new FlinkRuntimeException(
+                        String.format(
+                                "Table %s was replaced by a table with the columns %s, but the "
+                                        + "order of the columns %s cannot be changed downstream.",
+                                tableId, schema.getColumnNames(), evolvedSchema.getColumnNames()));
+            }
+            events.forEach(output::collect);
+            createTableEventCache.put(tableChange.getId(), new CreateTableEvent(tableId, schema));
+        }
     }
 
     private org.apache.flink.cdc.common.event.TableId toCdcTableId(TableId dbzTableId) {
@@ -184,13 +280,60 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
     }
 
     private void sendCreateTableEvent(
-            JdbcConnection jdbc, TableId tableId, SourceOutput<Event> output) {
-        Schema schema = getSchema(jdbc, tableId);
+            JdbcConnection jdbc, MySqlSnapshotSplit split, SourceOutput<Event> output) {
+        TableId tableId = split.getTableId();
+        Schema splitSchema = buildSchemaFromTable(split.getTableSchemas().get(tableId).getTable());
         output.collect(
                 new CreateTableEvent(
-                        org.apache.flink.cdc.common.event.TableId.tableId(
-                                tableId.catalog(), tableId.table()),
-                        schema));
+                        toCdcTableId(tableId),
+                        withCurrentColumns(splitSchema, getSchema(jdbc, tableId))));
+    }
+
+    /**
+     * If the table was altered after it was split, its splits are still read with the types from
+     * that time. The primary key, the comments and the nullability do not matter for reading them,
+     * and neither do the lengths of text and binary columns, so the current ones are sent.
+     */
+    private static Schema withCurrentColumns(Schema splitSchema, Schema currentSchema) {
+        List<org.apache.flink.cdc.common.schema.Column> columns =
+                splitSchema.getColumns().stream()
+                        .map(
+                                column ->
+                                        currentSchema.getColumns().stream()
+                                                .filter(
+                                                        current ->
+                                                                current.getName()
+                                                                        .equalsIgnoreCase(
+                                                                                column.getName()))
+                                                .findFirst()
+                                                .map(
+                                                        current ->
+                                                                isReadable(current, column)
+                                                                        ? current
+                                                                        : column.copy(
+                                                                                current.getName()))
+                                                .orElse(column))
+                        .collect(Collectors.toList());
+        // the table can already have other columns if all its splits are read
+        boolean hasPrimaryKey =
+                columns.stream()
+                        .map(org.apache.flink.cdc.common.schema.Column::getName)
+                        .collect(Collectors.toList())
+                        .containsAll(currentSchema.primaryKeys());
+        return (hasPrimaryKey ? currentSchema : splitSchema)
+                .copy(columns)
+                .copy(currentSchema.comment());
+    }
+
+    /** Whether the splits that are read with the type of a column fit its current type. */
+    private static boolean isReadable(
+            org.apache.flink.cdc.common.schema.Column current,
+            org.apache.flink.cdc.common.schema.Column splitColumn) {
+        DataType currentType = current.getType();
+        DataType splitType = splitColumn.getType();
+        return Stream.of(DataTypeFamily.CHARACTER_STRING, DataTypeFamily.BINARY_STRING)
+                        .anyMatch(family -> splitType.is(family) && currentType.is(family))
+                || splitType.nullable().equals(currentType.nullable());
     }
 
     private Schema getSchema(JdbcConnection jdbc, TableId tableId) {

@@ -20,11 +20,14 @@ package org.apache.flink.cdc.connectors.mysql.source.utils;
 import org.apache.flink.cdc.common.utils.StringUtils;
 import org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.SignalEventDispatcher.WatermarkKind;
 import org.apache.flink.cdc.connectors.mysql.debezium.reader.DebeziumReader;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange.Removal;
 import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.connectors.mysql.source.split.FinishedSnapshotSplitInfo;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSnapshotSplit;
 import org.apache.flink.table.types.logical.RowType;
 
+import com.github.shyiko.mysql.binlog.GtidSet;
+import io.debezium.connector.mysql.SourceInfo;
 import io.debezium.data.Envelope;
 import io.debezium.document.Document;
 import io.debezium.document.DocumentReader;
@@ -36,6 +39,8 @@ import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.sql.ResultSet;
@@ -55,12 +60,14 @@ import static io.debezium.connector.AbstractSourceInfo.TABLE_NAME_KEY;
 import static org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.EventDispatcherImpl.HISTORY_RECORD_FIELD;
 import static org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.SignalEventDispatcher.SIGNAL_EVENT_VALUE_SCHEMA_NAME;
 import static org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.SignalEventDispatcher.SPLIT_ID_KEY;
+import static org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.SignalEventDispatcher.TABLE_SCHEMAS;
 import static org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.SignalEventDispatcher.WATERMARK_KIND;
 
 /** Utility class to deal record. */
 public class RecordUtils {
 
     private static final Logger LOG = LoggerFactory.getLogger(RecordUtils.class);
+    private static final String TABLE_SCHEMA_UPDATE_PREFIX = "/* Flink CDC table schema update */";
 
     private RecordUtils() {}
 
@@ -266,6 +273,12 @@ public class RecordUtils {
         return false;
     }
 
+    /** Returns the serialized table schemas of a watermark event, or null if it has none. */
+    @Nullable
+    public static byte[] getTableSchemas(SourceRecord watermarkEvent) {
+        return ((Struct) watermarkEvent.value()).getBytes(TABLE_SCHEMAS);
+    }
+
     public static boolean isHighWatermarkEvent(SourceRecord record) {
         Optional<WatermarkKind> watermarkKind = getWatermarkKind(record);
         if (watermarkKind.isPresent() && watermarkKind.get() == WatermarkKind.HIGH) {
@@ -328,6 +341,31 @@ public class RecordUtils {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Returns the statement of a schema change record that only updates the table schemas in the
+     * state, because no statement in the binlog contains the change. The removal is null if the
+     * schema of the table was read from MySQL.
+     */
+    public static String toTableSchemaUpdate(@Nullable Removal removal) {
+        return TABLE_SCHEMA_UPDATE_PREFIX + (removal == null ? "" : removal.name());
+    }
+
+    /** Whether the record was created with {@link #toTableSchemaUpdate(Removal)}. */
+    public static boolean isTableSchemaUpdate(HistoryRecord historyRecord) {
+        final String ddl = historyRecord.document().getString(HistoryRecord.Fields.DDL_STATEMENTS);
+        return ddl != null && ddl.startsWith(TABLE_SCHEMA_UPDATE_PREFIX);
+    }
+
+    @Nullable
+    public static Removal getRemoval(HistoryRecord tableSchemaUpdate) {
+        final String removal =
+                tableSchemaUpdate
+                        .document()
+                        .getString(HistoryRecord.Fields.DDL_STATEMENTS)
+                        .substring(TABLE_SCHEMA_UPDATE_PREFIX.length());
+        return removal.isEmpty() ? null : Removal.valueOf(removal);
     }
 
     public static boolean isHeartbeatEvent(SourceRecord record) {
@@ -448,6 +486,37 @@ public class RecordUtils {
                     entry.getKey(), entry.getValue() == null ? null : entry.getValue().toString());
         }
         return BinlogOffset.builder().setOffsetMap(offsetStrMap).build();
+    }
+
+    /**
+     * Returns the offset right after the DDL statement of a schema change record.
+     *
+     * <p>With GTIDs, the offset of the record does not contain the transaction of the statement
+     * yet. A statement like {@code CREATE TABLE ... SELECT} can be followed by the rows of the
+     * table in the same transaction, then the offset is right after its event.
+     *
+     * <p>The offset has no server id and no timestamp. The timestamp is the time at which the
+     * statement was processed, so it must not be compared with the one of another event.
+     */
+    public static BinlogOffset getBinlogPositionAfterSchemaChange(SourceRecord schemaRecord) {
+        final BinlogOffset position = getBinlogPosition(schemaRecord);
+        final Map<String, String> offset = new HashMap<>(position.getOffset());
+        final String gtid =
+                ((Struct) schemaRecord.value())
+                        .getStruct(Envelope.FieldName.SOURCE)
+                        .getString(SourceInfo.GTID_KEY);
+        offset.remove(BinlogOffset.SERVER_ID_KEY);
+        offset.remove(BinlogOffset.TIMESTAMP_KEY);
+        if (position.getRestartSkipEvents() > 0) {
+            offset.put(
+                    BinlogOffset.EVENTS_TO_SKIP_OFFSET_KEY,
+                    String.valueOf(position.getRestartSkipEvents() + 1));
+        } else if (position.getGtidSet() != null && gtid != null) {
+            final GtidSet gtidSet = new GtidSet(position.getGtidSet());
+            gtidSet.add(gtid);
+            offset.put(BinlogOffset.GTID_SET_KEY, gtidSet.toString());
+        }
+        return BinlogOffset.builder().setOffsetMap(offset).build();
     }
 
     public static HistoryRecord getHistoryRecord(SourceRecord schemaRecord) throws IOException {
