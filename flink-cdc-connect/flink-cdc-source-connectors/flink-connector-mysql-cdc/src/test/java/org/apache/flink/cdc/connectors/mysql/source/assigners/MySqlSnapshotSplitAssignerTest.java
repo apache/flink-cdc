@@ -502,6 +502,34 @@ class MySqlSnapshotSplitAssignerTest extends MySqlSourceTestBase {
     }
 
     @Test
+    void testScanNewlyAddedTableStartFromInitialAssigningCheckpoint() {
+        List<String> expected =
+                Arrays.asList(
+                        "customers_sparse_dist [109] null",
+                        "customers_even_dist null [10]",
+                        "customers_even_dist [10] [18]",
+                        "customers_even_dist [18] null",
+                        "customer_card_single_line null null");
+        assertThat(getTestAssignSnapshotSplitsFromCheckpoint(AssignerStatus.INITIAL_ASSIGNING))
+                .isEqualTo(expected);
+    }
+
+    @Test
+    void testScanNewlyAddedTableStartFromNewlyAddedAssigningCheckpoint() {
+        List<String> expected =
+                Arrays.asList(
+                        "customers_sparse_dist [109] null",
+                        "customers_even_dist null [10]",
+                        "customers_even_dist [10] [18]",
+                        "customers_even_dist [18] null",
+                        "customer_card_single_line null null");
+        assertThat(
+                        getTestAssignSnapshotSplitsFromCheckpoint(
+                                AssignerStatus.NEWLY_ADDED_ASSIGNING))
+                .isEqualTo(expected);
+    }
+
+    @Test
     void testScanNewlyAddedTableStartFromNewlyAddedAssigningSnapshotFinishedCheckpoint() {
         List<String> expected =
                 Arrays.asList(

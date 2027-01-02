@@ -286,17 +286,24 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
                     alreadyProcessedTables.removeIf(tableId -> tablesToRemove.contains(tableId));
                 }
 
-                // Adding new tables should only happen when assigning is finished.
-                if (!AssignerStatus.isAssigningFinished(assignerStatus)) {
-                    return;
-                }
-
                 // case 2: there are new tables to add
                 if (!newlyAddedTables.isEmpty()) {
-                    LOG.info("Found newly added tables, start capture newly added tables process");
-
-                    remainingTables.addAll(newlyAddedTables);
-                    this.startAssignNewlyAddedTables();
+                    if (AssignerStatus.isAssigningFinished(assignerStatus)) {
+                        LOG.info(
+                                "Found newly added tables, start capture newly added tables process");
+                        remainingTables.addAll(newlyAddedTables);
+                        this.startAssignNewlyAddedTables();
+                    } else if (AssignerStatus.isAssigningSnapshotSplits(assignerStatus)) {
+                        // The snapshot already in progress has not finished, so the new tables
+                        // can join it before the binlog split is created or updated. Dropping
+                        // them here would lose them until the next restart because discovery
+                        // only runs in open().
+                        LOG.info(
+                                "Found newly added tables during snapshot assigning, "
+                                        + "add them to the remaining tables {}",
+                                newlyAddedTables);
+                        remainingTables.addAll(newlyAddedTables);
+                    }
                 }
             } catch (Exception e) {
                 throw new FlinkRuntimeException(
