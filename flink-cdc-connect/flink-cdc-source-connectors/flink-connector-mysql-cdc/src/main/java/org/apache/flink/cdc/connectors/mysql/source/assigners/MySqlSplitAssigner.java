@@ -24,6 +24,9 @@ import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.connectors.mysql.source.split.FinishedSnapshotSplitInfo;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplit;
 
+import io.debezium.relational.TableId;
+import io.debezium.relational.history.TableChanges.TableChange;
+
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.Collection;
@@ -62,6 +65,14 @@ public interface MySqlSplitAssigner extends Closeable {
      * that considering finished snapshot splits.
      */
     List<FinishedSnapshotSplitInfo> getFinishedSplitInfos();
+
+    /**
+     * Updates the schema that the binlog reading uses for a table. Each report of finished splits
+     * only contains the schema of the split with the lowest high watermark of each table. This is
+     * called before {@link #onFinishedSplits(Map)}.
+     */
+    default void updateTableSchema(
+            TableId tableId, TableChange tableSchema, BinlogOffset highWatermark) {}
 
     /**
      * Callback to handle the finished splits with finished binlog offset. This is useful for

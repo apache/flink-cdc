@@ -21,12 +21,16 @@ import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.util.ratelimit.RateLimiterStrategy;
 import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.cdc.connectors.mysql.debezium.DebeziumUtils;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange.Removal;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceOptions;
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitAssignedEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitMetaAssembledEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitMetaEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitMetaRequestEvent;
+import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitTableSchemasEvent;
+import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitTableSchemasRequestEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitUpdateAckEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitUpdateRequestEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.FinishedSnapshotSplitsAckEvent;
@@ -41,6 +45,7 @@ import org.apache.flink.cdc.connectors.mysql.source.split.MySqlBinlogSplitState;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSnapshotSplit;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSnapshotSplitState;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplit;
+import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplitSerializer;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplitState;
 import org.apache.flink.cdc.connectors.mysql.source.split.SourceRecords;
 import org.apache.flink.cdc.connectors.mysql.source.utils.ChunkUtils;
@@ -58,12 +63,17 @@ import io.debezium.relational.history.TableChanges;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
+import java.io.IOException;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -85,10 +95,19 @@ public class MySqlSourceReader<T>
     private final MySqlPartition partition;
 
     /**
-     * Generation the reader learned from its served meta groups, echoed in {@link
-     * BinlogSplitMetaAssembledEvent} so the coordinator can drop a stale signal from a failed
-     * attempt. Stays {@link BinlogSplitMetaAssembledEvent#COMPLETE_WITHOUT_META_GENERATION} for an
-     * inline split that requested none. Not checkpointed: on restart it resets to that sentinel,
+     * The schemas the enumerator sent for the uncompleted binlog split so far, null if they were
+     * not requested.
+     */
+    @Nullable private Map<TableId, TableChanges.TableChange> snapshotTableSchemas;
+
+    /** The identifier of the last table in {@link #snapshotTableSchemas}. */
+    @Nullable private String lastSnapshotTable;
+
+    /**
+     * Generation the reader learned from the meta groups or table schemas it was served, echoed in
+     * {@link BinlogSplitMetaAssembledEvent} so the coordinator can drop a stale signal from a
+     * failed attempt. Stays {@link BinlogSplitMetaAssembledEvent#COMPLETE_WITHOUT_META_GENERATION}
+     * if the reader requested nothing. Not checkpointed: on restart it resets to that sentinel,
      * which is safe because a reader reports the sentinel only while it holds a complete split.
      */
     private long binlogAssignmentGeneration =
@@ -125,9 +144,19 @@ public class MySqlSourceReader<T>
 
     @Override
     public void start() {
-        if (getNumberOfCurrentlyAssignedSplits() <= 1) {
+        if (getNumberOfCurrentlyAssignedSplits() <= 1 && !isWaitingForBinlogSplit()) {
             context.sendSplitRequest();
         }
+    }
+
+    /**
+     * A job can be restored in the snapshot startup mode while it still has to read a binlog split.
+     * A split request is then answered with the signal that there are no more splits, and the
+     * reader would finish before this split is complete.
+     */
+    private boolean isWaitingForBinlogSplit() {
+        return sourceConfig.getStartupOptions().isSnapshotOnly()
+                && !uncompletedBinlogSplits.isEmpty();
     }
 
     @Override
@@ -305,11 +334,24 @@ public class MySqlSourceReader<T>
                 } else if (!binlogSplit.isCompletedSplit()) {
                     uncompletedBinlogSplits.put(binlogSplit.splitId(), binlogSplit);
                     requestBinlogSplitMetaIfNeeded(binlogSplit);
+                } else if (snapshotTableSchemas == null
+                        && !binlogSplit.getTablesWithoutSchema().isEmpty()) {
+                    uncompletedBinlogSplits.put(binlogSplit.splitId(), binlogSplit);
+                    snapshotTableSchemas = new HashMap<>();
+                    lastSnapshotTable = null;
+                    requestSnapshotTableSchemas(binlogSplit.splitId());
                 } else {
                     uncompletedBinlogSplits.remove(binlogSplit.splitId());
+                    // The enumerator has no schemas of tables that were created after the
+                    // snapshot started, or that were split by a version without their offsets.
+                    boolean checkMissingTableSchema = snapshotTableSchemas != null;
+                    snapshotTableSchemas = null;
                     MySqlBinlogSplit mySqlBinlogSplit =
                             discoverTableSchemasForBinlogSplit(
-                                    binlogSplit, sourceConfig, checkNewlyAddedTableSchema);
+                                    binlogSplit,
+                                    sourceConfig,
+                                    checkNewlyAddedTableSchema || checkMissingTableSchema,
+                                    checkMissingTableSchema);
                     unfinishedSplits.add(mySqlBinlogSplit);
                     // binlog split is complete: tell the enumerator so it can release the snapshot
                     // metadata. Also fires on restore of a complete split, which is fine. The
@@ -327,6 +369,8 @@ public class MySqlSourceReader<T>
         // add all un-finished splits (including binlog split) to SourceReaderBase
         if (!unfinishedSplits.isEmpty()) {
             super.addSplits(unfinishedSplits);
+        } else if (isWaitingForBinlogSplit()) {
+            LOG.info("Source reader {} waits until its binlog split is complete.", subtaskId);
         } else if (suspendedBinlogSplit
                         != null // request new snapshot split if the binlog split is suspended
                 || getNumberOfCurrentlyAssignedSplits()
@@ -359,6 +403,8 @@ public class MySqlSourceReader<T>
                     subtaskId,
                     ((BinlogSplitMetaEvent) sourceEvent).getMetaGroupId());
             fillMetadataForBinlogSplit((BinlogSplitMetaEvent) sourceEvent);
+        } else if (sourceEvent instanceof BinlogSplitTableSchemasEvent) {
+            receiveSnapshotTableSchemas((BinlogSplitTableSchemasEvent) sourceEvent);
         } else if (sourceEvent instanceof BinlogSplitUpdateRequestEvent) {
             LOG.info("Source reader {} receives binlog split update event.", subtaskId);
             handleBinlogSplitUpdateRequest();
@@ -398,16 +444,74 @@ public class MySqlSourceReader<T>
     private void reportFinishedSnapshotSplitsIfNeed() {
         if (!finishedUnackedSplits.isEmpty()) {
             final Map<String, BinlogOffset> finishedOffsets = new HashMap<>();
+            final Map<String, byte[]> tableSchemas = new HashMap<>();
+            final Map<TableId, MySqlSnapshotSplit> lowestSplits = new HashMap<>();
             for (MySqlSnapshotSplit split : finishedUnackedSplits.values()) {
                 finishedOffsets.put(split.splitId(), split.getHighWatermark());
+                lowestSplits.merge(
+                        split.getTableId(),
+                        split,
+                        (left, right) ->
+                                left.getHighWatermark().isBefore(right.getHighWatermark())
+                                        ? left
+                                        : right);
+            }
+            for (MySqlSnapshotSplit split : lowestSplits.values()) {
+                try {
+                    tableSchemas.put(
+                            split.splitId(),
+                            MySqlSplitSerializer.serializeTableSchemas(split.getTableSchemas()));
+                } catch (IOException e) {
+                    throw new FlinkRuntimeException(
+                            "Failed to serialize the table schema of split " + split, e);
+                }
             }
             FinishedSnapshotSplitsReportEvent reportEvent =
-                    new FinishedSnapshotSplitsReportEvent(finishedOffsets);
+                    new FinishedSnapshotSplitsReportEvent(finishedOffsets, tableSchemas);
             context.sendSourceEventToCoordinator(reportEvent);
             LOG.info(
                     "Source reader {} reports offsets of finished snapshot splits {}.",
                     subtaskId,
                     finishedOffsets);
+        }
+    }
+
+    /** Requests the next schemas of the tables with a snapshot. */
+    private void requestSnapshotTableSchemas(String splitId) {
+        context.sendSourceEventToCoordinator(
+                new BinlogSplitTableSchemasRequestEvent(splitId, lastSnapshotTable));
+    }
+
+    private void receiveSnapshotTableSchemas(BinlogSplitTableSchemasEvent schemasEvent) {
+        final MySqlBinlogSplit binlogSplit = uncompletedBinlogSplits.get(schemasEvent.getSplitId());
+        if (binlogSplit == null
+                || snapshotTableSchemas == null
+                || !Objects.equals(lastSnapshotTable, schemasEvent.getPreviousTable())) {
+            LOG.info("Source reader {} ignores table schemas that it did not request.", subtaskId);
+            return;
+        }
+        this.binlogAssignmentGeneration = schemasEvent.getBinlogAssignmentGeneration();
+        try {
+            for (byte[] serialized : schemasEvent.getTableSchemas()) {
+                final Map<TableId, TableChanges.TableChange> tableSchema =
+                        MySqlSplitSerializer.deserializeTableSchemas(serialized);
+                snapshotTableSchemas.putAll(tableSchema);
+                lastSnapshotTable = tableSchema.keySet().iterator().next().identifier();
+            }
+        } catch (IOException e) {
+            throw new FlinkRuntimeException("Failed to deserialize the table schemas.", e);
+        }
+        if (!schemasEvent.isLastGroup()) {
+            requestSnapshotTableSchemas(binlogSplit.splitId());
+        } else {
+            LOG.info(
+                    "Source reader {} received the schemas of {} tables for the binlog split.",
+                    subtaskId,
+                    snapshotTableSchemas.size());
+            this.addSplits(
+                    Collections.singletonList(
+                            MySqlBinlogSplit.addSnapshotTableSchemas(
+                                    binlogSplit, snapshotTableSchemas)));
         }
     }
 
@@ -499,7 +603,8 @@ public class MySqlSourceReader<T>
     private MySqlBinlogSplit discoverTableSchemasForBinlogSplit(
             MySqlBinlogSplit split,
             MySqlSourceConfig sourceConfig,
-            boolean checkNewlyAddedTableSchema) {
+            boolean checkNewlyAddedTableSchema,
+            boolean checkMissingTableSchema) {
         if (split.getTableSchemas().isEmpty() || checkNewlyAddedTableSchema) {
             try (MySqlConnection jdbc = DebeziumUtils.createMySqlConnection(sourceConfig)) {
                 Map<TableId, TableChanges.TableChange> tableSchemas;
@@ -516,6 +621,23 @@ public class MySqlSourceReader<T>
                     tableSchemas =
                             TableDiscoveryUtils.discoverSchemaForNewAddedTables(
                                     partition, existedTables, sourceConfig, jdbc);
+                    if (checkMissingTableSchema) {
+                        // Tables without a snapshot were created after it started. The binlog can
+                        // contain older versions of them, so their first schema is not known,
+                        // like the one of a dropped table.
+                        final Set<TableId> snapshotTables =
+                                split.getFinishedSnapshotSplitInfos().stream()
+                                        .map(FinishedSnapshotSplitInfo::getTableId)
+                                        .collect(Collectors.toSet());
+                        tableSchemas.replaceAll(
+                                (tableId, schema) ->
+                                        snapshotTables.contains(tableId)
+                                                ? schema
+                                                : new PositionedTableChange(
+                                                        schema,
+                                                        split.getStartingOffset(),
+                                                        Removal.DROPPED));
+                    }
                     LOG.info(
                             "Source reader {} discovers table schema for new added tables of binlog split {} success",
                             subtaskId,

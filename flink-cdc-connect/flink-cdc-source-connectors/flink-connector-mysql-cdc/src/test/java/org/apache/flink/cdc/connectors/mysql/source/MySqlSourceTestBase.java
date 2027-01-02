@@ -18,6 +18,7 @@
 package org.apache.flink.cdc.connectors.mysql.source;
 
 import org.apache.flink.api.common.JobID;
+import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.cdc.connectors.mysql.testutils.MySqlContainer;
 import org.apache.flink.cdc.connectors.mysql.testutils.MySqlVersion;
 import org.apache.flink.cdc.connectors.utils.ExternalResourceProxy;
@@ -174,6 +175,30 @@ public abstract class MySqlSourceTestBase extends TestLogger {
         miniCluster.terminateTaskManager(0).get();
         afterFailAction.run();
         miniCluster.startTaskManager();
+    }
+
+    /** Waits until a checkpoint that was started after the call is completed. */
+    protected static void waitForCheckpoint(MiniCluster miniCluster) throws Exception {
+        final JobID jobId =
+                miniCluster.listJobs().get().stream()
+                        .filter(job -> job.getJobState() == JobStatus.RUNNING)
+                        .findFirst()
+                        .get()
+                        .getJobId();
+        final long completed = getCompletedCheckpoints(miniCluster, jobId);
+        while (getCompletedCheckpoints(miniCluster, jobId) < completed + 2) {
+            Thread.sleep(50L);
+        }
+    }
+
+    private static long getCompletedCheckpoints(MiniCluster miniCluster, JobID jobId)
+            throws Exception {
+        return miniCluster
+                .getArchivedExecutionGraph(jobId)
+                .get()
+                .getCheckpointStatsSnapshot()
+                .getCounts()
+                .getNumberOfCompletedCheckpoints();
     }
 
     protected static void waitForUpsertSinkSize(String sinkName, int expectedSize)

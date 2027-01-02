@@ -426,6 +426,12 @@ source:
   # ...
 ```
 
+**注意：** 在 `initial` 和 `snapshot` 启动模式下，在一张表的所有快照分片读取完成之前，请不要新增、删除、重命名该表的列或调整列的顺序。如果读取分片时列已发生变化，作业会失败，并且需要在不使用状态的情况下重新启动。在 `snapshot` 启动模式下，或者 `schema-change.enabled` 为 `false` 时，修改列类型也是如此。在 `initial` 启动模式下，此后的表结构变更会照常发送到下游 Sink。
+
+对某张表执行的 DDL 语句会等待该表上正在执行的快照查询完成，该表上的其他语句会排在该 DDL 语句之后等待。
+
+如果 gh-ost 或 pt-osc 用作业开始读取 binlog 之前（例如作业启动之前）创建的影子表替换了某张表，列的变更会作为表结构变更事件发送到下游 Sink。如果其余列的顺序发生了变化，作业会失败。对于在作业运行期间创建的影子表，请启用 `scan.parse.online.schema.changes.enabled`。
+
 ### 可用的指标
 
 指标系统能够帮助了解分片分发的进展，下面列举出了支持的 Flink 指标 [Flink metrics](https://nightlies.apache.org/flink/flink-docs-master/docs/ops/metrics/)：

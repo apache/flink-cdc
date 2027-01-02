@@ -29,18 +29,18 @@ import org.apache.flink.cdc.connectors.mysql.source.split.MySqlBinlogSplit;
  * metadata it retains. Idempotent: re-sent whenever a complete binlog split (re-)enters reading.
  *
  * <p>Carries the generation the reader assembled under, or {@link
- * #COMPLETE_WITHOUT_META_GENERATION} for an inline split. The coordinator uses it to drop a stale
- * event left over from a failed reader attempt, which would otherwise arm the release before a
- * freshly-assigned reader has re-assembled.
+ * #COMPLETE_WITHOUT_META_GENERATION} if it requested nothing. The coordinator uses it to drop a
+ * stale event left over from a failed reader attempt, which would otherwise arm the release before
+ * a freshly-assigned reader has re-assembled.
  */
 public class BinlogSplitMetaAssembledEvent implements SourceEvent {
 
     private static final long serialVersionUID = 1L;
 
     /**
-     * Reported instead of a real generation when the reader held a complete split inline and never
-     * requested meta groups. The coordinator releases on it regardless of generation, since an
-     * inline reader never needs the coordinator's metadata.
+     * Reported instead of a real generation when the reader received a complete split, for example
+     * from its state, and requested nothing. The coordinator releases on it regardless of
+     * generation, since such a reader never needs the coordinator's metadata.
      */
     public static final long COMPLETE_WITHOUT_META_GENERATION = -1L;
 

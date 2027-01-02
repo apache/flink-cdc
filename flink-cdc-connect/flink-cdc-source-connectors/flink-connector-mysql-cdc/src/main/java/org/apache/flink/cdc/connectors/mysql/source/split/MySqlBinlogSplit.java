@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.mysql.source.split;
 
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange;
 import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 
 import io.debezium.relational.TableId;
@@ -28,6 +29,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -210,15 +212,46 @@ public class MySqlBinlogSplit extends MySqlSplit {
                 startingOffset = splitInfo.getHighWatermark();
             }
         }
+        final Map<TableId, TableChange> tableSchemas =
+                withoutSchemasOfNewTables(binlogSplit, splitInfos);
         splitInfos.addAll(binlogSplit.getFinishedSnapshotSplitInfos());
         return new MySqlBinlogSplit(
                 binlogSplit.splitId,
                 startingOffset,
                 binlogSplit.getEndingOffset(),
                 splitInfos,
-                binlogSplit.getTableSchemas(),
+                tableSchemas,
                 binlogSplit.getTotalFinishedSplitSize(),
                 binlogSplit.isSuspended());
+    }
+
+    /**
+     * The binlog events of a table are read again from its lowest high watermark once its splits
+     * are added, and the schema the split has for the table can be from a later offset.
+     */
+    private static Map<TableId, TableChange> withoutSchemasOfNewTables(
+            MySqlBinlogSplit binlogSplit, List<FinishedSnapshotSplitInfo> newSplitInfos) {
+        if (binlogSplit.getTableSchemas().isEmpty()) {
+            return binlogSplit.getTableSchemas();
+        }
+        final Set<TableId> newTables = getTables(newSplitInfos);
+        newTables.removeAll(getTables(binlogSplit.getFinishedSnapshotSplitInfos()));
+        final Map<TableId, TableChange> tableSchemas = new HashMap<>(binlogSplit.getTableSchemas());
+        tableSchemas.keySet().removeAll(newTables);
+        return tableSchemas;
+    }
+
+    /** Returns the tables with finished snapshot splits, but without a schema. */
+    public Set<TableId> getTablesWithoutSchema() {
+        final Set<TableId> tables = getTables(finishedSnapshotSplitInfos);
+        tables.removeAll(tableSchemas.keySet());
+        return tables;
+    }
+
+    private static Set<TableId> getTables(List<FinishedSnapshotSplitInfo> splitInfos) {
+        return splitInfos.stream()
+                .map(FinishedSnapshotSplitInfo::getTableId)
+                .collect(Collectors.toCollection(HashSet::new));
     }
 
     /**
@@ -270,6 +303,32 @@ public class MySqlBinlogSplit extends MySqlSplit {
                 binlogSplit.getTotalFinishedSplitSize()
                         - (binlogSplit.getFinishedSnapshotSplitInfos().size()
                                 - allFinishedSnapshotSplitInfos.size()),
+                binlogSplit.isSuspended());
+    }
+
+    /**
+     * Adds the schemas of the tables with a snapshot, and starts early enough to see every DDL
+     * statement after them.
+     */
+    public static MySqlBinlogSplit addSnapshotTableSchemas(
+            MySqlBinlogSplit binlogSplit, Map<TableId, TableChange> snapshotTableSchemas) {
+        final Map<TableId, TableChange> tableSchemas = new HashMap<>(binlogSplit.getTableSchemas());
+        BinlogOffset startingOffset = binlogSplit.getStartingOffset();
+        for (TableChange tableSchema : snapshotTableSchemas.values()) {
+            final BinlogOffset validFrom = PositionedTableChange.validFromOf(tableSchema);
+            if (tableSchemas.putIfAbsent(tableSchema.getId(), tableSchema) == null
+                    && validFrom != null
+                    && validFrom.isBefore(startingOffset)) {
+                startingOffset = validFrom;
+            }
+        }
+        return new MySqlBinlogSplit(
+                binlogSplit.splitId,
+                startingOffset,
+                binlogSplit.getEndingOffset(),
+                binlogSplit.getFinishedSnapshotSplitInfos(),
+                tableSchemas,
+                binlogSplit.getTotalFinishedSplitSize(),
                 binlogSplit.isSuspended());
     }
 

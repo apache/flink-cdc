@@ -30,6 +30,8 @@ import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfigFactory;
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitMetaAssembledEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitMetaEvent;
+import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitTableSchemasEvent;
+import org.apache.flink.cdc.connectors.mysql.source.events.BinlogSplitTableSchemasRequestEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.FinishedSnapshotSplitsAckEvent;
 import org.apache.flink.cdc.connectors.mysql.source.events.LatestFinishedSplitsNumberRequestEvent;
 import org.apache.flink.cdc.connectors.mysql.source.metrics.MySqlSourceReaderMetrics;
@@ -497,6 +499,28 @@ class MySqlSourceReaderTest extends MySqlSourceTestBase {
                         1,
                         generation));
 
+        // the reader still needs the table schemas of the snapshot, so nothing is assembled yet
+        Assertions.assertThat(readerContext.getSentEvents())
+                .hasAtLeastOneElementOfType(BinlogSplitTableSchemasRequestEvent.class)
+                .noneMatch(event -> event instanceof BinlogSplitMetaAssembledEvent);
+        // the answer to another request is ignored
+        reader.handleSourceEvents(
+                new BinlogSplitTableSchemasEvent(
+                        incompleteSplit.splitId(),
+                        tableId.identifier(),
+                        Collections.emptyList(),
+                        true,
+                        generation));
+        Assertions.assertThat(readerContext.getSentEvents())
+                .noneMatch(event -> event instanceof BinlogSplitMetaAssembledEvent);
+        reader.handleSourceEvents(
+                new BinlogSplitTableSchemasEvent(
+                        incompleteSplit.splitId(),
+                        null,
+                        Collections.emptyList(),
+                        true,
+                        generation));
+
         BinlogSplitMetaAssembledEvent assembled =
                 readerContext.getSentEvents().stream()
                         .filter(event -> event instanceof BinlogSplitMetaAssembledEvent)
@@ -507,6 +531,52 @@ class MySqlSourceReaderTest extends MySqlSourceTestBase {
                                         new AssertionError(
                                                 "reader did not send a BinlogSplitMetaAssembledEvent"));
         Assertions.assertThat(assembled.getBinlogAssignmentGeneration()).isEqualTo(generation);
+        reader.close();
+    }
+
+    /** A split request would be answered with the signal that there are no more splits. */
+    @Test
+    void testSnapshotOnlyReaderWaitsForItsBinlogSplit() throws Exception {
+        customerDatabase.createAndInitialize();
+        final MySqlSourceConfig sourceConfig =
+                new MySqlSourceConfigFactory()
+                        .startupOptions(StartupOptions.snapshot())
+                        .databaseList(customerDatabase.getDatabaseName())
+                        .tableList(customerDatabase.getDatabaseName() + ".customers")
+                        .hostname(MYSQL_CONTAINER.getHost())
+                        .port(MYSQL_CONTAINER.getDatabasePort())
+                        .username(customerDatabase.getUsername())
+                        .password(customerDatabase.getPassword())
+                        .serverTimeZone(ZoneId.of("UTC").toString())
+                        .createConfig(0);
+        final TableId tableId =
+                TableId.parse(customerDatabase.getDatabaseName() + ".customers", true);
+        final BinlogOffset offset = BinlogOffset.ofBinlogFilePosition("mysql-bin.000001", 4L);
+        final MySqlBinlogSplit binlogSplit =
+                new MySqlBinlogSplit(
+                        "binlog-split",
+                        offset,
+                        offset,
+                        new ArrayList<>(
+                                Collections.singletonList(
+                                        new FinishedSnapshotSplitInfo(
+                                                tableId, tableId + ":0", null, null, offset))),
+                        new HashMap<>(),
+                        1,
+                        false);
+        final TestingReaderContext readerContext = new TestingReaderContext();
+        final MySqlSourceReader<SourceRecord> reader = createReader(sourceConfig, readerContext, 0);
+
+        reader.addSplits(Collections.singletonList(binlogSplit));
+        reader.start();
+        reader.handleSourceEvents(
+                new BinlogSplitTableSchemasEvent(
+                        binlogSplit.splitId(), null, Collections.emptyList(), false, 1L));
+
+        Assertions.assertThat(readerContext.getSentEvents())
+                .filteredOn(event -> event instanceof BinlogSplitTableSchemasRequestEvent)
+                .hasSize(2);
+        Assertions.assertThat(readerContext.getNumSplitRequests()).isZero();
         reader.close();
     }
 

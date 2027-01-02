@@ -17,6 +17,8 @@
 
 package org.apache.flink.cdc.connectors.mysql.source.split;
 
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange.Removal;
 import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.debezium.history.FlinkJsonTableChangeSerializer;
 import org.apache.flink.table.types.logical.BigIntType;
@@ -24,10 +26,14 @@ import org.apache.flink.table.types.logical.RowType;
 
 import io.debezium.document.Document;
 import io.debezium.document.DocumentReader;
+import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges.TableChange;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.NullSource;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -116,6 +122,42 @@ class MySqlSplitSerializerTest {
                         0);
         Assertions.assertThat(serializeAndDeserializeSplit(unCompletedBinlogSplit))
                 .isEqualTo(unCompletedBinlogSplit);
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @EnumSource
+    void testTableSchemaKeepsItsAdditionalFields(Removal removal) throws Exception {
+        final BinlogOffset validFrom =
+                BinlogOffset.builder()
+                        .setBinlogFilePosition("mysql-bin.000002", 42L)
+                        .setGtidSet("24da2167-0c07-11ea-8d71-0242ac110002:1-7")
+                        .build();
+        final TableChange tableSchema = getTestTableSchema();
+        final Table splitTable =
+                removal == null ? tableSchema.getTable().edit().setComment("old").create() : null;
+        final MySqlSplit split =
+                new MySqlBinlogSplit(
+                        "binlog-split",
+                        BinlogOffset.ofBinlogFilePosition("mysql-bin.000001", 4L),
+                        BinlogOffset.ofNonStopping(),
+                        new ArrayList<>(),
+                        Collections.singletonMap(
+                                tableSchema.getId(),
+                                new PositionedTableChange(
+                                        tableSchema, validFrom, removal, splitTable)),
+                        0);
+
+        final TableChange deserialized =
+                serializeAndDeserializeSplit(split)
+                        .asBinlogSplit()
+                        .getTableSchemas()
+                        .get(tableSchema.getId());
+        Assertions.assertThat(PositionedTableChange.validFromOf(deserialized)).isEqualTo(validFrom);
+        Assertions.assertThat(PositionedTableChange.removalOf(deserialized)).isEqualTo(removal);
+        Assertions.assertThat(PositionedTableChange.splitTableOf(deserialized))
+                .isEqualTo(splitTable);
+        Assertions.assertThat(deserialized.getTable()).isEqualTo(tableSchema.getTable());
     }
 
     @Test

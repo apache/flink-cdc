@@ -70,6 +70,7 @@ public class MySqlSourceConfigFactory implements Serializable {
     private boolean includeTransactionMetadataEvents = false;
     private boolean scanNewlyAddedTableEnabled = false;
     private boolean releaseSnapshotMetadataEnabled = false;
+    private boolean failOnSchemaChangeInSnapshot = false;
     private boolean closeIdleReaders = false;
     private Properties jdbcProperties;
     private Duration heartbeatInterval = MySqlSourceOptions.HEARTBEAT_INTERVAL.defaultValue();
@@ -273,6 +274,16 @@ public class MySqlSourceConfigFactory implements Serializable {
         return this;
     }
 
+    /**
+     * Whether to fail if the columns of a table are changed before all its splits were read, for
+     * consumers that cannot handle splits with different columns. Disabled by default.
+     */
+    public MySqlSourceConfigFactory failOnSchemaChangeInSnapshot(
+            boolean failOnSchemaChangeInSnapshot) {
+        this.failOnSchemaChangeInSnapshot = failOnSchemaChangeInSnapshot;
+        return this;
+    }
+
     /** Custom properties that will overwrite the default JDBC connection URL. */
     public MySqlSourceConfigFactory jdbcProperties(Properties jdbcProperties) {
         this.jdbcProperties = jdbcProperties;
@@ -473,6 +484,7 @@ public class MySqlSourceConfigFactory implements Serializable {
                 useLegacyJsonFormat,
                 assignUnboundedChunkFirst,
                 releaseSnapshotMetadataEnabled,
+                failOnSchemaChangeInSnapshot,
                 scanRateLimitRecordsPerSecond);
     }
 }

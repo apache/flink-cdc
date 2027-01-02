@@ -643,6 +643,12 @@ Flink SQL> SET 'parallelism.default' = 8;
 
 MySQL CDC source 使用**增量快照算法**，避免了获取全局读锁（FLUSH TABLES WITH READ LOCK），因此不需要 `RELOAD` 权限。
 
+#### 快照读取期间的表结构变更
+
+在读取快照期间，可以使用 `ALTER TABLE` 修改被捕获的表。每个快照分片使用表的当前结构读取，变更之前写入的 binlog 事件使用变更前的表结构读取。在一张表的所有分片读取完成之前，不能删除或重命名分片键列。
+
+对某张表执行的 DDL 语句会等待该表上正在执行的快照查询完成，该表上的其他语句会排在该 DDL 语句之后等待。
+
 #### MySQL 高可用性支持
 
 ```mysql-cdc``` 连接器通过使用 [GTID](https://dev.mysql.com/doc/refman/5.7/en/replication-gtids-concepts.html) 信息提供 MySQL 高可用集群的高可用性。为了获得高可用性， MySQL集群需要启用 GTID 模式，MySQL 配置文件中的 GTID 模式应该包含以下设置：

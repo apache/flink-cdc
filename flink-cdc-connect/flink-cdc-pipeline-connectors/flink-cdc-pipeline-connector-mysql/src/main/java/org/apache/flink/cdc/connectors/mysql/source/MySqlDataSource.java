@@ -53,7 +53,9 @@ public class MySqlDataSource implements DataSource {
     public MySqlDataSource(
             MySqlSourceConfigFactory configFactory,
             List<MySqlReadableMetadata> readableMetadataList) {
-        this.configFactory = configFactory;
+        // All splits of a table must have the columns of its CreateTableEvent, because schema
+        // change events are only sent while the binlog is read.
+        this.configFactory = configFactory.failOnSchemaChangeInSnapshot(true);
         this.sourceConfig = configFactory.createConfig(0);
         this.readableMetadataList = readableMetadataList;
     }

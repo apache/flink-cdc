@@ -48,6 +48,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -59,6 +60,7 @@ import java.util.function.Predicate;
 /** Utilities related to Debezium. */
 public class DebeziumUtils {
     private static final String QUOTED_CHARACTER = "`";
+    private static final Duration TABLE_CHANGE_TOLERANCE = Duration.ofMinutes(1);
 
     private static final Logger LOG = LoggerFactory.getLogger(DebeziumUtils.class);
 
@@ -114,6 +116,27 @@ public class DebeziumUtils {
                 topicSelector,
                 schemaNameAdjuster,
                 isTableIdCaseSensitive);
+    }
+
+    /**
+     * Whether a table was created or altered after an event. MySQL updates the creation time with
+     * every {@code ALTER TABLE}, and MySQL 5.7 also when a table is renamed. An event has the time
+     * at which its statement started, which can wait for the rename, and a replica can be behind.
+     * So a table only counts as changed if it was changed clearly later.
+     */
+    public static boolean isTableChangedAfter(
+            JdbcConnection jdbc, TableId tableId, long eventTimestamp) throws SQLException {
+        return jdbc.prepareQueryAndMap(
+                "SELECT UNIX_TIMESTAMP(CREATE_TIME) FROM information_schema.TABLES"
+                        + " WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                statement -> {
+                    statement.setString(1, tableId.catalog());
+                    statement.setString(2, tableId.table());
+                },
+                rs ->
+                        rs.next()
+                                && rs.getLong(1) * 1000
+                                        > eventTimestamp + TABLE_CHANGE_TOLERANCE.toMillis());
     }
 
     /** Fetch current binlog offsets in MySql Server. */

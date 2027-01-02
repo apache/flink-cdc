@@ -44,6 +44,7 @@ import io.debezium.heartbeat.Heartbeat;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.source.spi.ChangeEventSource;
 import io.debezium.pipeline.spi.SnapshotResult;
+import io.debezium.relational.history.TableChanges.TableChange;
 import io.debezium.util.SchemaNameAdjuster;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
@@ -148,6 +149,7 @@ public class SnapshotSplitReader implements DebeziumReader<SourceRecords, MySqlS
                         statefulTaskContext.getSnapshotReceiver(),
                         StatefulTaskContext.getClock(),
                         currentSnapshotSplit,
+                        statefulTaskContext.isTableIdCaseInsensitive(),
                         hooks,
                         statefulTaskContext.getSourceConfig().isSkipSnapshotBackfill());
         executorService.execute(
@@ -225,7 +227,8 @@ public class SnapshotSplitReader implements DebeziumReader<SourceRecords, MySqlS
                 sourceContext.getLowWatermark(),
                 sourceContext.getHighWatermark(),
                 new ArrayList<>(),
-                currentSnapshotSplit.getTableSchemas(),
+                Collections.singletonMap(
+                        currentSnapshotSplit.getTableId(), sourceContext.getTableSchema()),
                 0);
     }
 
@@ -244,6 +247,7 @@ public class SnapshotSplitReader implements DebeziumReader<SourceRecords, MySqlS
                         .build();
         // task to read binlog and backfill for current split
         return new MySqlBinlogSplitReadTask(
+                statefulTaskContext.getSourceConfig(),
                 new MySqlConnectorConfig(dezConf),
                 statefulTaskContext.getConnection(),
                 statefulTaskContext.getDispatcher(),
@@ -254,6 +258,7 @@ public class SnapshotSplitReader implements DebeziumReader<SourceRecords, MySqlS
                 (MySqlStreamingChangeEventSourceMetrics)
                         statefulTaskContext.getStreamingChangeEventSourceMetrics(),
                 backfillBinlogSplit,
+                statefulTaskContext.isTableIdCaseInsensitive(),
                 event -> true);
     }
 
@@ -465,6 +470,15 @@ public class SnapshotSplitReader implements DebeziumReader<SourceRecords, MySqlS
 
         private BinlogOffset lowWatermark;
         private BinlogOffset highWatermark;
+        private TableChange tableSchema;
+
+        public TableChange getTableSchema() {
+            return tableSchema;
+        }
+
+        public void setTableSchema(TableChange tableSchema) {
+            this.tableSchema = tableSchema;
+        }
 
         public BinlogOffset getLowWatermark() {
             return lowWatermark;

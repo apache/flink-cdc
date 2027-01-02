@@ -20,6 +20,7 @@ package org.apache.flink.cdc.connectors.mysql.source.assigners;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.cdc.connectors.mysql.debezium.DebeziumUtils;
 import org.apache.flink.cdc.connectors.mysql.schema.MySqlSchema;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange;
 import org.apache.flink.cdc.connectors.mysql.source.assigners.state.ChunkSplitterState;
 import org.apache.flink.cdc.connectors.mysql.source.assigners.state.SnapshotPendingSplitsState;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
@@ -38,6 +39,7 @@ import org.apache.flink.shaded.guava31.com.google.common.util.concurrent.ThreadF
 
 import io.debezium.connector.mysql.MySqlPartition;
 import io.debezium.jdbc.JdbcConnection;
+import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges;
 import org.slf4j.Logger;
@@ -107,6 +109,9 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
     private ExecutorService executor;
 
     @Nullable private Long checkpointIdToFinish;
+
+    /** The lowest high watermarks of the finished splits of each table, created lazily. */
+    @Nullable private Map<TableId, BinlogOffset> lowestHighWatermarks;
 
     /** Whether the snapshot split metadata has been released. */
     private boolean snapshotMetaReleased;
@@ -334,9 +339,7 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
 
                 if (!hasRecordSchema && !splits.isEmpty()) {
                     hasRecordSchema = true;
-                    final Map<TableId, TableChanges.TableChange> tableSchema = new HashMap<>();
-                    tableSchema.putAll(splits.iterator().next().getTableSchemas());
-                    tableSchemas.putAll(tableSchema);
+                    addTableSchemas(splits.iterator().next().getTableSchemas());
                 }
 
                 for (MySqlSnapshotSplit split : splits) {
@@ -378,7 +381,7 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
                 assignedSplits.put(split.splitId(), split);
                 addAlreadyProcessedTablesIfNotExists(split.getTableId());
                 return Optional.of(
-                        split.toMySqlSnapshotSplit(tableSchemas.get(split.getTableId())));
+                        split.toMySqlSnapshotSplit(getSplitTableSchema(split.getTableId())));
             } else if (!remainingTables.isEmpty()) {
                 try {
                     // wait for the asynchronous split to complete
@@ -425,6 +428,39 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
         return finishedSnapshotSplitInfos;
     }
 
+    /**
+     * Keeps the schema of the split with the lowest high watermark, because the binlog of the table
+     * is read from there. The splits that were read later contain the changes in between.
+     */
+    @Override
+    public void updateTableSchema(
+            TableId tableId, TableChanges.TableChange tableSchema, BinlogOffset highWatermark) {
+        final BinlogOffset lowestHighWatermark = getLowestHighWatermarks().get(tableId);
+        if (lowestHighWatermark != null && !highWatermark.isBefore(lowestHighWatermark)) {
+            return;
+        }
+        synchronized (lock) {
+            // the table can be excluded since the split was assigned
+            if (tableSchemas.containsKey(tableId)) {
+                tableSchemas.put(tableId, tableSchema);
+                getLowestHighWatermarks().put(tableId, highWatermark);
+            }
+        }
+    }
+
+    private Map<TableId, BinlogOffset> getLowestHighWatermarks() {
+        if (lowestHighWatermarks == null) {
+            lowestHighWatermarks = new HashMap<>();
+            splitFinishedOffsets.forEach(
+                    (splitId, highWatermark) ->
+                            lowestHighWatermarks.merge(
+                                    assignedSplits.get(splitId).getTableId(),
+                                    highWatermark,
+                                    (left, right) -> left.isBefore(right) ? left : right));
+        }
+        return lowestHighWatermarks;
+    }
+
     @Override
     public void onFinishedSplits(Map<String, BinlogOffset> splitFinishedOffsets) {
         this.splitFinishedOffsets.putAll(splitFinishedOffsets);
@@ -448,10 +484,27 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
         }
     }
 
+    /**
+     * Returns the table that the splits were created for if they still depend on it, otherwise the
+     * known schema.
+     */
+    private TableChanges.TableChange getSplitTableSchema(TableId tableId) {
+        final TableChanges.TableChange tableSchema = tableSchemas.get(tableId);
+        final Table splitTable = PositionedTableChange.splitTableOf(tableSchema);
+        return splitTable == null
+                ? tableSchema
+                : new TableChanges.TableChange(TableChanges.TableChangeType.CREATE, splitTable);
+    }
+
+    /** Does not replace the schema that a finished split has reported. */
+    private void addTableSchemas(Map<TableId, TableChanges.TableChange> newTableSchemas) {
+        newTableSchemas.forEach(tableSchemas::putIfAbsent);
+    }
+
     @Override
     public void addSplits(Collection<MySqlSplit> splits) {
         for (MySqlSplit split : splits) {
-            tableSchemas.putAll(split.asSnapshotSplit().getTableSchemas());
+            addTableSchemas(split.asSnapshotSplit().getTableSchemas());
             remainingSplits.add(split.asSnapshotSplit().toSchemalessSnapshotSplit());
             // we should remove the add-backed splits from the assigned list,
             // because they are failed
@@ -575,8 +628,11 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
         return assignedSplits;
     }
 
+    /** Returns a copy, because schemas are added while tables are split asynchronously. */
     public Map<TableId, TableChanges.TableChange> getTableSchemas() {
-        return tableSchemas;
+        synchronized (lock) {
+            return new HashMap<>(tableSchemas);
+        }
     }
 
     public Map<String, BinlogOffset> getSplitFinishedOffsets() {
@@ -594,6 +650,7 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
             return;
         }
         assignedSplits.clear();
+        lowestHighWatermarks = null;
         splitFinishedOffsets.clear();
         tableSchemas.clear();
         snapshotMetaReleased = true;

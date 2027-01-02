@@ -17,6 +17,8 @@
 
 package org.apache.flink.cdc.connectors.mysql.source.split;
 
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange.Removal;
 import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.debezium.history.FlinkJsonTableChangeSerializer;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
@@ -28,8 +30,10 @@ import org.apache.flink.table.types.logical.utils.LogicalTypeParser;
 import io.debezium.document.Document;
 import io.debezium.document.DocumentReader;
 import io.debezium.document.DocumentWriter;
+import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges.TableChange;
+import io.debezium.relational.history.TableChanges.TableChangeType;
 
 import java.io.EOFException;
 import java.io.IOException;
@@ -56,6 +60,9 @@ public final class MySqlSplitSerializer implements SimpleVersionedSerializer<MyS
 
     private static final int SNAPSHOT_SPLIT_FLAG = 1;
     private static final int BINLOG_SPLIT_FLAG = 2;
+    private static final String VALID_FROM_FIELD = "validFrom";
+    private static final String REMOVAL_FIELD = "removal";
+    private static final String SPLIT_TABLE_FIELD = "splitTable";
 
     @Override
     public int getVersion() {
@@ -189,15 +196,32 @@ public final class MySqlSplitSerializer implements SimpleVersionedSerializer<MyS
     }
 
     public static void writeTableSchemas(
-            Map<TableId, TableChange> tableSchemas, DataOutputSerializer out) throws IOException {
+            Map<TableId, ? extends TableChange> tableSchemas, DataOutputSerializer out)
+            throws IOException {
         FlinkJsonTableChangeSerializer jsonSerializer = new FlinkJsonTableChangeSerializer();
         DocumentWriter documentWriter = DocumentWriter.defaultWriter();
         final int size = tableSchemas.size();
         out.writeInt(size);
-        for (Map.Entry<TableId, TableChange> entry : tableSchemas.entrySet()) {
+        for (Map.Entry<TableId, ? extends TableChange> entry : tableSchemas.entrySet()) {
             out.writeUTF(entry.getKey().toDoubleQuotedString());
-            final String tableChangeStr =
-                    documentWriter.write(jsonSerializer.toDocument(entry.getValue()));
+            final Document tableChangeDocument = jsonSerializer.toDocument(entry.getValue());
+            final BinlogOffset validFrom = PositionedTableChange.validFromOf(entry.getValue());
+            if (validFrom != null) {
+                // versions that do not know the fields ignore them
+                tableChangeDocument.setDocument(VALID_FROM_FIELD, toDocument(validFrom));
+            }
+            final Removal removal = PositionedTableChange.removalOf(entry.getValue());
+            if (removal != null) {
+                tableChangeDocument.setString(REMOVAL_FIELD, removal.name());
+            }
+            final Table splitTable = PositionedTableChange.splitTableOf(entry.getValue());
+            if (splitTable != null) {
+                tableChangeDocument.setDocument(
+                        SPLIT_TABLE_FIELD,
+                        jsonSerializer.toDocument(
+                                new TableChange(TableChangeType.CREATE, splitTable)));
+            }
+            final String tableChangeStr = documentWriter.write(tableChangeDocument);
             final byte[] tableChangeBytes = tableChangeStr.getBytes(StandardCharsets.UTF_8);
             out.writeInt(tableChangeBytes.length);
             out.write(tableChangeBytes);
@@ -229,9 +253,50 @@ public final class MySqlSplitSerializer implements SimpleVersionedSerializer<MyS
             }
             Document document = documentReader.read(tableChangeStr);
             TableChange tableChange = FlinkJsonTableChangeSerializer.fromDocument(document, true);
+            final Document validFrom = document.getDocument(VALID_FROM_FIELD);
+            if (validFrom != null) {
+                final String removal = document.getString(REMOVAL_FIELD);
+                final Document splitTable = document.getDocument(SPLIT_TABLE_FIELD);
+                tableChange =
+                        new PositionedTableChange(
+                                tableChange,
+                                toBinlogOffset(validFrom),
+                                removal == null ? null : Removal.valueOf(removal),
+                                splitTable == null
+                                        ? null
+                                        : FlinkJsonTableChangeSerializer.fromDocument(
+                                                        splitTable, true)
+                                                .getTable());
+            }
             tableSchemas.put(tableId, tableChange);
         }
         return tableSchemas;
+    }
+
+    /** Serializes table schemas on their own, to send them between enumerator and reader. */
+    public static byte[] serializeTableSchemas(Map<TableId, ? extends TableChange> tableSchemas)
+            throws IOException {
+        final DataOutputSerializer out = new DataOutputSerializer(256);
+        writeTableSchemas(tableSchemas, out);
+        return out.getCopyOfBuffer();
+    }
+
+    public static Map<TableId, TableChange> deserializeTableSchemas(byte[] serialized)
+            throws IOException {
+        return readTableSchemas(VERSION, new DataInputDeserializer(serialized));
+    }
+
+    private static Document toDocument(BinlogOffset offset) {
+        final Document document = Document.create();
+        offset.getOffset().forEach(document::setString);
+        return document;
+    }
+
+    private static BinlogOffset toBinlogOffset(Document document) {
+        final Map<String, String> offset = new HashMap<>();
+        document.forEach(
+                field -> offset.put(field.getName().toString(), field.getValue().asString()));
+        return BinlogOffset.builder().setOffsetMap(offset).build();
     }
 
     private static void writeFinishedSplitsInfo(

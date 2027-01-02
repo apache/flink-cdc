@@ -20,6 +20,7 @@ package org.apache.flink.cdc.connectors.mysql.debezium.reader;
 import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.cdc.connectors.mysql.debezium.task.MySqlBinlogSplitReadTask;
 import org.apache.flink.cdc.connectors.mysql.debezium.task.context.StatefulTaskContext;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.connectors.mysql.source.split.FinishedSnapshotSplitInfo;
@@ -42,6 +43,7 @@ import com.github.shyiko.mysql.binlog.event.EventType;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.mysql.MySqlStreamingChangeEventSourceMetrics;
 import io.debezium.pipeline.DataChangeEvent;
+import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
@@ -85,8 +87,11 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
     private MySqlBinlogSplitReadTask binlogSplitReadTask;
     private MySqlBinlogSplit currentBinlogSplit;
     private Map<TableId, List<FinishedSnapshotSplitInfo>> finishedSplitsInfo;
+    private Map<TableId, Table> splitTables;
     // tableId -> the max splitHighWatermark
     private Map<TableId, BinlogOffset> maxSplitHighWatermarkMap;
+    // tableId -> the min splitHighWatermark
+    private Map<TableId, BinlogOffset> minSplitHighWatermarkMap;
     private final Set<TableId> pureBinlogPhaseTables;
     private Predicate capturedTableFilter;
     private final StoppableChangeEventSourceContext changeEventSourceContext =
@@ -127,6 +132,7 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
         this.queue = statefulTaskContext.getQueue();
         this.binlogSplitReadTask =
                 new MySqlBinlogSplitReadTask(
+                        statefulTaskContext.getSourceConfig(),
                         statefulTaskContext.getConnectorConfig(),
                         statefulTaskContext.getConnection(),
                         statefulTaskContext.getDispatcher(),
@@ -137,6 +143,7 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
                         (MySqlStreamingChangeEventSourceMetrics)
                                 statefulTaskContext.getStreamingChangeEventSourceMetrics(),
                         currentBinlogSplit,
+                        statefulTaskContext.isTableIdCaseInsensitive(),
                         createEventFilter());
 
         executorService.submit(
@@ -308,13 +315,16 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
 
             // only the table who captured snapshot splits need to filter
             if (finishedSplitsInfo.containsKey(tableId)) {
-                // if backfill skipped, don't need to filter
+                // if backfill skipped, only filter the events from before the snapshot, which are
+                // not skipped earlier if the schema of the table has no offset
                 if (isBackfillSkipped) {
-                    return true;
+                    return position.isAfter(minSplitHighWatermarkMap.get(tableId));
                 }
                 RowType splitKeyType =
                         ChunkUtils.getChunkKeyColumnType(
-                                statefulTaskContext.getDatabaseSchema().tableFor(tableId),
+                                splitTables.getOrDefault(
+                                        tableId,
+                                        statefulTaskContext.getDatabaseSchema().tableFor(tableId)),
                                 statefulTaskContext.getSourceConfig().getChunkKeyColumns(),
                                 statefulTaskContext.getSourceConfig().isTreatTinyInt1AsBoolean());
 
@@ -367,6 +377,7 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
                 currentBinlogSplit.getFinishedSnapshotSplitInfos();
         Map<TableId, List<FinishedSnapshotSplitInfo>> splitsInfoMap = new HashMap<>();
         Map<TableId, BinlogOffset> tableIdBinlogPositionMap = new HashMap<>();
+        this.minSplitHighWatermarkMap = new HashMap<>();
         // startup mode which is stream only
         if (finishedSplitInfos.isEmpty()) {
             for (TableId tableId : currentBinlogSplit.getTableSchemas().keySet()) {
@@ -383,6 +394,10 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
                 splitsInfoMap.put(tableId, list);
 
                 BinlogOffset highWatermark = finishedSplitInfo.getHighWatermark();
+                minSplitHighWatermarkMap.merge(
+                        tableId,
+                        highWatermark,
+                        (left, right) -> left.isBefore(right) ? left : right);
                 BinlogOffset maxHighWatermark = tableIdBinlogPositionMap.get(tableId);
                 if (maxHighWatermark == null || highWatermark.isAfter(maxHighWatermark)) {
                     tableIdBinlogPositionMap.put(tableId, highWatermark);
@@ -392,6 +407,17 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
             // Binary search requires sorted data to work correctly
             splitsInfoMap.values().forEach(SplitKeyUtils::sortFinishedSplitInfos);
         }
+        // The binlog thread can change or drop a table in its schema before the events that were
+        // read earlier are filtered here.
+        this.splitTables = new HashMap<>();
+        currentBinlogSplit
+                .getTableSchemas()
+                .forEach(
+                        (tableId, schema) -> {
+                            final Table splitTable = PositionedTableChange.splitTableOf(schema);
+                            splitTables.put(
+                                    tableId, splitTable == null ? schema.getTable() : splitTable);
+                        });
         this.finishedSplitsInfo = splitsInfoMap;
         this.maxSplitHighWatermarkMap = tableIdBinlogPositionMap;
         this.pureBinlogPhaseTables.clear();
@@ -415,13 +441,14 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
                                 + "configuration. ");
             }
             long startTimestampSec = startupOptions.binlogOffset.getTimestampSec();
-            // We only skip data change event, as other kinds of events are necessary for updating
-            // some internal state inside MySqlStreamingChangeEventSource
+            // We only skip data change event and its table map, as other kinds of events are
+            // necessary for updating some internal state inside MySqlStreamingChangeEventSource
             LOG.info(
                     "Creating event filter that dropping row mutation events before timestamp in second {}",
                     startTimestampSec);
             return event -> {
-                if (!EventType.isRowMutation(getEventType(event))) {
+                final EventType eventType = getEventType(event);
+                if (!EventType.isRowMutation(eventType) && eventType != EventType.TABLE_MAP) {
                     return true;
                 }
                 return event.getHeader().getTimestamp() >= startTimestampSec * 1000;

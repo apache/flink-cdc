@@ -21,6 +21,8 @@ import org.apache.flink.cdc.connectors.mysql.debezium.DebeziumUtils;
 import org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.SignalEventDispatcher;
 import org.apache.flink.cdc.connectors.mysql.debezium.task.context.StatefulTaskContext;
 import org.apache.flink.cdc.connectors.mysql.debezium.task.context.exception.SchemaOutOfSyncException;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange.Removal;
 import org.apache.flink.cdc.connectors.mysql.source.MySqlSourceTestBase;
 import org.apache.flink.cdc.connectors.mysql.source.assigners.MySqlBinlogSplitAssigner;
 import org.apache.flink.cdc.connectors.mysql.source.assigners.MySqlSnapshotSplitAssigner;
@@ -46,8 +48,10 @@ import org.apache.flink.table.types.DataType;
 
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.github.shyiko.mysql.binlog.event.Event;
+import com.github.shyiko.mysql.binlog.event.EventData;
 import com.github.shyiko.mysql.binlog.event.EventHeaderV4;
 import com.github.shyiko.mysql.binlog.event.EventType;
+import com.github.shyiko.mysql.binlog.event.QueryEventData;
 import com.github.shyiko.mysql.binlog.event.TableMapEventData;
 import com.github.shyiko.mysql.binlog.event.WriteRowsEventData;
 import io.debezium.DebeziumException;
@@ -56,10 +60,13 @@ import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlOffsetContext;
 import io.debezium.connector.mysql.MySqlPartition;
 import io.debezium.jdbc.JdbcConnection;
+import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.spi.OffsetContext;
+import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges;
 import io.debezium.relational.history.TableChanges.TableChange;
+import io.debezium.relational.history.TableChanges.TableChangeType;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.assertj.core.api.Assertions;
@@ -70,6 +77,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.lifecycle.Startables;
 
 import java.sql.Connection;
@@ -89,6 +97,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -99,7 +108,9 @@ import static org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils.get
 import static org.apache.flink.cdc.connectors.mysql.testutils.MetricsUtils.getMySqlSplitEnumeratorContext;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 /** Tests for {@link org.apache.flink.cdc.connectors.mysql.debezium.reader.BinlogSplitReader}. */
@@ -123,6 +134,7 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
 
     private BinaryLogClient binaryLogClient;
     private MySqlConnection mySqlConnection;
+    private long eventTimestamp;
 
     @BeforeAll
     public static void beforeClass() {
@@ -1150,6 +1162,12 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
         // Check if the filter works
         Predicate<Event> eventFilter = binlogReader.getBinlogSplitReadTask().getEventFilter();
         assertThat(eventFilter.test(event)).isFalse();
+
+        // the table map of dropped events is dropped as well, but not a DDL statement
+        header.setEventType(EventType.TABLE_MAP);
+        assertThat(eventFilter.test(new Event(header, new TableMapEventData()))).isFalse();
+        header.setEventType(EventType.QUERY);
+        assertThat(eventFilter.test(new Event(header, new QueryEventData()))).isTrue();
     }
 
     @Test
@@ -1351,14 +1369,256 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
                 });
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testEventsBeforeTheTableSchemaAreSkipped(boolean tableIdCaseInsensitive) throws Exception {
+        withRunningBinlogReader(
+                BinlogOffset.ofNonStopping(),
+                mock(SignalEventDispatcher.class),
+                tableIdCaseInsensitive,
+                schema -> {
+                    // the binlog can contain another case than the DDL statement of the table
+                    Table table = schema.getTable();
+                    if (tableIdCaseInsensitive) {
+                        table =
+                                table.edit()
+                                        .tableId(
+                                                new TableId(
+                                                        table.id().catalog(), null, "Customers"))
+                                        .create();
+                    }
+                    return new PositionedTableChange(
+                            new TableChange(TableChangeType.CREATE, table),
+                            BinlogOffset.ofBinlogFilePosition("bin.000001", 150));
+                },
+                false,
+                context -> {
+                    TableId tableId =
+                            new TableId(customerDatabase.getDatabaseName(), null, "customers");
+                    emitTableMap("customers", 100);
+                    emitTableMap("customers", 200);
+                    assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                    assertThat(context.getDatabaseSchema().tableFor(tableId)).isNull();
+
+                    // this event starts at 200
+                    emitTableMap("customers", 300);
+                    assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                    assertThat(context.getDatabaseSchema().tableFor(tableId)).isNotNull();
+                });
+    }
+
+    /** Another table can be split earlier, then the binlog is read from before the statement. */
+    @Test
+    void testStatementBeforeTheTableSchemaIsNotDispatched() throws Exception {
+        withRunningBinlogReader(
+                BinlogOffset.ofNonStopping(),
+                mock(SignalEventDispatcher.class),
+                false,
+                schema ->
+                        new PositionedTableChange(
+                                schema, BinlogOffset.ofBinlogFilePosition("bin.000001", 150)),
+                false,
+                context -> {
+                    final int capacity = context.getQueue().remainingCapacity();
+                    final QueryEventData data = new QueryEventData();
+                    data.setDatabase(customerDatabase.getDatabaseName());
+                    data.setSql("CREATE TABLE customers (id INT PRIMARY KEY)");
+                    emitEvent(EventType.QUERY, data, 100);
+                    assertThat(context.getQueue().remainingCapacity()).isEqualTo(capacity);
+
+                    emitTableMap("customers", 200);
+                    emitTableMap("customers", 300);
+                    final TableId tableId =
+                            new TableId(customerDatabase.getDatabaseName(), null, "customers");
+                    assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                    assertThat(context.getDatabaseSchema().tableFor(tableId).columns()).hasSize(4);
+                });
+    }
+
+    @Test
+    void testEventsOfNewlyAddedTableAreSkippedBeforeItsSnapshot() throws Exception {
+        withRunningBinlogReader(
+                BinlogOffset.ofNonStopping(),
+                mock(SignalEventDispatcher.class),
+                false,
+                schema -> schema,
+                true,
+                context -> {
+                    // the binlog reading would fail, because the schema of the table is not known
+                    emitTableMap("customers_new", 100);
+                    emitTableMap("customers", 200);
+                    assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                });
+    }
+
+    /** The table in MySQL can already have a later schema than the event. */
+    @ParameterizedTest
+    @CsvSource(
+            delimiter = '|',
+            nullValues = "unknown",
+            value = {
+                // the table was not changed since the event
+                "RENAME TABLE customers TO old, copy TO customers || 0 | 4 | current",
+                "DROP DATABASE customer || 0 | 4 | current",
+                // it was changed, the event has the columns of the replaced table
+                "RENAME TABLE customers TO old, copy TO customers"
+                        + "| ALTER TABLE customers ADD COLUMN age INT | 90 | 4 | last known",
+                "RENAME TABLE customers TO old, copy TO customers"
+                        + "| ALTER TABLE customers MODIFY name VARCHAR(255) AFTER address"
+                        + "| 90 | 4 | last known",
+                "RENAME TABLE customers TO old, copy TO customers"
+                        + "| DROP TABLE customers | 90 | 4 | last known",
+                "RENAME TABLE customers TO old, copy TO customers"
+                        + "| DROP DATABASE customer | 90 | 4 | last known",
+                // it was changed, the event has the current number of columns
+                "RENAME TABLE customers TO old, copy TO customers"
+                        + "| ALTER TABLE customers ADD COLUMN age INT | 90 | 5 | current",
+                // the times cannot be compared exactly
+                "RENAME TABLE customers TO old, copy TO customers"
+                        + "| ALTER TABLE customers MODIFY name VARCHAR(255) AFTER address"
+                        + "| 30 | 4 | current",
+                "RENAME TABLE customers TO old, copy TO customers"
+                        + "| DROP TABLE customers | 90 | 5 | unknown"
+            })
+    void testSchemaOfReplacedTable(
+            String statement,
+            String laterStatement,
+            int secondsSinceEvent,
+            int columnCount,
+            String expectedSchema)
+            throws Exception {
+        withRunningBinlogReader(
+                BinlogOffset.ofNonStopping(),
+                mock(SignalEventDispatcher.class),
+                context -> {
+                    final String database = customerDatabase.getDatabaseName();
+                    final TableId tableId = new TableId(database, null, "customers");
+                    final Table lastKnownTable = context.getDatabaseSchema().tableFor(tableId);
+                    eventTimestamp = System.currentTimeMillis() - secondsSinceEvent * 1000L;
+                    if (laterStatement != null) {
+                        executeInCustomerDatabase(
+                                laterStatement.replace(
+                                        "DATABASE customer", "DATABASE " + database));
+                    }
+                    final QueryEventData data = new QueryEventData();
+                    data.setDatabase(database);
+                    data.setSql(statement.replace("DATABASE customer", "DATABASE " + database));
+                    emitEvent(EventType.QUERY, data, 100);
+                    assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                    assertThat(context.getDatabaseSchema().tableFor(tableId)).isNull();
+
+                    emitTableMap("customers", columnCount, 200);
+                    final Table table = context.getDatabaseSchema().tableFor(tableId);
+                    if (expectedSchema == null) {
+                        assertThat(context.getErrorHandler().getProducerThrowable())
+                                .hasStackTraceContaining("customers whose schema isn't known");
+                    } else {
+                        assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                        assertThat(table.columns()).hasSize(columnCount);
+                        if (laterStatement != null) {
+                            assertThat(table.columns().equals(lastKnownTable.columns()))
+                                    .isEqualTo(expectedSchema.equals("last known"));
+                        }
+                    }
+                });
+    }
+
+    private void executeInCustomerDatabase(String sql) {
+        try (Connection connection = customerDatabase.getJdbcConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute(sql);
+        } catch (SQLException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /** The state already contains the removal, but the binlog is read from before the statement. */
+    @Test
+    void testRenamedTableGetsTheSchemaOfARemovedTable() throws Exception {
+        withRunningBinlogReader(
+                BinlogOffset.ofNonStopping(),
+                mock(SignalEventDispatcher.class),
+                false,
+                schema ->
+                        new PositionedTableChange(
+                                schema,
+                                BinlogOffset.ofBinlogFilePosition("bin.000001", 150),
+                                Removal.RENAMED),
+                false,
+                context -> {
+                    final QueryEventData data = new QueryEventData();
+                    data.setDatabase(customerDatabase.getDatabaseName());
+                    data.setSql("RENAME TABLE customers TO customers_new");
+                    emitEvent(EventType.QUERY, data, 100);
+                    emitTableMap("customers_new", 200);
+                    assertThat(context.getErrorHandler().getProducerThrowable()).isNull();
+                });
+    }
+
+    /** The record of the statement moves the offset in the state behind the statement. */
+    @Test
+    void testRemovalIsDispatchedBeforeTheStatement() throws Exception {
+        withRunningBinlogReader(
+                BinlogOffset.ofNonStopping(),
+                mock(SignalEventDispatcher.class),
+                context -> {
+                    final QueryEventData data = new QueryEventData();
+                    data.setDatabase(customerDatabase.getDatabaseName());
+                    data.setSql("DROP TABLE customers");
+                    emitEvent(EventType.QUERY, data, 100);
+
+                    final List<Boolean> isTableSchemaUpdate = new ArrayList<>();
+                    try {
+                        for (DataChangeEvent event : context.getQueue().poll()) {
+                            isTableSchemaUpdate.add(
+                                    RecordUtils.isTableSchemaUpdate(
+                                            RecordUtils.getHistoryRecord(event.getRecord())));
+                        }
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                    assertThat(isTableSchemaUpdate).containsExactly(true, false);
+                });
+    }
+
+    /** The binlog client only logs the exceptions of its listeners. */
+    @Test
+    void testUnexpectedExceptionFailsTheReading() throws Exception {
+        withRunningBinlogReader(
+                BinlogOffset.ofNonStopping(),
+                mock(SignalEventDispatcher.class),
+                context -> {
+                    // the event has no statement
+                    emitEvent(EventType.QUERY, new QueryEventData(), 100);
+                    assertThat(context.getErrorHandler().getProducerThrowable())
+                            .hasRootCauseInstanceOf(NullPointerException.class);
+                });
+    }
+
     private void withRunningBinlogReader(
             BinlogOffset end, SignalEventDispatcher signals, Consumer<StatefulTaskContext> action)
             throws Exception {
+        withRunningBinlogReader(end, signals, false, schema -> schema, false, action);
+    }
+
+    private void withRunningBinlogReader(
+            BinlogOffset end,
+            SignalEventDispatcher signals,
+            boolean tableIdCaseInsensitive,
+            UnaryOperator<TableChange> schemaMapper,
+            boolean scanNewlyAddedTables,
+            Consumer<StatefulTaskContext> action)
+            throws Exception {
         customerDatabase.createAndInitialize();
         MySqlSourceConfig config =
-                getConfig(
-                        StartupOptions.specificOffset("bin.000001", 4),
-                        new String[] {"customers", "customers_new"});
+                getConfigFactory(
+                                MYSQL_CONTAINER,
+                                customerDatabase,
+                                new String[] {"customers", "customers_new"},
+                                false)
+                        .startupOptions(StartupOptions.specificOffset("bin.000001", 4))
+                        .scanNewlyAddedTableEnabled(scanNewlyAddedTables)
+                        .createConfig(0);
         // execute() registers the listeners before connect() and removes them when it exits.
         // Signal readiness without opening a socket or starting a keepalive thread.
         CountDownLatch connected = new CountDownLatch(1);
@@ -1378,7 +1638,8 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
                         return false;
                     }
                 };
-        mySqlConnection = DebeziumUtils.createMySqlConnection(config);
+        mySqlConnection = spy(DebeziumUtils.createMySqlConnection(config));
+        doReturn(tableIdCaseInsensitive).when(mySqlConnection).isTableIdCaseSensitive();
         StatefulTaskContext context =
                 new TestStatefulTaskContext(config, binaryLogClient, mySqlConnection) {
                     @Override
@@ -1387,14 +1648,27 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
                     }
                 };
         MySqlBinlogSplit original = createBinlogSplit(config);
+        List<FinishedSnapshotSplitInfo> finishedSplits =
+                original.getTableSchemas().keySet().stream()
+                        .map(
+                                tableId ->
+                                        new FinishedSnapshotSplitInfo(
+                                                tableId,
+                                                tableId + ":0",
+                                                null,
+                                                null,
+                                                original.getStartingOffset()))
+                        .collect(Collectors.toList());
         MySqlBinlogSplit split =
                 new MySqlBinlogSplit(
                         original.splitId(),
                         original.getStartingOffset(),
                         end,
-                        Collections.emptyList(),
-                        original.getTableSchemas(),
-                        0);
+                        scanNewlyAddedTables ? finishedSplits : Collections.emptyList(),
+                        original.getTableSchemas().values().stream()
+                                .map(schemaMapper)
+                                .collect(Collectors.toMap(TableChange::getId, schema -> schema)),
+                        scanNewlyAddedTables ? finishedSplits.size() : 0);
         BinlogSplitReader reader = new BinlogSplitReader(context, 0);
         try {
             reader.submitSplit(split);
@@ -1416,14 +1690,24 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
     }
 
     private void emitTableMap(String table, long nextPosition) {
-        EventHeaderV4 header = new EventHeaderV4();
-        header.setEventType(EventType.TABLE_MAP);
-        header.setEventLength(40);
-        header.setNextPosition(nextPosition);
+        emitTableMap(table, 4, nextPosition);
+    }
+
+    private void emitTableMap(String table, int columnCount, long nextPosition) {
         TableMapEventData data = new TableMapEventData();
         data.setDatabase(customerDatabase.getDatabaseName());
         data.setTable(table);
         data.setTableId(42L);
+        data.setColumnTypes(new byte[columnCount]);
+        emitEvent(EventType.TABLE_MAP, data, nextPosition);
+    }
+
+    private void emitEvent(EventType type, EventData data, long nextPosition) {
+        EventHeaderV4 header = new EventHeaderV4();
+        header.setEventType(type);
+        header.setEventLength(40);
+        header.setNextPosition(nextPosition);
+        header.setTimestamp(eventTimestamp);
         Event event = new Event(header, data);
         List<BinaryLogClient.EventListener> listeners = binaryLogClient.getEventListeners();
         assertThat(listeners).isNotEmpty();

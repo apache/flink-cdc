@@ -46,6 +46,8 @@ import org.apache.kafka.connect.source.SourceRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collection;
@@ -82,6 +84,8 @@ public class EventDispatcherImpl<T extends DataCollectionId>
     private final TopicSelector<T> topicSelector;
     private final Schema schemaChangeKeySchema;
     private final Schema schemaChangeValueSchema;
+
+    private SchemaChangeFilter<T> schemaChangeFilter = table -> true;
 
     public EventDispatcherImpl(
             CommonConnectorConfig connectorConfig,
@@ -132,6 +136,20 @@ public class EventDispatcherImpl<T extends DataCollectionId>
                         .build();
     }
 
+    /**
+     * Is called before each schema change is dispatched. The table is null if the schema change has
+     * no table, which is also the case for {@code DROP TABLE}.
+     */
+    @FunctionalInterface
+    public interface SchemaChangeFilter<T> {
+        /** Returns whether to dispatch the schema change. */
+        boolean beforeDispatch(@Nullable T dataCollectionId) throws InterruptedException;
+    }
+
+    public void setSchemaChangeFilter(SchemaChangeFilter<T> schemaChangeFilter) {
+        this.schemaChangeFilter = schemaChangeFilter;
+    }
+
     public ChangeEventQueue<DataChangeEvent> getQueue() {
         return queue;
     }
@@ -142,6 +160,10 @@ public class EventDispatcherImpl<T extends DataCollectionId>
             T dataCollectionId,
             SchemaChangeEventEmitter schemaChangeEventEmitter)
             throws InterruptedException {
+        if (!schemaChangeFilter.beforeDispatch(dataCollectionId)) {
+            LOG.debug("Skip a schema change of {}", dataCollectionId);
+            return;
+        }
         if (dataCollectionId != null && !filter.isIncluded(dataCollectionId)) {
             if (historizedSchema == null || historizedSchema.storeOnlyCapturedTables()) {
                 LOG.trace("Filtering schema change event for {}", dataCollectionId);

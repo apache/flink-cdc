@@ -18,6 +18,7 @@
 package org.apache.flink.cdc.connectors.mysql.source.assigners;
 
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange;
 import org.apache.flink.cdc.connectors.mysql.source.assigners.state.HybridPendingSplitsState;
 import org.apache.flink.cdc.connectors.mysql.source.assigners.state.PendingSplitsState;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
@@ -30,6 +31,7 @@ import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplit;
 import org.apache.flink.util.Preconditions;
 
 import io.debezium.relational.TableId;
+import io.debezium.relational.history.TableChanges.TableChange;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -37,10 +39,12 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 /**
  * A {@link MySqlSplitAssigner} that splits tables into small chunk splits based on primary key
@@ -64,9 +68,10 @@ public class MySqlHybridSplitAssigner implements MySqlSplitAssigner {
 
     /**
      * Generation of the current binlog split assignment, bumped on every add-back. It rides on the
-     * meta groups served to the reader and comes back in the assembled event, so a stale event from
-     * a failed attempt (older generation) can't arm the release for a fresh reader. Not
-     * checkpointed: it resets to 0 on restore, which is fine because the reader re-learns it.
+     * meta groups and table schemas served to the reader and comes back in the assembled event, so
+     * a stale event from a failed attempt (older generation) can't arm the release for a fresh
+     * reader. Not checkpointed: it resets to 0 on restore, which is fine because the reader
+     * re-learns it.
      */
     private long binlogAssignmentGeneration;
 
@@ -192,6 +197,12 @@ public class MySqlHybridSplitAssigner implements MySqlSplitAssigner {
     }
 
     @Override
+    public void updateTableSchema(
+            TableId tableId, TableChange tableSchema, BinlogOffset highWatermark) {
+        snapshotSplitAssigner.updateTableSchema(tableId, tableSchema, highWatermark);
+    }
+
+    @Override
     public void onFinishedSplits(Map<String, BinlogOffset> splitFinishedOffsets) {
         snapshotSplitAssigner.onFinishedSplits(splitFinishedOffsets);
     }
@@ -255,14 +266,15 @@ public class MySqlHybridSplitAssigner implements MySqlSplitAssigner {
 
     /**
      * Marks that the reader holds the complete binlog split, arming the metadata release. A
-     * reported generation that is neither the current one nor the inline sentinel is ignored, which
-     * drops a stale event from a reader attempt that an add-back has already superseded.
+     * reported generation that is neither the current one nor {@link
+     * BinlogSplitMetaAssembledEvent#COMPLETE_WITHOUT_META_GENERATION} is ignored, which drops a
+     * stale event from a reader attempt that an add-back has already superseded.
      */
     public void onBinlogSplitMetaAssembled(long reportedGeneration) {
-        // An inline reader requests no meta groups, so it reports COMPLETE_WITHOUT_META_GENERATION;
-        // honor that regardless, since it never needs the coordinator's metadata. Otherwise require
-        // an exact match, which drops a stale event from a failed attempt superseded by an
-        // add-back.
+        // A reader that restored a complete split requests nothing, so it reports
+        // COMPLETE_WITHOUT_META_GENERATION; honor that regardless, since it never needs the
+        // coordinator's metadata. Otherwise require an exact match, which drops a stale event from
+        // a failed attempt superseded by an add-back.
         if (reportedGeneration != BinlogSplitMetaAssembledEvent.COMPLETE_WITHOUT_META_GENERATION
                 && reportedGeneration != binlogAssignmentGeneration) {
             LOG.info(
@@ -310,6 +322,18 @@ public class MySqlHybridSplitAssigner implements MySqlSplitAssigner {
     }
 
     // --------------------------------------------------------------------------------------------
+
+    /**
+     * Returns the schemas of the tables with a snapshot, ordered by table. There are none if the
+     * state is from a version that did not keep their offsets.
+     */
+    public List<PositionedTableChange> getPositionedTableSchemas() {
+        return snapshotSplitAssigner.getTableSchemas().values().stream()
+                .filter(schema -> schema instanceof PositionedTableChange)
+                .map(schema -> (PositionedTableChange) schema)
+                .sorted(Comparator.comparing(TableChange::getId))
+                .collect(Collectors.toList());
+    }
 
     private MySqlBinlogSplit createBinlogSplit() {
         Preconditions.checkState(

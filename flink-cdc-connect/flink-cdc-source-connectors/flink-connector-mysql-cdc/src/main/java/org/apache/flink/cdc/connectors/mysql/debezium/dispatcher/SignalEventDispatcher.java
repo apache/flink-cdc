@@ -28,6 +28,8 @@ import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 
+import javax.annotation.Nullable;
+
 import java.util.Map;
 
 /**
@@ -47,6 +49,7 @@ public class SignalEventDispatcher {
     public static final String BINLOG_FILENAME_OFFSET_KEY = "file";
     public static final String BINLOG_POSITION_OFFSET_KEY = "pos";
     public static final String WATERMARK_KIND = "watermark_kind";
+    public static final String TABLE_SCHEMAS = "table_schemas";
     public static final String SIGNAL_EVENT_KEY_SCHEMA_NAME =
             "io.debezium.connector.flink.cdc.embedded.watermark.key";
     public static final String SIGNAL_EVENT_VALUE_SCHEMA_NAME =
@@ -74,11 +77,22 @@ public class SignalEventDispatcher {
                         .name(SCHEMA_NAME_ADJUSTER.adjust(SIGNAL_EVENT_VALUE_SCHEMA_NAME))
                         .field(SPLIT_ID_KEY, Schema.STRING_SCHEMA)
                         .field(WATERMARK_KIND, Schema.STRING_SCHEMA)
+                        .field(TABLE_SCHEMAS, Schema.OPTIONAL_BYTES_SCHEMA)
                         .build();
     }
 
     public void dispatchWatermarkEvent(
             MySqlSplit mySqlSplit, BinlogOffset watermark, WatermarkKind watermarkKind)
+            throws InterruptedException {
+        dispatchWatermarkEvent(mySqlSplit, watermark, watermarkKind, null);
+    }
+
+    /** The serialized table schemas replace the ones of the split, if they are not null. */
+    public void dispatchWatermarkEvent(
+            MySqlSplit mySqlSplit,
+            BinlogOffset watermark,
+            WatermarkKind watermarkKind,
+            @Nullable byte[] tableSchemas)
             throws InterruptedException {
 
         SourceRecord sourceRecord =
@@ -89,7 +103,7 @@ public class SignalEventDispatcher {
                         signalEventKeySchema,
                         signalRecordKey(mySqlSplit.splitId()),
                         signalEventValueSchema,
-                        signalRecordValue(mySqlSplit.splitId(), watermarkKind));
+                        signalRecordValue(mySqlSplit.splitId(), watermarkKind, tableSchemas));
         queue.enqueue(new DataChangeEvent(sourceRecord));
     }
 
@@ -100,10 +114,12 @@ public class SignalEventDispatcher {
         return result;
     }
 
-    private Struct signalRecordValue(String splitId, WatermarkKind watermarkKind) {
+    private Struct signalRecordValue(
+            String splitId, WatermarkKind watermarkKind, @Nullable byte[] tableSchemas) {
         Struct result = new Struct(signalEventValueSchema);
         result.put(SPLIT_ID_KEY, splitId);
         result.put(WATERMARK_KIND, watermarkKind.toString());
+        result.put(TABLE_SCHEMAS, tableSchemas);
         return result;
     }
 

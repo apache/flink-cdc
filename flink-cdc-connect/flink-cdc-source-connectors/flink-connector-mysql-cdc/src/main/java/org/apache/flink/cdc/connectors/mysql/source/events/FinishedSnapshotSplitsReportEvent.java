@@ -34,12 +34,21 @@ public class FinishedSnapshotSplitsReportEvent implements SourceEvent {
 
     private final Map<String, BinlogOffset> finishedOffsets;
 
-    public FinishedSnapshotSplitsReportEvent(Map<String, BinlogOffset> finishedOffsets) {
+    /** The serialized table schema of the split with the lowest high watermark of each table. */
+    private final Map<String, byte[]> tableSchemas;
+
+    public FinishedSnapshotSplitsReportEvent(
+            Map<String, BinlogOffset> finishedOffsets, Map<String, byte[]> tableSchemas) {
         this.finishedOffsets = finishedOffsets;
+        this.tableSchemas = tableSchemas;
     }
 
     public Map<String, BinlogOffset> getFinishedOffsets() {
         return finishedOffsets;
+    }
+
+    public Map<String, byte[]> getTableSchemas() {
+        return tableSchemas;
     }
 
     @Override

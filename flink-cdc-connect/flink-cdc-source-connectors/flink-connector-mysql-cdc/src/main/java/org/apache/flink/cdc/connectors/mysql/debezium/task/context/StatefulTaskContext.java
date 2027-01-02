@@ -22,6 +22,7 @@ import org.apache.flink.cdc.connectors.mysql.debezium.DebeziumUtils;
 import org.apache.flink.cdc.connectors.mysql.debezium.EmbeddedFlinkDatabaseHistory;
 import org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.EventDispatcherImpl;
 import org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.SignalEventDispatcher;
+import org.apache.flink.cdc.connectors.mysql.schema.PositionedTableChange;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplit;
@@ -49,6 +50,7 @@ import io.debezium.pipeline.source.spi.EventMetadataProvider;
 import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.pipeline.spi.Offsets;
 import io.debezium.relational.TableId;
+import io.debezium.relational.history.TableChanges;
 import io.debezium.schema.DataCollectionId;
 import io.debezium.schema.TopicSelector;
 import io.debezium.util.Clock;
@@ -60,11 +62,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
+import java.util.stream.Collectors;
 
 import static org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset.BINLOG_FILENAME_OFFSET_KEY;
 import static org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffsetUtils.initializeEffectiveOffset;
@@ -102,6 +106,7 @@ public class StatefulTaskContext implements AutoCloseable {
     private SignalEventDispatcher signalEventDispatcher;
     private ChangeEventQueue<DataChangeEvent> queue;
     private ErrorHandler errorHandler;
+    private boolean tableIdCaseInsensitive;
 
     public StatefulTaskContext(
             MySqlSourceConfig sourceConfig,
@@ -140,13 +145,14 @@ public class StatefulTaskContext implements AutoCloseable {
 
     public void configure(MySqlSplit mySqlSplit) {
         // initial stateful objects
-        final boolean tableIdCaseInsensitive = connection.isTableIdCaseSensitive();
+        this.tableIdCaseInsensitive = connection.isTableIdCaseSensitive();
         this.topicSelector = MySqlTopicSelector.defaultSelector(connectorConfig);
+        final Collection<TableChanges.TableChange> schemasAtStart = schemasValidAtStart(mySqlSplit);
         EmbeddedFlinkDatabaseHistory.registerHistory(
                 sourceConfig
                         .getDbzConfiguration()
                         .getString(EmbeddedFlinkDatabaseHistory.DATABASE_HISTORY_INSTANCE_NAME),
-                mySqlSplit.getTableSchemas().values());
+                schemasAtStart);
 
         Optional.ofNullable(databaseSchema).ifPresent(MySqlDatabaseSchema::close);
         this.databaseSchema =
@@ -156,7 +162,11 @@ public class StatefulTaskContext implements AutoCloseable {
 
         this.offsetContext =
                 loadStartingOffsetState(new MySqlOffsetContext.Loader(connectorConfig), mySqlSplit);
-        validateAndLoadDatabaseHistory(offsetContext, databaseSchema);
+        // Debezium rejects an empty history, but after a restart all schemas can be from a later
+        // offset.
+        if (!schemasAtStart.isEmpty() || mySqlSplit.getTableSchemas().isEmpty()) {
+            validateAndLoadDatabaseHistory(offsetContext, databaseSchema);
+        }
 
         this.taskContext =
                 new MySqlTaskContextImpl(connectorConfig, databaseSchema, binaryLogClient);
@@ -207,6 +217,21 @@ public class StatefulTaskContext implements AutoCloseable {
                         taskContext, queue, metadataProvider);
         this.errorHandler =
                 new MySqlErrorHandler(connectorConfig, queue, taskContext, sourceConfig);
+    }
+
+    /**
+     * The binlog of a split can start before the schema of a table was read. Such a schema is
+     * installed when the reading reaches its offset.
+     */
+    private static Collection<TableChanges.TableChange> schemasValidAtStart(MySqlSplit split) {
+        if (split.isSnapshotSplit()) {
+            return split.getTableSchemas().values();
+        }
+        final BinlogOffset start = split.asBinlogSplit().getStartingOffset();
+        return split.getTableSchemas().values().stream()
+                .filter(schema -> !PositionedTableChange.isValidAfter(schema, start))
+                .filter(schema -> PositionedTableChange.removalOf(schema) == null)
+                .collect(Collectors.toList());
     }
 
     private void validateAndLoadDatabaseHistory(
@@ -468,6 +493,10 @@ public class StatefulTaskContext implements AutoCloseable {
 
     public BinaryLogClient getBinaryLogClient() {
         return binaryLogClient;
+    }
+
+    public boolean isTableIdCaseInsensitive() {
+        return tableIdCaseInsensitive;
     }
 
     public MySqlDatabaseSchema getDatabaseSchema() {

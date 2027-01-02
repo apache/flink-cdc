@@ -652,6 +652,12 @@ Incremental snapshot reading provides the ability to perform checkpoint in chunk
 
 The MySQL CDC source use **incremental snapshot algorithm**, which avoid acquiring global read lock (FLUSH TABLES WITH READ LOCK) and thus doesn't need `RELOAD` permission.
 
+#### Schema Changes during Snapshot Reading
+
+A captured table can be altered with `ALTER TABLE` while its snapshot is still being read. Each snapshot chunk is read with the current schema of the table, and binlog events that were written before the change are read with the previous schema. The chunk key column must not be dropped or renamed until all chunks of the table are read.
+
+A DDL statement on a table waits until the running snapshot queries on this table are complete. Other statements on the table wait behind the DDL statement.
+
 #### MySQL High Availability Support
 
 The ```mysql-cdc``` connector offers high availability of MySQL high available cluster by using the [GTID](https://dev.mysql.com/doc/refman/5.7/en/replication-gtids-concepts.html) information. To obtain the high availability, the MySQL cluster need enable the GTID mode, the GTID mode in your mysql config file should contain following settings:
