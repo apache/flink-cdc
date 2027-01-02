@@ -131,7 +131,6 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
                 true,
                 ChunkSplitterState.NO_SPLITTING_TABLE_STATE,
                 false,
-                null,
                 enumeratorContext);
     }
 
@@ -154,7 +153,6 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
                 checkpoint.isRemainingTablesCheckpointed(),
                 checkpoint.getChunkSplitterState(),
                 checkpoint.isSnapshotMetaReleased(),
-                checkpoint.getCheckpointIdToFinish(),
                 enumeratorContext);
     }
 
@@ -172,7 +170,6 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
             boolean isRemainingTablesCheckpointed,
             ChunkSplitterState chunkSplitterState,
             boolean snapshotMetaReleased,
-            @Nullable Long checkpointIdToFinish,
             SplitEnumeratorContext<MySqlSplit> enumeratorContext) {
         this.sourceConfig = sourceConfig;
         this.currentParallelism = currentParallelism;
@@ -190,10 +187,9 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
         this.partition =
                 new MySqlPartition(sourceConfig.getMySqlConnectorConfig().getLogicalName());
         this.enumeratorContext = enumeratorContext;
-        // The released flag is persisted in the checkpoint (PendingSplitsStateSerializer v6+),
-        // so restore it directly rather than inferring it from the state shape.
+        // The released flag is persisted in the checkpoint (PendingSplitsStateSerializer v6), so
+        // restore it directly rather than inferring it from the state shape.
         this.snapshotMetaReleased = snapshotMetaReleased;
-        this.checkpointIdToFinish = checkpointIdToFinish;
     }
 
     @Override
@@ -290,17 +286,23 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
                     alreadyProcessedTables.removeIf(tableId -> tablesToRemove.contains(tableId));
                 }
 
-                // Adding new tables should only happen when assigning is finished.
-                if (!AssignerStatus.isAssigningFinished(assignerStatus)) {
-                    return;
-                }
-
                 // case 2: there are new tables to add
                 if (!newlyAddedTables.isEmpty()) {
-                    LOG.info("Found newly added tables, start capture newly added tables process");
-
-                    remainingTables.addAll(newlyAddedTables);
-                    this.startAssignNewlyAddedTables();
+                    if (AssignerStatus.isAssigningFinished(assignerStatus)) {
+                        LOG.info(
+                                "Found newly added tables, start capture newly added tables process");
+                        remainingTables.addAll(newlyAddedTables);
+                        this.startAssignNewlyAddedTables();
+                    } else if (AssignerStatus.isAssigningSnapshotSplits(assignerStatus)) {
+                        // The snapshot already in progress has not finished, so the new tables
+                        // can join it before the binlog split is created or updated. Dropping
+                        // them here would lose them until the next restart because discovery
+                        // only runs in open().
+                        LOG.info(
+                                "Found newly added tables during snapshot assigning, add them to the remaining tables {}",
+                                newlyAddedTables);
+                        remainingTables.addAll(newlyAddedTables);
+                    }
                 }
             } catch (Exception e) {
                 throw new FlinkRuntimeException(
@@ -464,29 +466,27 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
 
     @Override
     public SnapshotPendingSplitsState snapshotState(long checkpointId) {
-        // We need a complete checkpoint before marking this assigner as finished, to wait for
-        // all records of snapshot splits to be completely processed. Set checkpointIdToFinish
-        // *before* building the state so it is included in this checkpoint — otherwise it would
-        // be lost on restore and would need two more checkpoint cycles to be re-derived
-        // (FLINK-39478).
+        SnapshotPendingSplitsState state =
+                new SnapshotPendingSplitsState(
+                        alreadyProcessedTables,
+                        remainingSplits,
+                        assignedSplits,
+                        tableSchemas,
+                        splitFinishedOffsets,
+                        assignerStatus,
+                        remainingTables,
+                        isTableIdCaseSensitive,
+                        true,
+                        chunkSplitter.snapshotState(checkpointId),
+                        snapshotMetaReleased);
+        // we need a complete checkpoint before mark this assigner to be finished, to wait for
+        // all records of snapshot splits are completely processed
         if (checkpointIdToFinish == null
                 && AssignerStatus.isAssigningSnapshotSplits(assignerStatus)
                 && allSnapshotSplitsFinished()) {
             checkpointIdToFinish = checkpointId;
         }
-        return new SnapshotPendingSplitsState(
-                alreadyProcessedTables,
-                remainingSplits,
-                assignedSplits,
-                tableSchemas,
-                splitFinishedOffsets,
-                assignerStatus,
-                remainingTables,
-                isTableIdCaseSensitive,
-                true,
-                chunkSplitter.snapshotState(checkpointId),
-                snapshotMetaReleased,
-                checkpointIdToFinish);
+        return state;
     }
 
     @Override
@@ -607,31 +607,6 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
     /** Returns whether {@link #releaseSnapshotMetadata()} has already been performed. */
     public boolean isSnapshotMetaReleased() {
         return snapshotMetaReleased;
-    }
-
-    @Override
-    public int getRemainingSplitsCount() {
-        return remainingSplits.size();
-    }
-
-    @Override
-    public int getRemainingTablesCount() {
-        return remainingTables.size();
-    }
-
-    @Override
-    public int getAssignedSplitsCount() {
-        return assignedSplits.size();
-    }
-
-    @Override
-    public int getFinishedSplitsCount() {
-        return splitFinishedOffsets.size();
-    }
-
-    @Override
-    public int getAlreadyProcessedTablesCount() {
-        return alreadyProcessedTables.size();
     }
 
     // -------------------------------------------------------------------------------------------
