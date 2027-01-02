@@ -299,7 +299,8 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
                         // them here would lose them until the next restart because discovery
                         // only runs in open().
                         LOG.info(
-                                "Found newly added tables during snapshot assigning, add them to the remaining tables {}",
+                                "Found newly added tables during snapshot assigning, "
+                                        + "add them to the remaining tables {}",
                                 newlyAddedTables);
                         remainingTables.addAll(newlyAddedTables);
                     }
